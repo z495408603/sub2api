@@ -3,7 +3,7 @@ name: Build and Push Docker Image
 on:
   push:
     branches:
-      - '你想构建的分支名'  # 例如 dev, feature/login，改成实际的分支名
+      - 'agent/fix-messages-input-usage-c050b53b2524'  # 例如 dev, feature/login，改成实际的分支名
   workflow_dispatch:      # 允许你在网页上手动点击触发
 
 jobs:
