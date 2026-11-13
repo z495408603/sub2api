@@ -1,0 +1,32 @@
+name: Build and Push Docker Image
+
+on:
+  push:
+    branches:
+      - '你想构建的分支名'  # 例如 dev, feature/login，改成实际的分支名
+  workflow_dispatch:      # 允许你在网页上手动点击触发
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write     # 允许推送到 GitHub 容器仓库
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}  # GitHub 自动提供，无需手动配置
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .      # 如果 Dockerfile 在根目录，保持这个；如果在子目录，改成对应路径
+          push: true
+          tags: ghcr.io/${{ github.repository }}:latest
