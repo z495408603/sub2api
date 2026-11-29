@@ -6,9 +6,7 @@
     :class="[isConsoleSignal ? 'console-signal' : '', { 'signal-admin': isAdminSignal, 'signal-nav-collapsed': sidebarCollapsed }]"
   >
     <!-- Nuxt UI dashboard: UDashboardGroup > sidebar + one panel (navbar, optional toolbar,
-         body). The panel body is the scroll container; the sakura canvas sits behind. -->
-    <SakuraPetalField v-if="isConsoleSignal" />
-    <InkSakura v-if="isConsoleSignal" />
+         body). The panel body is the scroll container. -->
     <UDashboardGroup unit="rem" storage="local" storage-key="sub2api-console">
       <AppSidebar />
 
@@ -34,7 +32,7 @@ import '@/styles/onboarding.css'
 import '@/styles/console-signal.css'
 import '@/styles/console-account.css'
 import '@/styles/console-studio.css'
-import { computed, inject, onBeforeUnmount, onMounted, provide, ref } from 'vue'
+import { computed, inject, onMounted, provide, ref } from 'vue'
 import { useAppStore } from '@/stores'
 import { useAuthStore } from '@/stores/auth'
 import { useOnboardingStore } from '@/stores/onboarding'
@@ -43,8 +41,6 @@ import { useConsoleSignal } from '@/composables/useConsoleSignal'
 import AppSidebar from './AppSidebar.vue'
 import AppHeader from './AppHeader.vue'
 import ConsoleNavigationSearch from './ConsoleNavigationSearch.vue'
-import InkSakura from './InkSakura.vue'
-import SakuraPetalField from './SakuraPetalField.vue'
 import { provideDashboardFrame } from './dashboardFrame'
 import { usePanelScroll } from './panelScroll'
 import { CONSOLE_SHELL_KEY } from './consoleShell'
@@ -77,24 +73,9 @@ if (!shellHost) {
   replayTour = replay
 
   const onboardingStore = useOnboardingStore()
-  let petalEnableTimer = 0
-  let petalEnableIdleId = 0
 
   onMounted(() => {
     onboardingStore.setReplayCallback(replay)
-    if (isConsoleSignal.value) {
-      const enable = () => document.documentElement.classList.add('console-petals-ready')
-      const idleWindow = window as unknown as { requestIdleCallback?: (callback: () => void, options: { timeout: number }) => number }
-      petalEnableIdleId = idleWindow.requestIdleCallback?.(enable, { timeout: 1500 }) ?? 0
-      if (!petalEnableIdleId) petalEnableTimer = window.setTimeout(enable, 500)
-    }
-  })
-
-  onBeforeUnmount(() => {
-    document.documentElement.classList.remove('console-petals-ready')
-    window.clearTimeout(petalEnableTimer)
-    const idleWindow = window as unknown as { cancelIdleCallback?: (id: number) => void }
-    if (petalEnableIdleId) idleWindow.cancelIdleCallback?.(petalEnableIdleId)
   })
 }
 
@@ -108,26 +89,41 @@ defineExpose({ replayTour })
   min-height: 100dvh;
 }
 
-/* Transparent so the sakura canvas behind it shows in empty areas. */
 .console-frame .console-panel {
   background: transparent;
 }
 
 .console-frame .console-panel-body {
-  /* Nuxt UI's body is a flex column with gap-4 / sm:gap-6; the page is one child. */
+  /* Nuxt UI's body is a flex column with gap-4 / sm:gap-6; the page is one child.
+     Keep top padding on .signal-main instead of the scroll container so sticky top-0
+     toolbars seal flush against the navbar without a 16px/24px bleed-through gap. */
   gap: 0;
+  padding-top: 0;
 }
 
 .console-frame .signal-main {
   width: 100%;
   min-width: 0;
+  padding-top: 1rem;
+}
+
+@media (min-width: 640px) {
+  .console-frame .signal-main {
+    padding-top: 1.5rem;
+  }
 }
 
 /* Sticky offsets that pages wrote for the old window scroll (under a 64px header). The panel
-   body scrolls below the navbar now and sticky counts from inside its padding, so 0 keeps
-   them where they rest and sticks them at the body's content edge. */
-.console-frame .signal-main :is(.settings-tabs-shell, .pay-summary) {
-  top: 0;
+   body scrolls directly below the navbar now, so the payment summary card keeps breathing room
+   matching .signal-main's top inset. */
+.console-frame .signal-main .pay-summary {
+  top: 1rem;
+}
+
+@media (min-width: 640px) {
+  .console-frame .signal-main .pay-summary {
+    top: 1.5rem;
+  }
 }
 
 /* Table pages fill the panel height; their table scrolls inside (TablePageLayout). */

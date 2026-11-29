@@ -21,7 +21,41 @@ const (
 
 var liveBalanceAdjustmentFallbackSequence atomic.Uint64
 
-var errLiveBalanceWalletNotInitialized = errors.New("live balance wallet is not initialized")
+var (
+	errLiveBalanceWalletNotInitialized = errors.New("live balance wallet is not initialized")
+	// errLiveBalanceWatermarkConflict marks a Redis-side outbox watermark that no
+	// longer lines up with the database event chain (lost/rolled-back/evicted
+	// watermark or wallet, historical manual edits, a chain break). It is
+	// recoverable when the authoritative database snapshot says no settlement
+	// hold is outstanding: the wallet is only a projection of users.balance.
+	errLiveBalanceWatermarkConflict = errors.New("live balance outbox watermark conflict")
+	// errLiveBalanceAdjustmentUserGone marks outbox rows that can never be
+	// projected because the user no longer exists. Retrying them forever only
+	// burns claims, so the worker abandons them after recording the reason.
+	errLiveBalanceAdjustmentUserGone = errors.New("live balance outbox user is gone")
+)
+
+// LiveBalanceWatermarkState is the raw Redis projection state observed before a
+// conflict repair. Comparing these exact strings inside the rebuild script makes
+// the repair a compare-and-swap: a concurrent authorization or outbox write
+// aborts the rebuild instead of overwriting a newer wallet.
+type LiveBalanceWatermarkState struct {
+	WalletValue     string
+	WalletExists    bool
+	WatermarkValue  string
+	WatermarkExists bool
+}
+
+type liveBalanceWatermarkHealer interface {
+	LoadLiveBalanceWatermarkState(ctx context.Context, userID int64) (LiveBalanceWatermarkState, error)
+	RebuildLiveBalanceAtWatermark(
+		ctx context.Context,
+		userID int64,
+		expected LiveBalanceWatermarkState,
+		balance float64,
+		watermark int64,
+	) (LiveBalanceResult, error)
+}
 
 // ApplyExternalBalanceAdjustment publishes one already-committed, non-usage
 // balance delta to the persistent Redis wallet. The legacy short-lived balance
@@ -56,6 +90,32 @@ type liveBalanceWatermarkedAdjustmentBatchCache interface {
 	) (LiveBalanceResult, error)
 }
 
+func (s *BillingCacheService) mergeSettlementEnabled() bool {
+	return s != nil && s.cfg != nil && s.cfg.Billing.BalanceMergeSettlementEnabled
+}
+
+// shouldInvalidateLegacyBalanceForOutbox reports whether an outbox delivery
+// should delete the legacy short-lived balance cache (billing:balance:{uid}).
+//
+// While merge settlement is enabled, users.balance lags behind unsettled rows
+// in billing_balance_settlements. Deleting billing:balance:{uid} on negative
+// debits emitted by settlement flushes or synchronous fallback would force the
+// next request to reload the higher database balance and resurrect unsettled
+// charges. Positive deltas (top-ups, refunds) still invalidate immediately;
+// in-app negative adjustments (admin/refund deductions) deduct the legacy cache
+// relatively via syncCommittedLiveBalanceAdjustment.
+func (s *BillingCacheService) shouldInvalidateLegacyBalanceForOutbox(events ...LiveBalanceAdjustmentEvent) bool {
+	if !s.mergeSettlementEnabled() {
+		return true
+	}
+	for _, event := range events {
+		if event.DeltaUnits > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *BillingCacheService) ApplyExternalBalanceOutboxAdjustment(
 	ctx context.Context,
 	event LiveBalanceAdjustmentEvent,
@@ -67,8 +127,10 @@ func (s *BillingCacheService) ApplyExternalBalanceOutboxAdjustment(
 	if !ok {
 		return errors.New("live balance cache does not support outbox watermarks")
 	}
-	if err := s.cache.InvalidateUserBalance(ctx, event.UserID); err != nil {
-		return fmt.Errorf("invalidate legacy balance cache: %w", err)
+	if s.shouldInvalidateLegacyBalanceForOutbox(event) {
+		if err := s.cache.InvalidateUserBalance(ctx, event.UserID); err != nil {
+			return fmt.Errorf("invalidate legacy balance cache: %w", err)
+		}
 	}
 	result, err := cache.AdjustLiveBalanceAtWatermark(
 		ctx,
@@ -88,7 +150,8 @@ func (s *BillingCacheService) ApplyExternalBalanceOutboxAdjustment(
 		return fmt.Errorf("%w: user_id=%d", errLiveBalanceWalletNotInitialized, event.UserID)
 	case LiveBalanceOutcomeConflict:
 		return fmt.Errorf(
-			"live balance outbox watermark conflict: user_id=%d event_id=%d predecessor_id=%d",
+			"%w: user_id=%d event_id=%d predecessor_id=%d",
+			errLiveBalanceWatermarkConflict,
 			event.UserID,
 			event.ID,
 			event.PredecessorID,
@@ -128,8 +191,10 @@ func (s *BillingCacheService) ApplyExternalBalanceOutboxAdjustments(
 	if !ok {
 		return errors.New("live balance cache does not support batched outbox watermarks")
 	}
-	if err := s.cache.InvalidateUserBalance(ctx, userID); err != nil {
-		return fmt.Errorf("invalidate legacy balance cache: %w", err)
+	if s.shouldInvalidateLegacyBalanceForOutbox(events...) {
+		if err := s.cache.InvalidateUserBalance(ctx, userID); err != nil {
+			return fmt.Errorf("invalidate legacy balance cache: %w", err)
+		}
 	}
 	result, err := cache.AdjustLiveBalanceAtWatermarkBatch(ctx, userID, events)
 	if err != nil {
@@ -141,7 +206,13 @@ func (s *BillingCacheService) ApplyExternalBalanceOutboxAdjustments(
 	case LiveBalanceOutcomeNotFound:
 		return fmt.Errorf("%w: user_id=%d", errLiveBalanceWalletNotInitialized, userID)
 	case LiveBalanceOutcomeConflict:
-		return fmt.Errorf("live balance outbox batch watermark conflict: user_id=%d first_event_id=%d last_event_id=%d", userID, events[0].ID, events[len(events)-1].ID)
+		return fmt.Errorf(
+			"%w: user_id=%d first_event_id=%d last_event_id=%d",
+			errLiveBalanceWatermarkConflict,
+			userID,
+			events[0].ID,
+			events[len(events)-1].ID,
+		)
 	default:
 		return fmt.Errorf("unexpected live balance batch outcome: %d", result.Outcome)
 	}
@@ -172,11 +243,28 @@ func applyExternalBalanceAdjustmentToCache(ctx context.Context, cache BillingCac
 	}
 }
 
-// syncCommittedLiveBalanceAdjustment only clears the legacy short-lived cache.
-// The database trigger and durable outbox worker are the sole delivery path for
-// persistent live-wallet deltas, preventing a request-thread/outbox double apply.
+// syncCommittedLiveBalanceAdjustment updates the legacy short-lived balance cache
+// after a committed external balance change. The database trigger and durable
+// outbox worker are the sole delivery path for persistent live-wallet deltas,
+// preventing a request-thread/outbox double apply.
+//
+// While merge settlement is enabled, negative adjustments (admin deductions,
+// refund deductions) deduct the cached balance relatively instead of deleting
+// billing:balance:{uid}, avoiding cache resurrection of unsettled queued charges.
+// Positive deltas still invalidate immediately; flag-off keeps legacy invalidation.
 func syncCommittedLiveBalanceAdjustment(cache *BillingCacheService, userID int64, eventID string, delta float64) {
-	if cache == nil || delta == 0 {
+	if cache == nil || delta == 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
+		return
+	}
+	if cache.mergeSettlementEnabled() && delta < 0 {
+		syncCommittedLiveBalanceAdjustmentWith(
+			func(ctx context.Context) error {
+				return cache.DeductBalanceCache(ctx, userID, -delta)
+			},
+			userID,
+			eventID,
+			delta,
+		)
 		return
 	}
 	syncCommittedLiveBalanceAdjustmentWith(
@@ -190,7 +278,7 @@ func syncCommittedLiveBalanceAdjustment(cache *BillingCacheService, userID int64
 }
 
 func syncCommittedRawLiveBalanceAdjustment(cache BillingCache, userID int64, eventID string, delta float64) {
-	if cache == nil || delta == 0 {
+	if cache == nil || delta == 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
 		return
 	}
 	syncCommittedLiveBalanceAdjustmentWith(

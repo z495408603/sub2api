@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -154,7 +157,9 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 	}
 
 	userTZ := c.Query("timezone")
-	now := timezone.NowInUserLocation(userTZ)
+	// Rolling presets share one short aggregate snapshot instead of producing
+	// a unique cache key on every refresh; explicit dates remain exact.
+	now := timezone.NowInUserLocation(userTZ).Truncate(time.Minute)
 	var startTime, endTime time.Time
 	var startPtr, endPtr *time.Time
 	startDateStr := strings.TrimSpace(c.Query("start_date"))
@@ -203,21 +208,26 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 		}
 	}
 
+	requestID := strings.TrimSpace(c.Query("request_id"))
+
 	return &userUsageFilters{
 		Filters: usagestats.UsageLogFilters{
-			UserID:             subject.UserID,
-			APIKeyID:           apiKeyID,
-			GroupID:            groupID,
-			RequestID:          strings.TrimSpace(c.Query("request_id")),
-			Model:              strings.TrimSpace(c.Query("model")),
-			ModelFilterSource:  usagestats.ModelSourceRequested,
-			RequestType:        requestType,
-			Stream:             stream,
-			NativeCompactionV2: nativeCompactionV2,
-			BillingType:        billingType,
-			BillingMode:        billingMode,
-			StartTime:          startPtr,
-			EndTime:            endPtr,
+			UserID:                         subject.UserID,
+			APIKeyID:                       apiKeyID,
+			GroupID:                        groupID,
+			RequestID:                      requestID,
+			ExcludeUpstreamRequestIDSearch: true,
+			Model:                          strings.TrimSpace(c.Query("model")),
+			ModelFilterSource:              usagestats.ModelSourceRequested,
+			RequestType:                    requestType,
+			Stream:                         stream,
+			NativeCompactionV2:             nativeCompactionV2,
+			BillingType:                    billingType,
+			BillingMode:                    billingMode,
+			StartTime:                      startPtr,
+			EndTime:                        endPtr,
+			// Users never see account cost; leaving it out lets the aggregates use the covering index.
+			OmitAccountCost: true,
 		},
 		StartTime: derefTime(startPtr),
 		EndTime:   derefTime(endPtr),
@@ -237,6 +247,10 @@ func (h *UsageHandler) List(c *gin.Context) {
 	page, pageSize := response.ParsePagination(c)
 	parsed, ok := h.parseUserUsageFilters(c, false)
 	if !ok {
+		return
+	}
+	if err := validateUserUsageRequestIDSearch(parsed.Filters.RequestID, parsed.Filters.StartTime, parsed.Filters.EndTime); err != nil {
+		response.BadRequest(c, err.Error())
 		return
 	}
 
@@ -271,7 +285,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 			}
 		}
 		now := time.Now()
-		live := service.VisibleUsageInflight(c.Request.Context(), parsed.Filters.UserID, parsed.Filters, finished)
+		live := visibleUserUsageInflight(c.Request.Context(), parsed.Filters, finished)
 		if len(live) > 0 {
 			head := make([]dto.UsageLog, 0, len(live))
 			for _, row := range live {
@@ -434,6 +448,14 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// scope=summary returns the totals, scope=endpoints the endpoint breakdown; no scope returns both. The usage
+	// page asks for them separately so the cards do not wait for the part that has to read every row.
+	scope, validScope := usagestats.ParseStatsScope(c.Query("scope"))
+	if !validScope {
+		response.BadRequest(c, "Invalid scope, use summary or endpoints")
+		return
+	}
+	parsed.Filters.StatsScope = scope
 
 	stats, err := h.usageService.GetStatsWithFilters(c.Request.Context(), parsed.Filters)
 	if err != nil {
@@ -906,6 +928,90 @@ func (h *UsageHandler) GetMyAPIKeyUsage(c *gin.Context) {
 	})
 }
 
+// maxAPIKeyOverviewIDs 是一次概览请求允许的最大 Key 数。
+const maxAPIKeyOverviewIDs = 100
+
+// GetAPIKeysOverview 返回当前用户若干把 Key 的近 24h 调用次数与消耗额度。
+//
+// GET /api/v1/keys/overview?ids=1,2,3
+//
+// 契约：
+//   - ids 为逗号分隔的 Key ID，去重后 1..100 条；
+//   - 仅本人、未删除的 Key。任一条不属于本人/不存在 → 整批 404（不泄露是否存在）；
+//   - 一次分组聚合查询返回全部计数，避免每行一次 N+1；
+//   - 响应：{"items":[{"id":1,"requests_24h":12,"cost_24h":0.1234}],"window_hours":24}。
+//   - 只回计数与用户口径费用；账号成本、模型、IP 等不外泄。
+func (h *UsageHandler) GetAPIKeysOverview(c *gin.Context) {
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+	if h.apiKeyService == nil || h.usageService == nil {
+		response.InternalError(c, "Usage service is not configured")
+		return
+	}
+
+	raw := strings.TrimSpace(c.Query("ids"))
+	if raw == "" {
+		response.BadRequest(c, "ids is required")
+		return
+	}
+	seen := make(map[int64]struct{})
+	ids := make([]int64, 0, 8)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || id <= 0 {
+			response.BadRequest(c, "Invalid api key id: "+part)
+			return
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		response.BadRequest(c, "ids is required")
+		return
+	}
+	if len(ids) > maxAPIKeyOverviewIDs {
+		response.BadRequest(c, "At most 100 api key ids are allowed per request")
+		return
+	}
+
+	owned, err := h.apiKeyService.VerifyOwnership(c.Request.Context(), subject.UserID, ids)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if len(owned) != len(ids) {
+		// 失败关闭：不区分「不存在」与「别人的 Key」。
+		response.NotFound(c, "API key not found")
+		return
+	}
+
+	stats, err := h.usageService.GetAPIKeysUsage24h(c.Request.Context(), ids, time.Now())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	items := make([]dto.APIKeyUsageOverview, 0, len(ids))
+	for _, id := range ids {
+		item := dto.APIKeyUsageOverview{ID: id}
+		if stat, ok := stats[id]; ok {
+			item.Requests24h = stat.Requests
+			item.Cost24h = stat.Cost
+		}
+		items = append(items, item)
+	}
+	response.Success(c, gin.H{"items": items, "window_hours": 24})
+}
+
 func queryInflightOnly(c *gin.Context) bool {
 	value, err := strconv.ParseBool(strings.TrimSpace(c.Query("inflight_only")))
 	return err == nil && value
@@ -914,11 +1020,67 @@ func queryInflightOnly(c *gin.Context) bool {
 func (h *UsageHandler) writeUserInflightOnly(c *gin.Context, filters usagestats.UsageLogFilters) {
 	page, pageSize := response.ParsePagination(c)
 	now := time.Now()
-	live := service.VisibleUsageInflight(c.Request.Context(), filters.UserID, filters, nil)
+	live := visibleUserUsageInflight(c.Request.Context(), filters, nil)
 	pageRows, total := service.PageUsageInflight(live, page, pageSize)
 	out := make([]dto.UsageLog, 0, len(pageRows))
 	for _, row := range pageRows {
 		out = append(out, dto.UsageLogFromInflight(row, now))
 	}
 	response.Paginated(c, out, int64(total), page, 10)
+}
+
+func visibleUserUsageInflight(ctx context.Context, filters usagestats.UsageLogFilters, finished map[string]struct{}) []service.UsageInflightSnapshot {
+	liveFilters := filters
+	liveID := strings.TrimSpace(filters.RequestID)
+	if strings.HasPrefix(liveID, "=") || strings.HasPrefix(liveID, "^") {
+		liveID = strings.TrimSpace(liveID[1:])
+	}
+	liveFilters.RequestID = service.NormalizeUsageRequestIDKey(liveID)
+	live := service.VisibleUsageInflight(ctx, filters.UserID, liveFilters, finished)
+	if !strings.HasPrefix(filters.RequestID, "=") && !strings.HasPrefix(filters.RequestID, "^") {
+		return live
+	}
+	target := service.NormalizeUsageRequestIDKey(strings.TrimSpace(filters.RequestID[1:]))
+	matched := live[:0]
+	for _, row := range live {
+		id := service.NormalizeUsageRequestIDKey(row.RequestID)
+		if (filters.RequestID[0] == '=' && id == target) || (filters.RequestID[0] == '^' && strings.HasPrefix(strings.ToLower(id), strings.ToLower(target))) {
+			matched = append(matched, row)
+		}
+	}
+	return matched
+}
+
+// Short LIKE patterns have no useful trigrams; require a bounded date range.
+func validateUserUsageRequestIDSearch(input string, start, end *time.Time) error {
+	if input == "" {
+		return nil
+	}
+	exact := strings.HasPrefix(input, "=")
+	if exact || strings.HasPrefix(input, "^") {
+		input = strings.TrimSpace(input[1:])
+	}
+	if service.NormalizeUsageRequestIDKey(input) == "" {
+		return fmt.Errorf("请求 ID 不能为空")
+	}
+	if exact {
+		return nil
+	}
+	run := 0
+	for _, r := range service.NormalizeUsageRequestIDKey(input) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			run++
+		} else {
+			run = 0
+		}
+		if run >= 3 {
+			return nil
+		}
+	}
+	// User usage date pickers submit date-only YYYY-MM-DD ranges; the default "Last 24h"
+	// spans yesterday..today which parses as [yesterday 00:00, tomorrow 00:00) = 48h.
+	if start == nil || end == nil || end.Sub(*start) > 48*time.Hour+time.Second {
+		return fmt.Errorf("短 ID 或特殊字符搜索请限定在 48 小时内，或使用 =完整ID 精确查找")
+	}
+	return nil
 }

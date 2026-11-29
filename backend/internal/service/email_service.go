@@ -22,6 +22,8 @@ import (
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
+	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
 
 var (
@@ -302,6 +304,10 @@ func smtpDialer() *net.Dialer {
 }
 
 // smtpCheckDialAddr 校验即将连接的 host:port。
+//
+// IP 判定复用 urlvalidator.IsPublicNetIP（全仓唯一封禁清单）：标准库的
+// IsPrivate/IsLoopback 覆盖不到 CGNAT、保留段、文档段等，SMTP 测试入口
+// 曾因此把 100.100.100.200 这类云元数据地址当作公网放行。
 func smtpCheckDialAddr(address string) error {
 	if smtpAllowPrivateTargets.Load() {
 		return nil
@@ -311,7 +317,7 @@ func smtpCheckDialAddr(address string) error {
 		return err
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if isPrivateIP(ip) {
+		if !urlvalidator.IsPublicNetIP(ip) {
 			return errSMTPSecurityBlocked
 		}
 		return nil
@@ -327,7 +333,7 @@ func smtpCheckDialAddr(address string) error {
 		return errSMTPSecurityBlocked
 	}
 	for _, a := range addrs {
-		if isPrivateIP(a.IP) {
+		if !urlvalidator.IsPublicNetIP(a.IP) {
 			return errSMTPSecurityBlocked
 		}
 	}
@@ -474,7 +480,7 @@ func (s *EmailService) VerifyCode(ctx context.Context, email, code string) error
 	if atomic, ok := s.cache.(verificationCodeAtomicConsumer); ok {
 		status, _, err := atomic.ConsumeVerificationCode(ctx, email, code, maxVerifyCodeAttempts)
 		if err != nil {
-			slog.Error("failed to consume verification code", "email", email, "error", err)
+			slog.Error("failed to consume verification code", "email", logredact.MaskEmail(email), "error", err)
 			return ErrInvalidVerifyCode
 		}
 		switch status {
@@ -504,7 +510,7 @@ func (s *EmailService) VerifyCode(ctx context.Context, email, code string) error
 			return ErrInvalidVerifyCode
 		}
 		if err := s.cache.SetVerificationCode(ctx, email, data, remaining); err != nil {
-			slog.Error("failed to update verification attempt count", "email", email, "error", err)
+			slog.Error("failed to update verification attempt count", "email", logredact.MaskEmail(email), "error", err)
 		}
 		if data.Attempts >= maxVerifyCodeAttempts {
 			return ErrVerifyCodeMaxAttempts
@@ -514,7 +520,7 @@ func (s *EmailService) VerifyCode(ctx context.Context, email, code string) error
 
 	// 验证成功，删除验证码
 	if err := s.cache.DeleteVerificationCode(ctx, email); err != nil {
-		slog.Error("failed to delete verification code after success", "email", email, "error", err)
+		slog.Error("failed to delete verification code after success", "email", logredact.MaskEmail(email), "error", err)
 	}
 	return nil
 }
@@ -654,12 +660,87 @@ func (s *EmailService) SendPasswordResetEmail(ctx context.Context, email, siteNa
 	return nil
 }
 
+// IssuePasswordResetLink always mints a fresh one-time password reset token,
+// persists it in EmailCache, builds the full reset URL, and attempts to send
+// the notification email (best-effort). Used by subsite owner assisted resets.
+func (s *EmailService) IssuePasswordResetLink(ctx context.Context, email, siteName, resetURLBase string, locale ...string) (string, bool, error) {
+	if s == nil || s.cache == nil {
+		return "", false, ErrServiceUnavailable
+	}
+	token, err := s.GeneratePasswordResetToken()
+	if err != nil {
+		return "", false, fmt.Errorf("generate token: %w", err)
+	}
+	data := &PasswordResetTokenData{
+		Token:     token,
+		CreatedAt: time.Now(),
+	}
+	if err := s.cache.SetPasswordResetToken(ctx, email, data, passwordResetTokenTTL); err != nil {
+		return "", false, fmt.Errorf("save reset token: %w", err)
+	}
+
+	fullResetURL := fmt.Sprintf("%s?email=%s&token=%s", resetURLBase, url.QueryEscape(email), url.QueryEscape(token))
+
+	if s.notificationEmailService != nil {
+		sendErr := s.notificationEmailService.Send(ctx, NotificationEmailSendInput{
+			Event:          NotificationEmailEventAuthPasswordReset,
+			Locale:         firstEmailLocale(locale),
+			RecipientEmail: email,
+			RecipientName:  emailRecipientName(email),
+			Variables: map[string]string{
+				"reset_url":          fullResetURL,
+				"expires_in_minutes": strconv.Itoa(int(passwordResetTokenTTL / time.Minute)),
+			},
+		})
+		if sendErr == nil {
+			return fullResetURL, true, nil
+		}
+		if !shouldFallbackNotificationEmail(sendErr) {
+			slog.Warn("subsite password reset templated email failed", "recipient_hash", notificationEmailHash(email), "error", sendErr)
+			return fullResetURL, false, nil
+		}
+	}
+
+	subject := fmt.Sprintf("[%s] 密码重置通知", siteName)
+	body := s.buildPasswordResetEmailBody(fullResetURL, siteName)
+	if sendErr := s.SendEmail(ctx, email, subject, body); sendErr != nil {
+		slog.Warn("subsite password reset email send failed", "recipient_hash", notificationEmailHash(email), "error", sendErr)
+		return fullResetURL, false, nil
+	}
+	return fullResetURL, true, nil
+}
+
+// SendSubsitePasswordResetNotice sends a best-effort security notice after an
+// administrator or subsite owner sets a temporary password. It NEVER includes
+// the temporary password itself in the email body.
+func (s *EmailService) SendSubsitePasswordResetNotice(ctx context.Context, email, siteName, reason string) bool {
+	if s == nil {
+		return false
+	}
+	safeSite := html.EscapeString(strings.TrimSpace(siteName))
+	if safeSite == "" {
+		safeSite = "Sub2API"
+	}
+	safeReason := html.EscapeString(strings.TrimSpace(reason))
+	subject := fmt.Sprintf("[%s] 账户密码已被重置", safeSite)
+	body := fmt.Sprintf(
+		"<p>您好，您的 %s 账户密码已由站点管理员重置，所有历史登录会话与个人访问令牌已失效。</p><p>操作说明：%s</p><p>如非本人联系管理员操作，请立即重新设置密码并启用双因素认证。</p>",
+		safeSite,
+		safeReason,
+	)
+	if err := s.SendEmail(ctx, email, subject, body); err != nil {
+		slog.Warn("subsite password reset notice email failed", "recipient_hash", notificationEmailHash(email), "error", err)
+		return false
+	}
+	return true
+}
+
 // SendPasswordResetEmailWithCooldown sends password reset email with cooldown check (called by queue worker)
 // This method wraps SendPasswordResetEmail with email cooldown to prevent email bombing
 func (s *EmailService) SendPasswordResetEmailWithCooldown(ctx context.Context, email, siteName, resetURL string, locale ...string) error {
 	// Check email cooldown to prevent email bombing
 	if s.cache.IsPasswordResetEmailInCooldown(ctx, email) {
-		slog.Info("password reset email skipped due to cooldown", "email", email)
+		slog.Info("password reset email skipped due to cooldown", "email", logredact.MaskEmail(email))
 		return nil // Silent success to prevent revealing cooldown to attackers
 	}
 
@@ -670,7 +751,7 @@ func (s *EmailService) SendPasswordResetEmailWithCooldown(ctx context.Context, e
 
 	// Set cooldown marker (Redis TTL handles expiration)
 	if err := s.cache.SetPasswordResetEmailCooldown(ctx, email, passwordResetEmailCooldown); err != nil {
-		slog.Error("failed to set password reset cooldown", "email", email, "error", err)
+		slog.Error("failed to set password reset cooldown", "email", logredact.MaskEmail(email), "error", err)
 	}
 
 	return nil
@@ -700,7 +781,7 @@ func (s *EmailService) ConsumePasswordResetToken(ctx context.Context, email, tok
 
 	// Delete after verification (one-time use)
 	if err := s.cache.DeletePasswordResetToken(ctx, email); err != nil {
-		slog.Error("failed to delete password reset token after consumption", "email", email, "error", err)
+		slog.Error("failed to delete password reset token after consumption", "email", logredact.MaskEmail(email), "error", err)
 	}
 	return nil
 }

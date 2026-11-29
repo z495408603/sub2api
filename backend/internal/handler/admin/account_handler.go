@@ -28,7 +28,9 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
@@ -69,6 +71,9 @@ type AccountHandler struct {
 	modelWhitelistAutoSync  *service.ModelWhitelistAutoSyncService
 	ollamaCloudUsage        *service.OllamaCloudUsageService
 	codexTicketSettings     *service.SettingService
+	totpService             *service.TotpService
+	userService             *service.UserService
+	settingService          *service.SettingService
 	cfg                     *config.Config
 }
 
@@ -84,6 +89,14 @@ func (h *AccountHandler) SetOllamaCloudUsageService(usage *service.OllamaCloudUs
 // SetCodexTicketSettings supplies the live policy without mutating shared config.
 func (h *AccountHandler) SetCodexTicketSettings(settings *service.SettingService) {
 	h.codexTicketSettings = settings
+}
+
+// SetStepUpDependencies wires the step-up 2FA gate used by conditional checks
+// (e.g. changing an account's base_url / api_base_urls).
+func (h *AccountHandler) SetStepUpDependencies(totp *service.TotpService, users *service.UserService, settings *service.SettingService) {
+	h.totpService = totp
+	h.userService = users
+	h.settingService = settings
 }
 
 // NewAccountHandler creates a new admin account handler
@@ -1169,6 +1182,23 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
 
+	// base_url / api_base_urls 是服务端主动出站的目标地址：改到内网等于把账号
+	// 变成内网请求代理。只有真实变更才要求 step-up，普通编辑不打断。
+	var outboundChange *accountOutboundCredentialChange
+	if credentialsTouchOutbound(req.Credentials) {
+		existing, loadErr := h.adminService.GetAccount(c.Request.Context(), accountID)
+		if loadErr != nil {
+			response.ErrorFrom(c, loadErr)
+			return
+		}
+		outboundChange = detectAccountOutboundChange(existing.Credentials, req.Credentials)
+		if outboundChange != nil {
+			if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
+				return
+			}
+		}
+	}
+
 	account, err := h.adminService.UpdateAccount(c.Request.Context(), accountID, &service.UpdateAccountInput{
 		Name:                  req.Name,
 		Notes:                 req.Notes,
@@ -1202,6 +1232,11 @@ func (h *AccountHandler) Update(c *gin.Context) {
 
 		response.ErrorFrom(c, err)
 		return
+	}
+
+	if outboundChange != nil {
+		// 审计里记录旧/新地址（不含任何密钥），便于事后追溯是否改向内网。
+		middleware.SetAuditExtra(c, outboundChange.auditFields())
 	}
 
 	// OpenAI APIKey: credentials 修改后重新探测上游能力（base_url/api_key 可能变更）。
@@ -1418,7 +1453,9 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 		tokenInfo, err := h.openaiOAuthService.RefreshAccountToken(ctx, account)
 		if err != nil {
 			// 刷新失败但 access_token 可能仍有效，尝试设置隐私
-			h.adminService.EnsureOpenAIPrivacy(ctx, account)
+			service.AfterAccountCommit(ctx, func(committed context.Context) {
+				h.adminService.EnsureOpenAIPrivacy(committed, account)
+			})
 			return nil, "", err
 		}
 
@@ -1470,7 +1507,10 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 			if updateErr != nil {
 				return nil, "", fmt.Errorf("failed to update credentials: %w", updateErr)
 			}
-			h.adminService.EnsureAntigravityPrivacy(ctx, updatedAccount)
+			h.invalidateScopedAccountToken(ctx, updatedAccount)
+			service.AfterAccountCommit(ctx, func(committed context.Context) {
+				h.adminService.EnsureAntigravityPrivacy(committed, updatedAccount)
+			})
 			return updatedAccount, "missing_project_id_temporary", nil
 		}
 
@@ -1526,17 +1566,19 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 		return nil, "", err
 	}
 
-	// 刷新成功后，清除 token 缓存，确保下次请求使用新 token
-	if h.tokenCacheInvalidator != nil {
-		if invalidateErr := h.tokenCacheInvalidator.InvalidateToken(ctx, updatedAccount); invalidateErr != nil {
-			log.Printf("[WARN] Failed to invalidate token cache for account %d: %v", updatedAccount.ID, invalidateErr)
+	service.AfterAccountCommit(ctx, func(ctx context.Context) {
+		// 刷新成功后，清除 token 缓存，确保下次请求使用新 token
+		if h.tokenCacheInvalidator != nil {
+			if invalidateErr := h.tokenCacheInvalidator.InvalidateToken(ctx, updatedAccount); invalidateErr != nil {
+				log.Printf("[WARN] Failed to invalidate token cache for account %d: %v", updatedAccount.ID, invalidateErr)
+			}
 		}
-	}
 
-	// OpenAI OAuth: 刷新成功后检查并设置 privacy_mode
-	h.adminService.EnsureOpenAIPrivacy(ctx, updatedAccount)
-	// Antigravity OAuth: 刷新成功后检查并设置 privacy_mode
-	h.adminService.EnsureAntigravityPrivacy(ctx, updatedAccount)
+		// OpenAI OAuth: 刷新成功后检查并设置 privacy_mode
+		h.adminService.EnsureOpenAIPrivacy(ctx, updatedAccount)
+		// Antigravity OAuth: 刷新成功后检查并设置 privacy_mode
+		h.adminService.EnsureAntigravityPrivacy(ctx, updatedAccount)
+	})
 
 	return updatedAccount, "", nil
 }
@@ -1695,7 +1737,14 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 
 // GetStats handles getting account statistics
 // GET /api/v1/admin/accounts/:id/stats
-const accountStatsRequestTimeout = 180 * time.Second
+const (
+	// accountStatsRequestTimeout is the outer deadline for this endpoint. The
+	// repository applies its own 90s database budget (60s per statement), so a
+	// hopeless aggregation still ends in a readable 503 inside the ~100s
+	// Cloudflare origin limit instead of a hung request; the extra headroom only
+	// covers response assembly.
+	accountStatsRequestTimeout = 100 * time.Second
+)
 
 func (h *AccountHandler) GetStats(c *gin.Context) {
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -1717,13 +1766,21 @@ func (h *AccountHandler) GetStats(c *gin.Context) {
 	endTime := timezone.StartOfDay(now.AddDate(0, 0, 1))
 	startTime := timezone.StartOfDay(now.AddDate(0, 0, -days+1))
 
-	// Account history aggregation can be expensive on installations with a
-	// large usage log. Bound this endpoint independently so it can take up to
-	// 180s without changing the timeout behavior of other admin APIs.
 	statsCtx, cancel := context.WithTimeout(c.Request.Context(), accountStatsRequestTimeout)
 	defer cancel()
 	stats, err := h.accountUsageService.GetAccountUsageStats(statsCtx, accountID, startTime, endTime)
 	if err != nil {
+		if usagestats.IsStatsTimeout(err) {
+			// The aggregate is covered by an index for the daily series, but the
+			// model/endpoint breakdowns still read the heap. When this account's
+			// window is too large for the database budget, tell the admin to
+			// narrow it instead of returning a generic 500.
+			log.Printf("[WARN] account stats timed out (account_id=%d days=%d): %v", accountID, days, err)
+			response.ErrorWithDetails(c, http.StatusServiceUnavailable,
+				fmt.Sprintf("Account usage stats for the last %d days timed out; retry with a smaller days window", days),
+				"STATS_TIMEOUT", nil)
+			return
+		}
 		response.ErrorFrom(c, err)
 		return
 	}
@@ -2331,6 +2388,19 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 		return
 	}
 
+	// 批量改 credentials 同样能改写 base_url / api_base_urls：要求 step-up，
+	// 否则单条更新上的门控可以绕过。
+	if credentialsTouchOutbound(req.Credentials) {
+		if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
+			return
+		}
+		middleware.SetAuditExtra(c, map[string]any{
+			"changed":                   true,
+			"account_base_url_new":      truncateAddress(normalizeOutboundAddress(req.Credentials[credentialKeyBaseURL])),
+			"account_api_base_urls_new": summarizeAPIBaseURLs(req.Credentials[credentialKeyAPIBaseURLs]),
+		})
+	}
+
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
 
@@ -2819,6 +2889,10 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 		return
 	}
 
+	h.respondAvailableModels(c, account)
+}
+
+func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service.Account) {
 	// TypeSafe accounts serve only the native System One model.
 	if account.IsTypeSafe() {
 		response.Success(c, []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}})

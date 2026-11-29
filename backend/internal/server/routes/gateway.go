@@ -46,6 +46,13 @@ func RegisterGatewayRoutes(
 	// Risk markers outlive the process only when a shared store exists; without
 	// Redis they stay process-local, matching the detector's own degradation.
 	service.ConfigureAPIKeyRiskStore(middleware.NewRedisAPIKeyRiskStore(redisClient))
+	// The same event must also leave a durable audit row: production runs the
+	// process log at ERROR level, so the structured WARN line written by the
+	// detector never reaches the operator. Record only enqueues, so the gateway
+	// hot path is unaffected.
+	if h != nil && h.Admin != nil && h.Admin.AuditLog != nil {
+		service.ConfigureAPIKeyRiskAuditSink(h.Admin.AuditLog.AuditService().Record)
+	}
 	// Distinct-user IP sharing detection runs before the notice middleware so an
 	// IP that is appended by this very request is throttled immediately.
 	ipSharing := middleware.GatewayIPSharing(settingService, middleware.NewIPKeySharingDetector(settingService, redisClient), apiKeyService)
@@ -62,7 +69,7 @@ func RegisterGatewayRoutes(
 	}
 	capture := func(c *gin.Context) { c.Next() }
 	if h.Admin != nil && h.Admin.RequestCapture != nil {
-		capture = middleware.RequestCapture(h.Admin.RequestCapture.Manager)
+		capture = middleware.RequestCapture(h.Admin.RequestCapture.Manager, settingService.SmallRequestRecorder())
 	}
 	// Composite routing runs before the concrete gateway handler. Install the
 	// same request mode here so a route/model-list lookup cannot bypass the
@@ -80,16 +87,16 @@ func RegisterGatewayRoutes(
 	// 保证校验发生在合成路由改写与调度之前，且只看客户端书写的模型名。
 	groupModelAllowlist := middleware.GroupModelAllowlist()
 
+	// 请求体同名字段歧义拒绝（GHSA-p3r4-jcm3-2hph）：一次性解析器取第一个 model 计费，
+	// 重写路径取最后一个转发，两者分叉就能低价计费、高价调用。紧跟白名单之后、
+	// 合成路由改写与调度之前拒绝，所有分组生效。
+	rejectConflictingFields := middleware.RejectConflictingRequestFields()
+
 	isOpenAIResponsesCompatibleGatewayPlatform := func(c *gin.Context) bool {
-		switch getGroupPlatform(c) {
-		case service.PlatformOpenAI, service.PlatformGrok,
-			service.PlatformKimi, service.PlatformZhipu, service.PlatformDeepseek, service.PlatformMiniMax,
-			service.PlatformCline, service.PlatformCommandCode:
-			// 国产 OpenAI 兼容供应商与 openai/grok 一样经 OpenAI 网关转发。
-			return true
-		default:
-			return false
-		}
+		// 国产 OpenAI 兼容供应商与 openai/grok 一样经 OpenAI 网关转发。
+		// 判定集中在 service.IsOpenAIResponsesCompatibleGatewayPlatform，路由与测试
+		// 共用同一份平台集合，避免「新增平台只改一处」的漂移。
+		return service.IsOpenAIResponsesCompatibleGatewayPlatform(getGroupPlatform(c))
 	}
 	countTokensHandler := func(c *gin.Context) {
 		switch getGroupPlatform(c) {
@@ -239,7 +246,9 @@ func RegisterGatewayRoutes(
 	gateway.Use(ipSharing)
 	gateway.Use(ipNotice)
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
+	registerKeySelfServiceRoutes(gateway, h, redisClient)
 	gateway.Use(groupModelAllowlist)
+	gateway.Use(rejectConflictingFields)
 	gateway.Use(compositeTarget)
 	gateway.Use(requireGroupAnthropic)
 	{
@@ -284,6 +293,9 @@ func RegisterGatewayRoutes(
 		// DeepSeek standalone tools (Search / Fetch)：原始 JSON，透传到 deepseek 账号。
 		gateway.POST("/tools/search", h.OpenAIGateway.DeepSeekToolsSearch)
 		gateway.POST("/tools/fetch", h.OpenAIGateway.DeepSeekToolsFetch)
+		gateway.POST("/tools/asr", h.OpenAIGateway.DeepSeekToolsASR)
+		gateway.POST("/tools/tts", h.OpenAIGateway.DeepSeekToolsTTS)
+		gateway.POST("/tools/ocr", h.OpenAIGateway.DeepSeekToolsOCR)
 		gateway.GET("/responses", func(c *gin.Context) {
 			h.OpenAIGateway.ResponsesWebSocket(c)
 		})
@@ -395,7 +407,7 @@ func RegisterGatewayRoutes(
 	// Ark native task management keeps ordinary key authentication and routing.
 	ark := r.Group("/api/v3")
 	ark.Use(bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth))
-	ark.Use(capture, ipSharing, ipNotice, groupModelAllowlist, compositeTarget)
+	ark.Use(capture, ipSharing, ipNotice, groupModelAllowlist, rejectConflictingFields, compositeTarget)
 	ark.POST("/contents/generations/tasks", h.OpenAIGateway.SeedanceTasks)
 	ark.GET("/contents/generations/tasks/:task_id", h.OpenAIGateway.SeedanceTasks)
 	ark.DELETE("/contents/generations/tasks/:task_id", h.OpenAIGateway.SeedanceTasks)
@@ -410,6 +422,7 @@ func RegisterGatewayRoutes(
 	gemini.Use(middleware.APIKeyAuthWithSubscriptionGoogle(apiKeyService, subscriptionService, cfg))
 	gemini.Use(capture, ipSharing, ipNotice)
 	gemini.Use(groupModelAllowlist)
+	gemini.Use(rejectConflictingFields)
 	gemini.Use(compositeGeminiTarget)
 	gemini.Use(requireGroupGoogle)
 	gemini.POST("/cachedContents", h.Gateway.GeminiCachedContentsCreate)
@@ -436,7 +449,7 @@ func RegisterGatewayRoutes(
 	// 根路径别名共用中间件链：白名单准入在 apiKeyAuth 之后、compositeTarget
 	// 之前，避免逐条路由手工维护链导致漏挂。
 	rootRoute := func(method, path string, limit gin.HandlerFunc, handler gin.HandlerFunc) {
-		r.Handle(method, path, limit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), regional, capture, ipSharing, ipNotice, groupModelAllowlist, compositeTarget, requireGroupAnthropic, handler)
+		r.Handle(method, path, limit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), regional, capture, ipSharing, ipNotice, groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic, handler)
 	}
 	rootRoute(http.MethodPost, "/responses", bodyLimit, responsesHandler)
 	rootRoute(http.MethodPost, "/responses/*subpath", bodyLimit, guardResponsesSubpath(responsesHandler))
@@ -448,7 +461,7 @@ func RegisterGatewayRoutes(
 	rootRoute(http.MethodGet, "/models/:model", bodyLimit, h.Gateway.Models)
 	rootRoute(http.MethodPost, "/messages/count_tokens", bodyLimit, countTokensHandler)
 	codexDirect := r.Group("/backend-api/codex")
-	codexDirect.Use(bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), regional, capture, ipSharing, ipNotice, groupModelAllowlist, compositeTarget, requireGroupAnthropic)
+	codexDirect.Use(bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), regional, capture, ipSharing, ipNotice, groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic)
 	{
 		codexDirect.POST("/realtime/calls", h.OpenAIGateway.Live)
 		codexDirect.GET("/:call_id", h.OpenAIGateway.LiveSideband)
@@ -564,6 +577,7 @@ func RegisterGatewayRoutes(
 	antigravityV1.Use(ipSharing)
 	antigravityV1.Use(ipNotice)
 	antigravityV1.Use(groupModelAllowlist)
+	antigravityV1.Use(rejectConflictingFields)
 	antigravityV1.Use(requireGroupAnthropic)
 	{
 		antigravityV1.POST("/messages", h.Gateway.Messages)
@@ -582,6 +596,7 @@ func RegisterGatewayRoutes(
 	antigravityV1Beta.Use(ipSharing)
 	antigravityV1Beta.Use(ipNotice)
 	antigravityV1Beta.Use(groupModelAllowlist)
+	antigravityV1Beta.Use(rejectConflictingFields)
 	antigravityV1Beta.Use(requireGroupGoogle)
 	{
 		antigravityV1Beta.GET("/models", h.Gateway.GeminiV1BetaListModels)
@@ -653,81 +668,85 @@ func compositeTargetPlatformMiddlewareResolved(resolver *service.CompositeRouteR
 		resolver = service.NewCompositeRouteResolver(nil)
 	}
 	return func(c *gin.Context) {
-		apiKey, ok := middleware.GetAPIKeyFromContext(c)
-		if !ok || apiKey == nil || apiKey.Group == nil {
-			c.Next()
+		if !prepareCompositeTargetPlatform(c, resolver, upstream, snapshotOnly...) {
 			return
 		}
-		if !apiKey.UsesRequestTargetPlatform() && upstream == nil {
-			c.Next()
-			return
-		}
-		if c.Request == nil || c.Request.Method == http.MethodGet {
-			c.Next()
-			return
-		}
-		if len(snapshotOnly) > 0 && snapshotOnly[0] {
-			c.Request = c.Request.WithContext(service.WithSchedulerSnapshotOnly(c.Request.Context()))
-		}
+		c.Next()
+	}
+}
 
-		body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
-		if err != nil {
-			status := http.StatusBadRequest
-			message := "Failed to read request body"
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				status = http.StatusRequestEntityTooLarge
-				message = "Request body is too large"
-			}
-			c.JSON(status, gin.H{"error": gin.H{"type": "invalid_request_error", "message": message}})
-			c.Abort()
-			return
-		}
+func prepareCompositeTargetPlatform(c *gin.Context, resolver *service.CompositeRouteResolver, upstream service.UpstreamPlatformResolver, snapshotOnly ...bool) bool {
+	apiKey, ok := middleware.GetAPIKeyFromContext(c)
+	if !ok || apiKey == nil || apiKey.Group == nil {
+		return true
+	}
+	if !apiKey.UsesRequestTargetPlatform() && upstream == nil {
+		return true
+	}
+	if c.Request == nil || c.Request.Method == http.MethodGet {
+		return true
+	}
+	if len(snapshotOnly) > 0 && snapshotOnly[0] {
+		c.Request = c.Request.WithContext(service.WithSchedulerSnapshotOnly(c.Request.Context()))
+	}
 
-		// Live 入口按 session.model 分发并改写（与白名单准入、Live handler 的
-		// 解析保持一致），避免顶层 model 别名与 session 模型不一致时改错对象。
-		routePath := c.FullPath()
-		model := requestmodel.FromBodyForRoute(routePath, c.GetHeader("Content-Type"), body)
-		if apiKey.Group.Platform == service.PlatformComposite {
-			if model != "" {
-				decision, err := resolver.Resolve(c.Request.Context(), apiKey.Group.ID, model, compositeRouteEndpointForPath(c.Request.URL.Path))
-				if err != nil {
-					status := http.StatusInternalServerError
-					if errors.Is(err, service.ErrCompositeRouteCacheNotReady) {
-						// A cold immutable projection is a transient readiness condition.
-						// Returning 503 lets clients retry after the background refresh,
-						// while avoiding accidental detector routing that could bypass an
-						// explicit administrator route.
-						status = http.StatusServiceUnavailable
-						c.Header("Retry-After", "1")
-					}
-					c.JSON(status, gin.H{"error": gin.H{"type": "server_error", "message": "Failed to resolve composite model route"}})
-					c.Abort()
-					return
+	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
+	if err != nil {
+		status := http.StatusBadRequest
+		message := "Failed to read request body"
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			status = http.StatusRequestEntityTooLarge
+			message = "Request body is too large"
+		}
+		c.JSON(status, gin.H{"error": gin.H{"type": "invalid_request_error", "message": message}})
+		c.Abort()
+		return false
+	}
+
+	// Live 入口按 session.model 分发并改写（与白名单准入、Live handler 的
+	// 解析保持一致），避免顶层 model 别名与 session 模型不一致时改错对象。
+	routePath := c.FullPath()
+	model := requestmodel.FromBodyForRoute(routePath, c.GetHeader("Content-Type"), body)
+	if apiKey.Group.Platform == service.PlatformComposite {
+		if model != "" {
+			decision, err := resolver.Resolve(c.Request.Context(), apiKey.Group.ID, model, compositeRouteEndpointForPath(c.Request.URL.Path))
+			if err != nil {
+				status := http.StatusInternalServerError
+				if errors.Is(err, service.ErrCompositeRouteCacheNotReady) {
+					// A cold immutable projection is a transient readiness condition.
+					// Returning 503 lets clients retry after the background refresh,
+					// while avoiding accidental detector routing that could bypass an
+					// explicit administrator route.
+					status = http.StatusServiceUnavailable
+					c.Header("Retry-After", "1")
 				}
-				if decision.Matched {
-					c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
-					if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" && upstreamModel != model && gjson.ValidBytes(body) {
-						if _, modelPath := requestmodel.JSONModelPathForRoute(routePath, body); modelPath != "" {
-							if rewritten, rewriteErr := sjson.SetBytes(body, modelPath, upstreamModel); rewriteErr == nil {
-								body = rewritten
-							}
+				c.JSON(status, gin.H{"error": gin.H{"type": "server_error", "message": "Failed to resolve composite model route"}})
+				c.Abort()
+				return false
+			}
+			if decision.Matched {
+				c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
+				if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" && upstreamModel != model && gjson.ValidBytes(body) {
+					if _, modelPath := requestmodel.JSONModelPathForRoute(routePath, body); modelPath != "" {
+						if rewritten, rewriteErr := sjson.SetBytes(body, modelPath, upstreamModel); rewriteErr == nil {
+							body = rewritten
 						}
 					}
 				}
 			}
-		} else if model != "" {
-			if upstream != nil {
-				if platform, ok := upstream.UpstreamPlatformForModel(c.Request.Context(), apiKey, model); ok {
-					c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), platform))
-				}
-			} else if platform, ok := service.DetectModelPlatform(model); ok {
+		}
+	} else if model != "" {
+		if upstream != nil {
+			if platform, ok := upstream.UpstreamPlatformForModel(c.Request.Context(), apiKey, model); ok {
 				c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), platform))
 			}
+		} else if platform, ok := service.DetectModelPlatform(model); ok {
+			c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), platform))
 		}
-		requestmodel.ResetRequestBody(c.Request, body)
-		c.Next()
 	}
+	requestmodel.ResetRequestBody(c.Request, body)
+	return true
 }
 
 func compositeGeminiTargetPlatformMiddleware(resolver *service.CompositeRouteResolver, snapshotOnly ...bool) gin.HandlerFunc {

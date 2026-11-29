@@ -107,11 +107,20 @@ func (r *Repo) FreePoolCount(ctx context.Context, family string) (int64, error) 
 }
 
 // ExistingAssignment returns the user's current assignment for a family, or
-// nil when none exists.
+// nil when none exists. Rotation keeps the retired rows as disabled history, so
+// the active row always wins over any older disabled one.
 func (r *Repo) ExistingAssignment(ctx context.Context, userID int64, family string) (*Assignment, error) {
-	row := r.db.QueryRowContext(ctx,
+	return lookupAssignment(ctx, r.db, userID, family)
+}
+
+func lookupAssignment(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, userID int64, family string) (*Assignment, error) {
+	row := db.QueryRowContext(ctx,
 		`SELECT id, user_id, chain, address, derivation_index, status
-		   FROM deposit_addresses WHERE user_id = $1 AND chain = $2`,
+		   FROM deposit_addresses WHERE user_id = $1 AND chain = $2
+		  ORDER BY (status = 'active') DESC, id DESC
+		  LIMIT 1`,
 		userID, family)
 	var a Assignment
 	err := row.Scan(&a.ID, &a.UserID, &a.Family, &a.Address, &a.DerivationIndex, &a.Status)
@@ -138,6 +147,18 @@ func (r *Repo) AssignFromPool(ctx context.Context, userID int64, family string) 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// The partial index only protects active rows. Serialize first assignment
+	// per user and family, then check for any row, including disabled ones, so
+	// a concurrent request cannot allocate a replacement for a disabled address.
+	if _, err := tx.ExecContext(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended('crypto.deposit_assignment:' || $1::bigint::text || ':' || $2::text, 0))`,
+		userID, family); err != nil {
+		return nil, fmt.Errorf("lock deposit assignment: %w", err)
+	}
+	if existing, err := lookupAssignment(ctx, tx, userID, family); err != nil || existing != nil {
+		return existing, err
+	}
+
 	var poolID, index int64
 	var address string
 	err = tx.QueryRowContext(ctx,
@@ -158,7 +179,7 @@ func (r *Repo) AssignFromPool(ctx context.Context, userID int64, family string) 
 	err = tx.QueryRowContext(ctx,
 		`INSERT INTO deposit_addresses (user_id, chain, address, derivation_index, status)
 		 VALUES ($1, $2, $3, $4, 'active')
-		 ON CONFLICT (user_id, chain) DO NOTHING
+		 ON CONFLICT (user_id, chain) WHERE status = 'active' DO NOTHING
 		 RETURNING id`, userID, family, address, index).Scan(&assignmentID)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Lost a concurrent race; return the winner's assignment.

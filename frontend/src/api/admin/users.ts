@@ -25,7 +25,9 @@ export interface AdminBindAuthIdentityRequest {
 export interface AdminBoundAuthIdentityChannel {
   channel: string
   channel_app_id: string
-  channel_subject: string
+  // channel_subject 同样已 keyed 哈希化：只回显前缀 + 掩码，不返回原文。
+  channel_subject_prefix?: string
+  channel_subject_masked: string
   metadata: Record<string, unknown> | null
   created_at: string
   updated_at: string
@@ -35,7 +37,9 @@ export interface AdminBoundAuthIdentity {
   user_id: number
   provider_type: string
   provider_key: string
-  provider_subject: string
+  // subject 已哈希化：接口只回显前缀与掩码，不再返回完整明文。
+  provider_subject_prefix?: string
+  provider_subject_masked: string
   verified_at?: string | null
   issuer?: string | null
   metadata: Record<string, unknown> | null
@@ -141,7 +145,11 @@ export async function create(userData: {
   username?: string
   notes?: string
   role?: 'admin' | 'user'
-  balance?: number
+  /**
+   * 建号不允许写非零余额（后端会 400）：余额调整走 updateBalance（step-up + 流水）。
+   * 显式 0 仍允许，用于覆盖系统默认初始余额。
+   */
+  balance?: 0
   concurrency?: number
   rpm_limit?: number
   allowed_groups?: number[] | null
@@ -214,6 +222,32 @@ export async function batchUpdateLimits(
   return data
 }
 
+/** Active non-admin user whose inbox identity matches a blacklisted email. */
+export interface BlacklistedEmailUser {
+  id: number
+  email: string
+  username: string
+}
+
+/** Find active non-admin users whose email (or an alias of it) is in the given list. */
+export async function findBlacklistedEmailUsers(
+  emails: string[]
+): Promise<{ items: BlacklistedEmailUser[]; total: number }> {
+  const { data } = await apiClient.post<{ items: BlacklistedEmailUser[]; total: number }>(
+    '/admin/users/blacklist-matches',
+    { emails }
+  )
+  return data
+}
+
+/** Disable multiple users; admins and already-disabled users are skipped. */
+export async function batchDisable(userIds: number[]): Promise<{ affected: number }> {
+  const { data } = await apiClient.post<{ affected: number }>('/admin/users/batch-disable', {
+    user_ids: userIds
+  })
+  return data
+}
+
 /**
  * Toggle user status
  * @param id - User ID
@@ -277,6 +311,9 @@ export interface BalanceHistoryItem {
   group_id: number | null
   validity_days: number
   notes: string
+  // Synthetic ledger rows only (crypto_revoke): structured pointer back to the
+  // chain deposit, e.g. crypto_deposit:<deposit_id>:<chain>:<tx_hash>:<log_index>.
+  source_ref?: string
   user?: { id: number; email: string } | null
   group?: { id: number; name: string } | null
 }
@@ -422,6 +459,45 @@ export interface UserGroupLoad {
   models?: string[]
 }
 
+/**
+ * 管理员「破玻璃」重置用户 2FA 的结果（POST /admin/users/:id/reset-2fa）。
+ *
+ * 只重置 TOTP：`passkey_bound` 为 true 时该用户的 Passkey 仍然有效，登录仍需
+ * Passkey；`remaining_factors` 是重置后仍需验证的因子清单。
+ */
+export interface ResetUser2FAResponse {
+  user_id: number
+  email: string
+  target_role: string
+  target_is_admin: boolean
+  reason: string
+  totp_previously_enabled: boolean
+  totp_enabled_at?: string
+  totp_enabled: boolean
+  passkey_bound: boolean
+  notification_queued: boolean
+  remaining_factors: string[]
+  revoked_step_up_grants: boolean
+  /**
+   * 重置已提交、但没能完成的善后步骤（session_revocation / notification / audit）；
+   * 空数组表示全部完成。旧后端不返回该字段，所以是可选的。
+   */
+  incomplete_steps?: string[]
+  reset_at: string
+}
+
+/**
+ * 管理员破玻璃重置用户的双因素认证（TOTP）。
+ *
+ * 后端要求：reason 必填 1~500 字（入库前清洗成纯文本）、调用者必须在 60 秒内刚完成 step-up 2FA
+ * （共享的 5 分钟窗口不够新鲜）、不能重置自己、机器凭据一律 403、每个管理员每分钟 3 次 / 每小时 20 次。
+ * 成功后该用户的 TOTP 被清空、全部会话与因子的 step-up 授权被撤销，并发邮件通知用户。
+ */
+export async function resetUser2FA(id: number, reason: string): Promise<ResetUser2FAResponse> {
+  const { data } = await apiClient.post<ResetUser2FAResponse>(`/admin/users/${id}/reset-2fa`, { reason })
+  return data
+}
+
 export interface UserLoadResponse {
   user_id: number
   current_concurrency: number
@@ -448,6 +524,8 @@ export const usersAPI = {
   updateBalance,
   updateConcurrency,
   batchUpdateLimits,
+  findBlacklistedEmailUsers,
+  batchDisable,
   toggleStatus,
   getUserApiKeys,
   getUserUsageStats,
@@ -458,6 +536,7 @@ export const usersAPI = {
   getPlatformQuotas,
   updatePlatformQuotas,
   resetPlatformQuotaWindow,
+  resetUser2FA,
 }
 
 export default usersAPI

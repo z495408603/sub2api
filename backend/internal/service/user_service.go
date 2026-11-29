@@ -10,6 +10,7 @@ import (
 	"fmt"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 	"image"
 	"image/color"
 	stddraw "image/draw"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	xdraw "golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -38,6 +40,7 @@ var (
 	ErrAvatarInvalid            = infraerrors.BadRequest("AVATAR_INVALID", "avatar must be a valid image data URL or http(s) URL")
 	ErrAvatarTooLarge           = infraerrors.BadRequest("AVATAR_TOO_LARGE", "avatar image must be 100KB or smaller")
 	ErrAvatarNotImage           = infraerrors.BadRequest("AVATAR_NOT_IMAGE", "avatar content must be an image")
+	ErrAvatarUnsupportedType    = infraerrors.BadRequest("AVATAR_UNSUPPORTED_TYPE", "avatar must be a PNG, JPEG or WebP image")
 	ErrIdentityProviderInvalid  = infraerrors.BadRequest("IDENTITY_PROVIDER_INVALID", "identity provider is invalid")
 	ErrIdentityRedirectInvalid  = infraerrors.BadRequest("IDENTITY_REDIRECT_INVALID", "identity redirect path is invalid")
 	ErrIdentityUnbindLastMethod = infraerrors.Conflict(
@@ -64,6 +67,95 @@ var (
 	avatarScaleSteps   = []float64{1, 0.92, 0.84, 0.76, 0.68, 0.6, 0.52, 0.44, 0.36}
 	avatarQualitySteps = []int{88, 80, 72, 64, 56, 48, 40, 32}
 )
+
+// allowedUserAvatarContentTypes 是 user_avatars 唯一允许落库的图片类型。
+// 明确排除 image/svg+xml：SVG 可以内嵌 <script>/onload，一旦被当图片内联渲染
+// 或以后改成 v-html/object/iframe 展示，就是存储型 XSS。GIF/BMP 等同样不收，
+// 统一要求 PNG/JPEG/WebP。
+var allowedUserAvatarContentTypes = map[string]struct{}{
+	"image/png":  {},
+	"image/jpeg": {},
+	"image/webp": {},
+}
+
+// normalizeAvatarContentType 取 MIME 主体并转小写：`Image/SVG+XML; charset=utf-8`
+// 与 `image/svg+xml` 必须判定为同一类型，不能靠前缀 image/ 放行。
+func normalizeAvatarContentType(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if i := strings.IndexByte(value, ';'); i >= 0 {
+		value = strings.TrimSpace(value[:i])
+	}
+	return value
+}
+
+func isAllowedUserAvatarContentType(value string) bool {
+	_, ok := allowedUserAvatarContentTypes[normalizeAvatarContentType(value)]
+	return ok
+}
+
+// detectUserAvatarImageMIME 用真实字节判断图片类型，防止声明 image/png 但内容
+// 是 SVG/HTML 的伪造上传。只返回白名单内的 MIME。
+func detectUserAvatarImageMIME(decoded []byte) (string, error) {
+	if len(decoded) == 0 {
+		return "", ErrAvatarNotImage
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(decoded))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return "", ErrAvatarNotImage
+	}
+	switch format {
+	case "png":
+		return "image/png", nil
+	case "jpeg":
+		return "image/jpeg", nil
+	case "webp":
+		return "image/webp", nil
+	default:
+		return "", ErrAvatarUnsupportedType
+	}
+}
+
+// isSupportedStoredUserAvatar 判断库里读出的头像还能不能回给前端。
+// 存量行可能是 image/svg+xml 的 data URL，读取时降级为默认头像而不是 500。
+func isSupportedStoredUserAvatar(avatar *UserAvatar) bool {
+	if avatar == nil {
+		return false
+	}
+	rawURL := strings.TrimSpace(avatar.URL)
+	if rawURL == "" {
+		return false
+	}
+	contentType := normalizeAvatarContentType(avatar.ContentType)
+	if contentType != "" && !isAllowedUserAvatarContentType(contentType) {
+		return false
+	}
+	lowerURL := strings.ToLower(rawURL)
+	if strings.HasPrefix(lowerURL, "data:") {
+		media, _, ok := strings.Cut(strings.TrimPrefix(lowerURL, "data:"), ",")
+		if !ok {
+			return false
+		}
+		mime := normalizeAvatarContentType(media)
+		if !isAllowedUserAvatarContentType(mime) {
+			return false
+		}
+		return contentType == "" || contentType == mime
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed == nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if strings.TrimSpace(parsed.Host) == "" {
+		return false
+	}
+	// 远端头像即使不给 MIME，*.svg 也按 SVG 处理（SVG 能内嵌脚本）。
+	path := strings.ToLower(strings.TrimSpace(parsed.Path))
+	return !strings.HasSuffix(path, ".svg") && !strings.HasSuffix(path, ".svgz")
+}
 
 // UserListFilters contains all filter options for listing users
 type UserListFilters struct {
@@ -227,11 +319,14 @@ type UserAuthIdentityRecord struct {
 	ProviderType    string
 	ProviderKey     string
 	ProviderSubject string
-	VerifiedAt      *time.Time
-	Issuer          *string
-	Metadata        map[string]any
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	// ProviderSubjectPrefix 是落库的展示前缀；过渡期明文列仍在时可用于兼容，
+	// 明文列清空后它是唯一的可展示线索。
+	ProviderSubjectPrefix string
+	VerifiedAt            *time.Time
+	Issuer                *string
+	Metadata              map[string]any
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
 }
 
 type UserIdentitySummary struct {
@@ -252,6 +347,8 @@ type UserIdentitySummary struct {
 
 type UserIdentitySummarySet struct {
 	Email    UserIdentitySummary `json:"email"`
+	GitHub   UserIdentitySummary `json:"github"`
+	Google   UserIdentitySummary `json:"google"`
 	LinuxDo  UserIdentitySummary `json:"linuxdo"`
 	OIDC     UserIdentitySummary `json:"oidc"`
 	WeChat   UserIdentitySummary `json:"wechat"`
@@ -372,6 +469,8 @@ func (s *UserService) GetProfileIdentitySummaries(ctx context.Context, userID in
 
 	summaries := UserIdentitySummarySet{
 		Email:    s.buildEmailIdentitySummary(user, records),
+		GitHub:   s.buildProviderIdentitySummary("github", user, records),
+		Google:   s.buildProviderIdentitySummary("google", user, records),
 		LinuxDo:  s.buildProviderIdentitySummary("linuxdo", user, records),
 		OIDC:     s.buildProviderIdentitySummary("oidc", user, records),
 		WeChat:   s.buildProviderIdentitySummary("wechat", user, records),
@@ -396,11 +495,19 @@ func (s *UserService) applyExplicitProviderAvailability(ctx context.Context, sum
 		SettingKeyWeChatConnectMobileEnabled,
 		SettingKeyWeChatConnectMode,
 		SettingKeyDingTalkConnectEnabled,
+		SettingKeyGitHubOAuthEnabled,
+		SettingKeyGoogleOAuthEnabled,
 	})
 	if err != nil {
 		return
 	}
 
+	if raw, ok := settings[SettingKeyGitHubOAuthEnabled]; ok && strings.TrimSpace(raw) != "" && raw != "true" {
+		disableIdentityBindAction(&summaries.GitHub)
+	}
+	if raw, ok := settings[SettingKeyGoogleOAuthEnabled]; ok && strings.TrimSpace(raw) != "" && raw != "true" {
+		disableIdentityBindAction(&summaries.Google)
+	}
 	if raw, ok := settings[SettingKeyLinuxDoConnectEnabled]; ok && strings.TrimSpace(raw) != "" && raw != "true" {
 		disableIdentityBindAction(&summaries.LinuxDo)
 	}
@@ -551,9 +658,13 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 	}
 
 	if req.Username != nil {
-		// 用户名是首个存储型 XSS 的入口（PUT /api/v1/user）：非登录字段，收紧字符集并限长；
-		// 与当前值相同（存量脏数据回填）或清空时不校验，避免历史用户被卡住。
-		username := strings.TrimSpace(*req.Username)
+		// 用户名是首个存储型 XSS 的入口（PUT /api/v1/user）：非登录字段，入库前先按
+		// 统一规则清洗成纯文本，再收紧字符集并限长；与当前值相同（存量脏数据回填）
+		// 或清空时不校验，避免历史用户被卡住，但清洗后的值仍会覆盖脏数据。
+		username, err := sanitizeUsernameInput(*req.Username, user.Username)
+		if err != nil {
+			return nil, oldConcurrency, err
+		}
 		if username != "" && username != user.Username {
 			if err := ValidateUsername(username); err != nil {
 				return nil, oldConcurrency, err
@@ -656,6 +767,11 @@ func normalizeUserAvatarInput(raw string) (UpsertUserAvatarInput, error) {
 	if strings.TrimSpace(parsed.Host) == "" {
 		return UpsertUserAvatarInput{}, ErrAvatarInvalid
 	}
+	// 远端 URL 无法预知服务器返回的 MIME，但 *.svg 明确是 SVG，直接拒绝。
+	path := strings.ToLower(strings.TrimSpace(parsed.Path))
+	if strings.HasSuffix(path, ".svg") || strings.HasSuffix(path, ".svgz") {
+		return UpsertUserAvatarInput{}, ErrAvatarUnsupportedType
+	}
 
 	return UpsertUserAvatarInput{
 		StorageProvider: "remote_url",
@@ -680,9 +796,14 @@ func normalizeInlineUserAvatarInput(raw string) (UpsertUserAvatarInput, error) {
 		return UpsertUserAvatarInput{}, ErrAvatarInvalid
 	}
 
-	contentType := strings.TrimSpace(meta[:len(meta)-len(";base64")])
-	if contentType == "" || !strings.HasPrefix(strings.ToLower(contentType), "image/") {
+	contentType := meta[:len(meta)-len(";base64")]
+	declaredType := normalizeAvatarContentType(contentType)
+	if declaredType == "" {
 		return UpsertUserAvatarInput{}, ErrAvatarNotImage
+	}
+	if !isAllowedUserAvatarContentType(declaredType) {
+		// 显式拒绝 image/svg+xml 等类型，并把可选项写进错误信息。
+		return UpsertUserAvatarInput{}, ErrAvatarUnsupportedType
 	}
 
 	decoded, err := base64.StdEncoding.DecodeString(encoded)
@@ -691,6 +812,16 @@ func normalizeInlineUserAvatarInput(raw string) (UpsertUserAvatarInput, error) {
 	}
 	if len(decoded) > maxInlineAvatarBytes {
 		return UpsertUserAvatarInput{}, ErrAvatarTooLarge
+	}
+
+	// 以真实字节为准覆盖声明类型：声明的 image/png 必须真的能按 PNG/JPEG/WebP
+	// 解码，否则拒绝（防止用 SVG/HTML 字节伪装成图片落库）。
+	contentType, err = detectUserAvatarImageMIME(decoded)
+	if err != nil {
+		return UpsertUserAvatarInput{}, err
+	}
+	if contentType != declaredType {
+		raw = "data:" + contentType + ";base64," + encoded
 	}
 
 	if len(decoded) > targetAvatarBytes {
@@ -712,6 +843,10 @@ func normalizeInlineUserAvatarInput(raw string) (UpsertUserAvatarInput, error) {
 }
 
 func compressInlineAvatar(decoded []byte) ([]byte, string, error) {
+	// 解码同时校验真实图片类型：只能重压白名单内的格式。
+	if _, err := detectUserAvatarImageMIME(decoded); err != nil {
+		return nil, "", err
+	}
 	src, _, err := image.Decode(bytes.NewReader(decoded))
 	if err != nil {
 		return nil, "", ErrAvatarInvalid
@@ -758,10 +893,9 @@ func (s *UserService) buildEmailIdentitySummary(user *User, records []UserAuthId
 	filtered := filterUserAuthIdentities(records, "email")
 	if len(filtered) > 0 {
 		primary := selectPrimaryUserAuthIdentity(filtered)
+		// 不再回退到 provider_subject 明文：auth_identities 的 subject 只保留
+		// 哈希与展示前缀，邮箱展示一律走 metadata / users.email / provider_key。
 		email := strings.TrimSpace(firstStringIdentityValue(primary.Metadata, "email"))
-		if email == "" {
-			email = strings.TrimSpace(primary.ProviderSubject)
-		}
 		if email == "" || isReservedEmail(email) {
 			email = strings.TrimSpace(user.Email)
 		}
@@ -811,7 +945,7 @@ func (s *UserService) buildProviderIdentitySummary(provider string, user *User, 
 	summary.BoundCount = len(filtered)
 	summary.DisplayName = userAuthIdentityDisplayName(primary)
 	summary.AvatarURL = strings.TrimSpace(firstStringIdentityValue(primary.Metadata, "avatar_url", "suggested_avatar_url", "headimgurl"))
-	summary.SubjectHint = maskOpaqueIdentity(primary.ProviderSubject)
+	summary.SubjectHint = userAuthIdentitySubjectHint(primary)
 	summary.ProviderKey = strings.TrimSpace(primary.ProviderKey)
 	summary.VerifiedAt = primary.VerifiedAt
 	summary.CanUnbind = s.canUnbindProvider(provider, user, records)
@@ -834,7 +968,7 @@ func (s *UserService) canUnbindProvider(provider string, user *User, records []U
 		return true
 	}
 
-	for _, candidate := range []string{"linuxdo", "oidc", "wechat", "dingtalk"} {
+	for _, candidate := range []string{"github", "google", "linuxdo", "oidc", "wechat", "dingtalk"} {
 		if candidate == provider {
 			continue
 		}
@@ -912,6 +1046,10 @@ func buildUserIdentityBindAuthorizeURL(provider, redirectTo string) (string, err
 		path = "/api/v1/auth/oauth/wechat/bind/start"
 	case "dingtalk":
 		path = "/api/v1/auth/oauth/dingtalk/bind/start"
+	case "github":
+		path = "/api/v1/auth/oauth/github/bind/start"
+	case "google":
+		path = "/api/v1/auth/oauth/google/bind/start"
 	default:
 		return "", ErrIdentityProviderInvalid
 	}
@@ -932,6 +1070,10 @@ func normalizeUserIdentityProvider(provider string) string {
 		return "wechat"
 	case "dingtalk":
 		return "dingtalk"
+	case "github":
+		return "github"
+	case "google":
+		return "google"
 	case "email":
 		return "email"
 	default:
@@ -1002,10 +1144,23 @@ func userAuthIdentityDisplayName(record UserAuthIdentityRecord) string {
 	); displayName != "" {
 		return displayName
 	}
-	if subject := strings.TrimSpace(record.ProviderSubject); subject != "" {
-		return subject
+	// 不再回退到完整 subject：只保留掩码提示（由 SubjectHint 展示），
+	// 让 UI 回退到 provider 名称标签而不是把身份 ID 打出来。
+	return ""
+}
+
+// userAuthIdentitySubjectHint 返回身份的可展示掩码：
+//   - 回填后的行直接使用 provider_subject_prefix；
+//   - 过渡期未回填的行用明文 subject 现算前缀（只输出掩码，不回显原文）。
+func userAuthIdentitySubjectHint(record UserAuthIdentityRecord) string {
+	if prefix := strings.TrimSpace(record.ProviderSubjectPrefix); prefix != "" {
+		return MaskAuthSubjectPrefix(prefix)
 	}
-	return strings.TrimSpace(record.ProviderType)
+	if subject := strings.TrimSpace(record.ProviderSubject); subject != "" {
+		// 过渡期明文行现算 keyed hash 再取 hash 前缀，绝不展示 subject 首尾。
+		return MaskAuthSubjectHash(HashAuthIdentitySubject(record.ProviderType, subject))
+	}
+	return ""
 }
 
 func firstStringIdentityValue(values map[string]any, keys ...string) string {
@@ -1174,6 +1329,14 @@ func (s *UserService) hydrateUserAvatar(ctx context.Context, user *User) error {
 	avatar, err := s.userRepo.GetUserAvatar(ctx, user.ID)
 	if err != nil {
 		return err
+	}
+	if avatar != nil && !isSupportedStoredUserAvatar(avatar) {
+		// 存量脏头像（例如 image/svg+xml 的 data URL）降级为默认头像：
+		// 不回前端、也不因为一行历史数据把资料接口打成 500。
+		slog.Warn("ignoring unsupported stored user avatar",
+			"user_id", user.ID,
+			"content_type", avatar.ContentType)
+		avatar = nil
 	}
 	applyUserAvatar(user, avatar)
 	return nil
@@ -1362,7 +1525,7 @@ func verifyNotifyCode(ctx context.Context, cache EmailCache, email, code string)
 			return ErrInvalidVerifyCode
 		}
 		if err := cache.SetNotifyVerifyCode(ctx, email, data, remaining); err != nil {
-			slog.Error("failed to update notify verify code attempts", "email", email, "error", err)
+			slog.Error("failed to update notify verify code attempts", "email", logredact.MaskEmail(email), "error", err)
 		}
 		if data.Attempts >= maxVerifyCodeAttempts {
 			return ErrVerifyCodeMaxAttempts

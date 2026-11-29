@@ -12,9 +12,9 @@
       </p>
     </div>
 
-    <div :class="props.embedded ? 'space-y-4' : 'divide-y divide-gray-100 dark:divide-dark-700'">
+    <div :class="props.embedded ? 'space-y-4' : 'divide-y divide-default'">
       <div v-if="props.embedded">
-        <p class="text-sm font-semibold text-gray-900 dark:text-white">
+        <p class="text-sm font-semibold text-highlighted">
           {{ t('profile.authBindings.title') }}
         </p>
         <p class="mt-1 text-sm text-muted">
@@ -30,54 +30,62 @@
         <div class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div class="flex min-w-0 flex-1 items-start gap-4">
             <div
+              :data-testid="`profile-binding-${item.provider}-icon`"
               :class="providerIconClass(item.provider)"
-              class="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl text-sm font-semibold"
+              class="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl"
             >
               <Icon
                 v-if="item.provider === 'email'"
                 name="mail"
-                size="sm"
+                size="md"
                 class="text-current"
               />
-              <span v-else>{{ providerInitial(item.provider) }}</span>
+              <GitHubMark v-else-if="item.provider === 'github'" class="size-5" />
+              <GoogleMark v-else-if="item.provider === 'google'" class="size-5" />
+              <LinuxDoMark v-else-if="item.provider === 'linuxdo'" class="size-5" />
+              <DingTalkMark v-else-if="item.provider === 'dingtalk'" class="size-5" />
+              <OidcMark v-else-if="item.provider === 'oidc'" class="size-5" />
+              <WeChatMark v-else-if="item.provider === 'wechat'" class="size-5" />
             </div>
 
-            <div class="min-w-0 flex-1 space-y-3">
-              <div class="flex flex-wrap items-center gap-2">
-                <h3 class="font-medium text-gray-900 dark:text-white">
+            <div class="min-w-0 flex-1 space-y-2">
+              <div
+                class="flex flex-wrap items-center gap-2"
+                :class="props.embedded ? 'min-h-9' : 'min-h-11'"
+              >
+                <h3 class="font-medium text-highlighted">
                   {{ item.label }}
                 </h3>
-                <span
+                <UBadge
                   :data-testid="`profile-binding-${item.provider}-status`"
-                  :class="['badge', item.bound ? 'badge-success' : 'badge-gray']"
+                  :color="item.bound ? 'success' : 'neutral'"
+                  variant="subtle"
+                  size="sm"
                 >
                   {{
                     item.bound
                       ? t('profile.authBindings.status.bound')
                       : t('profile.authBindings.status.notBound')
                   }}
-                </span>
+                </UBadge>
               </div>
 
               <p
                 v-if="providerSummary(item.provider)"
-                class="text-sm text-gray-600 dark:text-gray-300"
+                class="text-sm text-default"
               >
                 {{ providerSummary(item.provider) }}
               </p>
 
               <div
                 v-if="hasBindingDetails(item.provider, item.details)"
-                class="grid gap-1 text-sm text-gray-500 dark:text-gray-400"
+                class="grid gap-1 text-sm text-muted"
               >
                 <p
                   v-if="item.provider !== 'email' && item.details?.display_name"
-                  class="font-medium text-gray-700 dark:text-gray-200"
+                  class="font-medium text-highlighted"
                 >
                   {{ item.details.display_name }}
-                </p>
-                <p v-if="item.provider !== 'email' && item.details?.subject_hint">
-                  {{ item.details.subject_hint }}
                 </p>
                 <p v-if="bindingCountLabel(item.details)">
                   {{ bindingCountLabel(item.details) }}
@@ -92,18 +100,20 @@
                 data-testid="profile-binding-email-form"
                 class="grid gap-2 sm:grid-cols-[minmax(0,1.4fr)_auto]"
               >
-                <input
+                <UInput
                   v-model.trim="emailBindingForm.email"
                   data-testid="profile-binding-email-input"
                   type="email"
-                  class="input"
+                  class="w-full"
                   :placeholder="t('profile.authBindings.emailPlaceholder')"
                   :disabled="isSendingEmailCode || isBindingEmail"
                 />
-                <button
+                <UButton
                   data-testid="profile-binding-email-send-code"
                   type="button"
-                  class="btn btn-secondary btn-sm"
+                  color="neutral"
+                  variant="outline"
+                  size="sm"
                   :disabled="isSendingEmailCode || isBindingEmail"
                   @click="sendEmailCode"
                 >
@@ -112,29 +122,30 @@
                       ? t('common.loading')
                       : t('profile.authBindings.sendCodeAction')
                   }}
-                </button>
-                <input
+                </UButton>
+                <UInput
                   v-model.trim="emailBindingForm.verifyCode"
                   data-testid="profile-binding-email-code-input"
                   type="text"
                   inputmode="numeric"
                   maxlength="6"
-                  class="input"
+                  class="w-full"
                   :placeholder="t('profile.authBindings.codePlaceholder')"
                   :disabled="isBindingEmail"
                 />
-                <input
+                <UInput
                   v-model="emailBindingForm.password"
                   data-testid="profile-binding-email-password-input"
                   type="password"
-                  class="input"
+                  class="w-full"
                   :placeholder="emailPasswordPlaceholder"
                   :disabled="isBindingEmail"
                 />
-                <button
+                <UButton
                   data-testid="profile-binding-email-submit"
                   type="button"
-                  class="btn btn-primary btn-sm sm:col-span-2"
+                  size="sm"
+                  class="sm:col-span-2"
                   :disabled="isBindingEmail"
                   @click="bindEmail"
                 >
@@ -143,17 +154,22 @@
                       ? t('common.loading')
                       : emailSubmitActionLabel
                   }}
-                </button>
+                </UButton>
               </div>
             </div>
           </div>
 
-          <div class="flex shrink-0 flex-wrap items-center gap-3">
-            <button
+          <div
+            class="flex shrink-0 flex-wrap items-center gap-3"
+            :class="props.embedded ? 'sm:min-h-9' : 'sm:min-h-11'"
+          >
+            <UButton
               v-if="item.provider === 'email' && compact"
               data-testid="profile-binding-email-toggle"
               type="button"
-              class="btn btn-secondary btn-sm"
+              color="neutral"
+              variant="outline"
+              size="sm"
               @click="toggleEmailForm"
             >
               {{
@@ -161,22 +177,25 @@
                   ? t('profile.authBindings.hideEmailFormAction')
                   : t('profile.authBindings.manageEmailAction')
               }}
-            </button>
-            <button
+            </UButton>
+            <UButton
               v-if="item.canBind"
               :data-testid="`profile-binding-${item.provider}-action`"
               type="button"
-              class="btn btn-primary btn-sm"
+              size="sm"
               @click="startBinding(item.provider)"
             >
               {{ t('profile.authBindings.bindAction', { providerName: item.label }) }}
-            </button>
-            <button
+            </UButton>
+            <UButton
               v-if="item.canUnbind"
               :data-testid="`profile-binding-${item.provider}-unbind`"
               type="button"
-              class="btn btn-secondary btn-sm"
+              color="neutral"
+              variant="outline"
+              size="sm"
               :disabled="unbindingProvider === item.provider"
+              :loading="unbindingProvider === item.provider"
               @click="handleUnbindForItem(item.provider, item.label)"
             >
               {{
@@ -184,7 +203,7 @@
                   ? t('common.loading')
                   : t('profile.authBindings.unbindAction')
               }}
-            </button>
+            </UButton>
           </div>
         </div>
       </div>
@@ -208,6 +227,12 @@ import {
   unbindAuthIdentity,
 } from '@/api/user'
 import Icon from '@/components/icons/Icon.vue'
+import GitHubMark from '@/components/auth/GitHubMark.vue'
+import GoogleMark from '@/components/auth/GoogleMark.vue'
+import LinuxDoMark from '@/components/auth/LinuxDoMark.vue'
+import DingTalkMark from '@/components/auth/DingTalkMark.vue'
+import OidcMark from '@/components/auth/OidcMark.vue'
+import WeChatMark from '@/components/auth/WeChatMark.vue'
 import { useAppStore, useAuthStore } from '@/stores'
 import type { User, UserAuthBindingStatus, UserAuthProvider } from '@/types'
 
@@ -216,6 +241,8 @@ type BindableProvider = Exclude<UserAuthProvider, 'email'>
 const props = withDefaults(
   defineProps<{
     user: User | null
+    githubEnabled?: boolean
+    googleEnabled?: boolean
     linuxdoEnabled?: boolean
     dingtalkEnabled?: boolean
     oidcEnabled?: boolean
@@ -227,6 +254,8 @@ const props = withDefaults(
     compact?: boolean
   }>(),
   {
+    githubEnabled: false,
+    googleEnabled: false,
     linuxdoEnabled: false,
     dingtalkEnabled: false,
     oidcEnabled: false,
@@ -284,8 +313,8 @@ const compact = computed(() => props.compact)
 const rowClass = computed(() =>
   props.embedded
     ? compact.value
-      ? 'rounded-2xl border border-gray-100 bg-white p-4 shadow-xs dark:border-dark-700 dark:bg-dark-900/40'
-      : 'rounded-2xl border border-gray-100 bg-gray-50/70 p-4 dark:border-dark-700 dark:bg-dark-900/30'
+      ? 'rounded-2xl border border-default bg-default p-4 shadow-xs'
+      : 'rounded-2xl border border-default bg-muted/70 p-4'
     : 'px-6 py-5'
 )
 const emailBound = computed(() => getBindingStatus('email'))
@@ -358,7 +387,7 @@ function normalizeBindingStatus(binding: boolean | UserAuthBindingStatus | undef
   if (typeof binding.bound === 'boolean') {
     return binding.bound
   }
-  return Boolean(binding.provider_subject || binding.issuer || binding.provider_key)
+  return Boolean(binding.issuer || binding.provider_key || binding.subject_hint)
 }
 
 function getBindingStatus(provider: UserAuthProvider): boolean {
@@ -405,6 +434,12 @@ function getDisplayableEmail(user: User | null | undefined): string {
 }
 
 function isProviderEnabledForBinding(provider: BindableProvider): boolean {
+  if (provider === 'github') {
+    return props.githubEnabled
+  }
+  if (provider === 'google') {
+    return props.googleEnabled
+  }
   if (provider === 'linuxdo') {
     return props.linuxdoEnabled
   }
@@ -425,6 +460,28 @@ const providerItems = computed(() => [
     canBind: false,
     canUnbind: false,
     details: getBindingDetails('email'),
+  },
+  {
+    provider: 'github' as const,
+    label: t('profile.authBindings.providers.github'),
+    bound: getBindingStatus('github'),
+    canBind:
+      !getBindingStatus('github') &&
+      isProviderEnabledForBinding('github') &&
+      (getBindingDetails('github')?.can_bind ?? true),
+    canUnbind: Boolean(getBindingStatus('github') && getBindingDetails('github')?.can_unbind),
+    details: getBindingDetails('github'),
+  },
+  {
+    provider: 'google' as const,
+    label: t('profile.authBindings.providers.google'),
+    bound: getBindingStatus('google'),
+    canBind:
+      !getBindingStatus('google') &&
+      isProviderEnabledForBinding('google') &&
+      (getBindingDetails('google')?.can_bind ?? true),
+    canUnbind: Boolean(getBindingStatus('google') && getBindingDetails('google')?.can_unbind),
+    details: getBindingDetails('google'),
   },
   {
     provider: 'linuxdo' as const,
@@ -472,34 +529,24 @@ const providerItems = computed(() => [
   },
 ])
 
-function providerInitial(provider: UserAuthProvider): string {
-  if (provider === 'linuxdo') {
-    return 'L'
-  }
-  if (provider === 'dingtalk') {
-    return 'D'
-  }
-  if (provider === 'wechat') {
-    return 'W'
-  }
-  if (provider === 'oidc') {
-    return 'O'
-  }
-  return 'E'
-}
-
 function providerIconClass(provider: UserAuthProvider): string {
+  if (provider === 'github') {
+    return 'bg-muted text-highlighted'
+  }
+  if (provider === 'google') {
+    return 'bg-default ring-1 ring-inset ring-default'
+  }
   if (provider === 'linuxdo') {
-    return 'bg-orange-100 text-orange-600 dark:bg-orange-900/20 dark:text-orange-300'
+    return 'bg-amber-50 ring-1 ring-inset ring-amber-200/70 dark:bg-amber-950/30 dark:ring-amber-800/40'
   }
   if (provider === 'dingtalk') {
-    return 'bg-blue-100 text-blue-600 dark:bg-blue-900/20 dark:text-blue-300'
+    return 'bg-blue-50 text-[#1677FF] dark:bg-blue-950/40 dark:text-[#40A9FF]'
   }
   if (provider === 'wechat') {
-    return 'bg-green-100 text-green-600 dark:bg-green-900/20 dark:text-green-300'
+    return 'bg-emerald-50 text-[#07C160] dark:bg-emerald-950/40 dark:text-[#2BD978]'
   }
   if (provider === 'oidc') {
-    return 'bg-sky-100 text-sky-600 dark:bg-sky-900/20 dark:text-sky-300'
+    return 'bg-sky-50 text-sky-600 dark:bg-sky-950/40 dark:text-sky-400'
   }
   return 'bg-primary-100 text-primary-600 dark:bg-primary-900/20 dark:text-primary-300'
 }
@@ -542,8 +589,8 @@ function hasBindingDetails(
     return false
   }
 
-  const showsProviderIdentityDetails =
-    provider !== 'email' && Boolean(details.display_name || details.subject_hint)
+  // subject_hint 已不再展示（第三方身份 subject 哈希化后只是盲索引前缀，对用户无意义）。
+  const showsProviderIdentityDetails = provider !== 'email' && Boolean(details.display_name)
 
   return Boolean(showsProviderIdentityDetails || bindingCountLabel(details) || bindingNote(details))
 }

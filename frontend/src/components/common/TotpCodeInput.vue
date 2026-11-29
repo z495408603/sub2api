@@ -1,4 +1,6 @@
 <template>
+  <!-- The real <input> is transparent and covers the six cells. outline-hidden: the cells draw the focus ring themselves,
+       so the browser's own ring around the whole row would be a second, heavier frame on top of them. -->
   <div class="totp-code-input relative mx-auto grid w-full max-w-70 grid-cols-6 gap-2" dir="ltr">
     <input
       v-bind="$attrs"
@@ -6,6 +8,7 @@
       :value="modelValue"
       type="text"
       inputmode="numeric"
+      enterkeyhint="done"
       autocomplete="one-time-code"
       autocapitalize="off"
       :spellcheck="false"
@@ -14,7 +17,7 @@
       :aria-label="label"
       :aria-invalid="invalid || undefined"
       :disabled="disabled"
-      class="absolute inset-0 z-10 h-full w-full cursor-text opacity-0 disabled:cursor-not-allowed"
+      class="absolute inset-0 z-10 h-full w-full cursor-text bg-transparent text-transparent caret-transparent opacity-100 outline-hidden disabled:cursor-not-allowed"
       @input="handleInput"
       @paste="handlePaste"
       @focus="syncSelection"
@@ -39,6 +42,7 @@
 
 <script setup lang="ts">
 import { nextTick, onMounted, ref, watch } from 'vue'
+import { normalizeOtpDigits } from '@/utils/otp'
 
 defineOptions({ inheritAttrs: false })
 
@@ -59,7 +63,8 @@ const focused = ref(false)
 const activeIndex = ref(0)
 
 function digits(value: string) {
-  return value.replace(/[０-９]/g, digit => String.fromCharCode(digit.charCodeAt(0) - 0xfee0)).replace(/[^0-9]/g, '')
+  // Shared with the email verification field: full-width digits fold to ASCII.
+  return normalizeOtpDigits(value)
 }
 
 function syncSelection() {
@@ -101,10 +106,21 @@ function handlePaste(event: ClipboardEvent) {
 
 function handlePointerDown(event: PointerEvent) {
   if (props.disabled || event.button !== 0) return
-  event.preventDefault()
-  const bounds = input.value?.getBoundingClientRect()
-  if (!bounds?.width) return focus()
-  focus(Math.max(0, Math.min(5, Math.floor((event.clientX - bounds.left) / (bounds.width / 6)))))
+  // Never preventDefault here: Mobile Safari treats a prevented pointer/touch
+  // default as "no user gesture" and immediately dismisses the keyboard, which
+  // makes the six-cell field impossible to type into on iOS. Let the native
+  // tap focus the field, then align the caret with the tapped cell afterwards.
+  if (!input.value) return
+  const bounds = input.value.getBoundingClientRect()
+  const target = document.activeElement === input.value
+  nextTick(() => {
+    if (!input.value || !bounds.width) return
+    if (!target) return
+    const index = Math.max(0, Math.min(5, Math.floor((event.clientX - bounds.left) / (bounds.width / 6))))
+    const position = Math.min(index, props.modelValue.length)
+    input.value.setSelectionRange(position, position)
+    syncSelection()
+  })
 }
 
 watch(() => props.modelValue, () => nextTick(syncSelection))

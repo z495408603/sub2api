@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -289,19 +290,83 @@ func (r *usageLogRepository) GetUserUsageTrendByUserID(ctx context.Context, user
 
 // GetUserModelStats 获取指定用户的模型统计
 func (r *usageLogRepository) GetUserModelStats(ctx context.Context, userID int64, startTime, endTime time.Time) (results []ModelStat, err error) {
-	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, 0, 0, 0, "", nil, nil, nil, usagestats.ModelSourceRequested, "", nil, nil)
+	return r.GetModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, 0, 0, 0, nil, nil, nil, usagestats.ModelSourceRequested)
 }
 
-// GetUsageTrendWithFilters returns usage trend data with optional filters
+// GetUsageTrendWithFilters returns usage trend data with optional filters.
+//
+// One API key's by-day trend over several days is answered in two parts when the window still holds today
+// (keyDailyTrendSplit): the days that are over, which no longer change and are kept for a whole day, and today,
+// which is read again every cache TTL. The closed days are scanned once a day instead of every quarter hour, and
+// what is scanned again and again is today's rows only, a fraction of the window's, so no single statement is the
+// scan of a whole month any more and today's bar is at most one cache TTL old instead of a quarter hour.
 func (r *usageLogRepository) GetUsageTrendWithFilters(ctx context.Context, startTime, endTime time.Time, granularity string, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8) (results []TrendDataPoint, err error) {
-	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
-		Query: "usage_trend_with_filters", UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
-		Model: model, Start: startTime.UTC().Format(time.RFC3339Nano), End: endTime.UTC().Format(time.RFC3339Nano),
-		Extra:   granularity,
-		Filters: &usageFiltersFingerprint{RequestType: requestType, Stream: stream, BillingType: billingType},
-	}, func() ([]TrendDataPoint, error) {
-		return r.getUsageTrendWithFiltersResolved(ctx, startTime, endTime, granularity, userID, apiKeyID, accountID, groupID, model, requestType, stream, billingType)
-	})
+	trend := func(start, end time.Time, ttl time.Duration) ([]TrendDataPoint, error) {
+		return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+			Query: "usage_trend_with_filters", UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+			// The day labels are cut in the database session's time zone, so it is part of what was asked.
+			Model: model, Timezone: resolveUsageStatsTimezone(),
+			Start: start.UTC().Format(time.RFC3339Nano), End: end.UTC().Format(time.RFC3339Nano),
+			Extra:   usageGranularityKey(granularity),
+			Filters: &usageFiltersFingerprint{RequestType: requestType, Stream: stream, BillingType: billingType},
+			TTL:     ttl,
+		}, func(ctx context.Context) ([]TrendDataPoint, error) {
+			return r.getUsageTrendWithFiltersResolved(ctx, start, end, granularity, userID, apiKeyID, accountID, groupID, model, requestType, stream, billingType)
+		})
+	}
+	splitAt, split := r.keyDailyTrendSplit(apiKeyID, startTime, endTime, granularity)
+	if !split {
+		return trend(startTime, endTime, keyAggregateTTL(apiKeyID, startTime, endTime))
+	}
+	// Either part failing fails the call: half a trend would be taken for the whole of it.
+	closed, err := trend(startTime, splitAt, usageStatsKeyClosedDaysTTL)
+	if err != nil {
+		return nil, err
+	}
+	// ttl 0 is the cache's own TTL, scan budget and memory of a timeout: today holds a fraction of the window's rows.
+	today, err := trend(splitAt, endTime, 0)
+	if err != nil {
+		return nil, err
+	}
+	return mergeTrendPointsByDate(closed, today), nil
+}
+
+// keyDailyTrendSplit is keyWindowSplit for one API key's by-day trend: only by day is cut. The day labels are cut by
+// the database session's zone, which need not be the window's, so one label can be in both parts and
+// mergeTrendPointsByDate adds them.
+func (r *usageLogRepository) keyDailyTrendSplit(apiKeyID int64, start, end time.Time, granularity string) (time.Time, bool) {
+	if usageGranularityKey(granularity) != "day" {
+		return time.Time{}, false
+	}
+	return r.keyWindowSplit(apiKeyID, start, end)
+}
+
+// mergeTrendPointsByDate adds the parts of one trend up by day label, in label order like the query's ORDER BY.
+// Every figure of a TrendDataPoint is a sum, so a label found in both parts is the sum of the two rows, and a
+// label found in one is that row unchanged. The result is never nil, as the query's is not.
+func mergeTrendPointsByDate(parts ...[]TrendDataPoint) []TrendDataPoint {
+	byDate := make(map[string]TrendDataPoint)
+	for _, part := range parts {
+		for _, p := range part {
+			row := byDate[p.Date]
+			row.Date = p.Date
+			row.Requests += p.Requests
+			row.InputTokens += p.InputTokens
+			row.OutputTokens += p.OutputTokens
+			row.CacheCreationTokens += p.CacheCreationTokens
+			row.CacheReadTokens += p.CacheReadTokens
+			row.TotalTokens += p.TotalTokens
+			row.Cost += p.Cost
+			row.ActualCost += p.ActualCost
+			byDate[p.Date] = row
+		}
+	}
+	merged := make([]TrendDataPoint, 0, len(byDate))
+	for _, p := range byDate {
+		merged = append(merged, p)
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].Date < merged[j].Date })
+	return merged
 }
 
 func (r *usageLogRepository) getUsageTrendWithFiltersResolved(ctx context.Context, startTime, endTime time.Time, granularity string, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8) (results []TrendDataPoint, err error) {
@@ -315,12 +380,18 @@ func (r *usageLogRepository) getUsageTrendWithFiltersResolved(ctx context.Contex
 }
 
 func (r *usageLogRepository) GetUsageTrendWithUsageFilters(ctx context.Context, startTime, endTime time.Time, granularity string, filters UsageLogFilters) (results []TrendDataPoint, err error) {
-	if r.rollupReadEnabled.Load() {
-		if trend, covered, rollupErr := r.GetUsageTrendWithRollups(ctx, startTime, endTime, granularity, filters); rollupErr == nil && covered {
-			return trend, nil
+	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+		Query: "usage_trend_usage_filters", Timezone: resolveUsageStatsTimezone(),
+		Start: startTime.UTC().Format(time.RFC3339Nano), End: endTime.UTC().Format(time.RFC3339Nano),
+		Extra: usageGranularityKey(granularity), Filters: usageFiltersFingerprintOf(filters),
+	}, func(ctx context.Context) ([]TrendDataPoint, error) {
+		if r.rollupReadEnabled.Load() {
+			if trend, covered, rollupErr := r.GetUsageTrendWithRollups(ctx, startTime, endTime, granularity, filters); rollupErr == nil && covered {
+				return trend, nil
+			}
 		}
-	}
-	return r.getUsageTrendWithFilters(ctx, startTime, endTime, granularity, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.ModelFilterSource, filters.RequestType, filters.Stream, filters.BillingType, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2)
+		return r.getUsageTrendWithFilters(ctx, startTime, endTime, granularity, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.ModelFilterSource, filters.RequestType, filters.Stream, filters.BillingType, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2)
+	})
 }
 
 func (r *usageLogRepository) getUsageTrendWithFilters(ctx context.Context, startTime, endTime time.Time, granularity string, userID, apiKeyID, accountID, groupID int64, model string, modelSource string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool) (results []TrendDataPoint, err error) {
@@ -494,26 +565,31 @@ func (r *usageLogRepository) getUsageTrendFromAggregates(ctx context.Context, st
 
 // GetModelStatsWithFilters returns model statistics with optional filters
 func (r *usageLogRepository) GetModelStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8) (results []ModelStat, err error) {
-	if r.rollupReadEnabled.Load() {
-		filters := UsageLogFilters{UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID, RequestType: requestType, Stream: stream, BillingType: billingType}
-		if stats, covered, rollupErr := r.GetModelStatsWithRollups(ctx, startTime, endTime, filters, usagestats.ModelSourceRequested); rollupErr == nil && covered {
-			return stats, nil
-		}
+	// Account-only model totals also drive rate-limit admission: keep them live.
+	if accountID > 0 && userID == 0 && apiKeyID == 0 {
+		return r.getModelStatsWithFiltersBySourceResolved(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, requestType, stream, billingType, usagestats.ModelSourceRequested)
 	}
-	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, usagestats.ModelSourceRequested, "", nil, nil)
+	return r.GetModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, requestType, stream, billingType, usagestats.ModelSourceRequested)
 }
 
 // GetModelStatsWithFiltersBySource returns model statistics with optional filters and model source dimension.
 // source: requested | upstream | mapping.
+//
+// One API key's report over several days is read in parts when the window still holds today (keyWindowParts): the
+// whole days that are over, which no longer change and are kept for a day, and the rest, which is read again every
+// cache TTL or quarter hour. The parts are added up by model name (mergeModelStats). Everything else is read whole.
 func (r *usageLogRepository) GetModelStatsWithFiltersBySource(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8, source string) (results []ModelStat, err error) {
-	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
-		Query: "model_stats_with_filters", UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
-		ModelSource: usagestats.NormalizeModelSource(source),
-		Start:       startTime.UTC().Format(time.RFC3339Nano), End: endTime.UTC().Format(time.RFC3339Nano),
-		Filters: &usageFiltersFingerprint{RequestType: requestType, Stream: stream, BillingType: billingType},
-	}, func() ([]ModelStat, error) {
-		return r.getModelStatsWithFiltersBySourceResolved(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, requestType, stream, billingType, source)
-	})
+	return readKeyWindow(r, apiKeyID, startTime, endTime, keyAggregateTTL(apiKeyID, startTime, endTime), func(p keyWindowPart) ([]ModelStat, error) {
+		return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+			Query: "model_stats_with_filters", UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+			ModelSource: usagestats.NormalizeModelSource(source),
+			Start:       p.start.UTC().Format(time.RFC3339Nano), End: p.end.UTC().Format(time.RFC3339Nano),
+			Filters: &usageFiltersFingerprint{RequestType: requestType, Stream: stream, BillingType: billingType},
+			TTL:     p.ttl,
+		}, func(ctx context.Context) ([]ModelStat, error) {
+			return r.getModelStatsWithFiltersBySourceResolved(ctx, p.start, p.end, userID, apiKeyID, accountID, groupID, requestType, stream, billingType, source)
+		})
+	}, mergeModelStats)
 }
 
 func (r *usageLogRepository) getModelStatsWithFiltersBySourceResolved(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8, source string) (results []ModelStat, err error) {
@@ -526,14 +602,26 @@ func (r *usageLogRepository) getModelStatsWithFiltersBySourceResolved(ctx contex
 	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, source, "", nil, nil)
 }
 
+// GetModelStatsWithUsageFiltersBySource is GetModelStatsWithFiltersBySource over the shared usage filter shape. A
+// window asked whole keeps the cache's own TTL, as before; only one API key's report that holds today is read in
+// parts (keyWindowParts), whatever the other filters are: each is a condition on the row, so the parts add up.
 func (r *usageLogRepository) GetModelStatsWithUsageFiltersBySource(ctx context.Context, startTime, endTime time.Time, filters UsageLogFilters, source string) (results []ModelStat, err error) {
-	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
-		Query: "model_stats_usage_filters", ModelSource: usagestats.NormalizeModelSource(source),
-		Start: startTime.UTC().Format(time.RFC3339Nano), End: endTime.UTC().Format(time.RFC3339Nano),
-		Filters: usageFiltersFingerprintOf(filters),
-	}, func() ([]ModelStat, error) {
-		return r.getModelStatsWithUsageFiltersBySourceResolved(ctx, startTime, endTime, filters, source)
-	})
+	return readKeyWindow(r, filters.APIKeyID, startTime, endTime, 0, func(p keyWindowPart) ([]ModelStat, error) {
+		fingerprint := usageFiltersFingerprintOf(filters)
+		if !p.whole {
+			// The key names the part's window in Start and End. The window declared in the filters is the whole one:
+			// left in the identity it would make the entry of every part depend on it (a rolling preset's end moves
+			// every minute), and none could be reused.
+			fingerprint.StartTime, fingerprint.EndTime = "", ""
+		}
+		return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+			Query: "model_stats_usage_filters", ModelSource: usagestats.NormalizeModelSource(source),
+			Start: p.start.UTC().Format(time.RFC3339Nano), End: p.end.UTC().Format(time.RFC3339Nano),
+			Filters: fingerprint, TTL: p.ttl,
+		}, func(ctx context.Context) ([]ModelStat, error) {
+			return r.getModelStatsWithUsageFiltersBySourceResolved(ctx, p.start, p.end, filters, source)
+		})
+	}, mergeModelStats)
 }
 
 func (r *usageLogRepository) getModelStatsWithUsageFiltersBySourceResolved(ctx context.Context, startTime, endTime time.Time, filters UsageLogFilters, source string) (results []ModelStat, err error) {
@@ -562,7 +650,7 @@ func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Contex
 			COALESCE(SUM(output_tokens), 0) as output_tokens,
 			COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens,
 			COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens,
-			COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as total_tokens,
+			COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(total_cost), 0) as cost,
 			%s,
 			%s
@@ -631,19 +719,35 @@ func (r *usageLogRepository) GetGroupStatsWithFilters(ctx context.Context, start
 			return stats, nil
 		}
 	}
-	return r.getGroupStatsWithFilters(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, "", nil, nil)
+	return r.getGroupStatsWithFilters(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, "", nil, nil, false)
 }
 
 func (r *usageLogRepository) GetGroupStatsWithUsageFilters(ctx context.Context, startTime, endTime time.Time, filters UsageLogFilters) (results []usagestats.GroupStat, err error) {
-	if r.rollupReadEnabled.Load() {
-		if stats, covered, rollupErr := r.GetGroupStatsWithRollups(ctx, startTime, endTime, filters); rollupErr == nil && covered {
-			return stats, nil
+	// Cached like the other usage-page aggregates (60 s, one shared load per key): switching a filter back and
+	// forth, or two tabs, must not run the same aggregate again.
+	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+		Query: "group_stats_usage_filters",
+		Start: startTime.UTC().Format(time.RFC3339Nano), End: endTime.UTC().Format(time.RFC3339Nano),
+		Filters: usageFiltersFingerprintOf(filters),
+	}, func(ctx context.Context) ([]usagestats.GroupStat, error) {
+		if r.rollupReadEnabled.Load() {
+			if stats, covered, rollupErr := r.GetGroupStatsWithRollups(ctx, startTime, endTime, filters); rollupErr == nil && covered {
+				return stats, nil
+			}
 		}
-	}
-	return r.getGroupStatsWithFilters(ctx, startTime, endTime, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.RequestType, filters.Stream, filters.BillingType, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2)
+		return r.getGroupStatsWithFilters(ctx, startTime, endTime, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.RequestType, filters.Stream, filters.BillingType, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2, filters.OmitAccountCost)
+	})
 }
 
-func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool) (results []usagestats.GroupStat, err error) {
+// getGroupStatsWithFilters aggregates usage per group. omitAccountCost leaves the account-cost expression out
+// (it is selected as a constant 0): that is the only thing besides the group, token and cost columns this query
+// needs from the row, so for user/group/time scopes PostgreSQL can answer it from idx_usage_logs_user_created_dims
+// without a heap fetch per row. Measured on production data: 4.3 s with the expression, 0.14 s without.
+func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, omitAccountCost bool) (results []usagestats.GroupStat, err error) {
+	accountCostExpr := "COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) as account_cost"
+	if omitAccountCost {
+		accountCostExpr = "0::double precision as account_cost"
+	}
 	query := `
 		SELECT
 			COALESCE(ul.group_id, 0) as group_id,
@@ -652,7 +756,7 @@ func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, start
 			COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(ul.total_cost), 0) as cost,
 			COALESCE(SUM(ul.actual_cost), 0) as actual_cost,
-			COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) as account_cost
+			` + accountCostExpr + `
 		FROM usage_logs ul
 		LEFT JOIN groups g ON g.id = ul.group_id
 		WHERE ul.created_at >= $1 AND ul.created_at < $2

@@ -60,12 +60,31 @@ func TestMigrationsRunner_IsIdempotent_AndSchemaIsUpToDate(t *testing.T) {
 	requireColumn(t, tx, "groups", "force_openai_fast", "boolean", 0, false)
 	requireColumn(t, tx, "groups", "free_openai_fast", "boolean", 0, false)
 
-	// api_keys: key length should be 128
-	requireColumn(t, tx, "api_keys", "key", "character varying", 128, false)
+	// api_keys: key length should be 128, and the legacy plaintext column is
+	// nullable after the hash-storage migration (new rows only write key_hash).
+	requireColumn(t, tx, "api_keys", "key", "character varying", 128, true)
+	requireColumn(t, tx, "api_keys", "key_hash", "character", 64, true)
+	requireColumn(t, tx, "api_keys", "key_prefix", "character varying", 16, true)
+	requireIndex(t, tx, "api_keys", "uq_api_keys_key_hash")
+
+	// api_key_hashes: normalized hash ledger keyed by api_key_id.
+	requireColumn(t, tx, "api_key_hashes", "key_hash", "character", 64, false)
+	requireColumn(t, tx, "api_key_hashes", "key_prefix", "character varying", 16, false)
 
 	// redeem_codes: subscription fields
 	requireColumn(t, tx, "redeem_codes", "group_id", "bigint", 0, true)
 	requireColumn(t, tx, "redeem_codes", "validity_days", "integer", 0, false)
+	// redeem_codes: hash storage (migration 328). The legacy plaintext column is
+	// nullable, the credential itself lives in code_hash.
+	requireColumn(t, tx, "redeem_codes", "code", "character varying", 32, true)
+	requireColumn(t, tx, "redeem_codes", "code_hash", "character", 64, true)
+	requireColumn(t, tx, "redeem_codes", "code_prefix", "character varying", 16, true)
+	requireIndex(t, tx, "redeem_codes", "uq_redeem_codes_code_hash")
+
+	// redeem_code_hashes: hash ledger keyed by redeem_code_id (isomorphic to
+	// api_key_hashes) so the credential only ever exists as a digest.
+	requireColumn(t, tx, "redeem_code_hashes", "code_hash", "character", 64, false)
+	requireColumn(t, tx, "redeem_code_hashes", "code_prefix", "character varying", 16, false)
 
 	// usage_logs: billing_type used by filters/stats
 	requireColumn(t, tx, "usage_logs", "billing_type", "smallint", 0, false)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -372,8 +373,36 @@ func sanitizeGroupOpenAIFast(group *Group) {
 		if group != nil {
 			group.ForceOpenAIFast = false
 			group.FreeOpenAIFast = false
+			group.OpenAIFastMultiplier = nil
+			group.OpenAIUltrafastMultiplier = nil
 		}
 	}
+}
+
+// openAITierMultiplierMax bounds the per-group Fast/UltraFast tier multiplier.
+const openAITierMultiplierMax = 100.0
+
+// normalizeGroupOpenAITierMultiplier turns the admin input into the stored value:
+// nil/0 clears the override (official tier pricing), (0,100] is stored rounded to
+// four decimals, anything else is rejected.
+func normalizeGroupOpenAITierMultiplier(field string, value *float64) (*float64, error) {
+	if value == nil {
+		return nil, nil
+	}
+	v := *value
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > openAITierMultiplierMax {
+		return nil, infraerrors.Newf(http.StatusBadRequest, "INVALID_OPENAI_TIER_MULTIPLIER",
+			"%s must be greater than 0 and at most %g (0 clears it)", field, openAITierMultiplierMax)
+	}
+	if v == 0 {
+		return nil, nil
+	}
+	rounded := math.Round(v*10000) / 10000
+	if rounded <= 0 {
+		return nil, infraerrors.Newf(http.StatusBadRequest, "INVALID_OPENAI_TIER_MULTIPLIER",
+			"%s must be at least 0.0001 (0 clears it)", field)
+	}
+	return &rounded, nil
 }
 
 func normalizeCreateGroupInputForSimpleMode(input *CreateGroupInput) {
@@ -394,6 +423,12 @@ func normalizeUpdateGroupInputForSimpleMode(input *UpdateGroupInput) {
 }
 
 func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error) {
+	if err := validateOCRPrice(input.OCRPricePer1kPages); err != nil {
+		return nil, err
+	}
+	if err := validateToolPricingInputs(input.SearchPricePer1k, input.FetchPricePer1k, input.ToolRateMultiplier); err != nil {
+		return nil, err
+	}
 	if err := validateGroupLimitValues(input.DailyLimitUSD, input.WeeklyLimitUSD, input.MonthlyLimitUSD); err != nil {
 		return nil, err
 	}
@@ -402,6 +437,11 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	}
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
 		normalizeCreateGroupInputForSimpleMode(input)
+	}
+	if NormalizeGroupPlatform(input.Platform) == PlatformDeepseek {
+		if err := validateDeepSeekAudioPrices(input.AudioTTSPricePerMillionChars, input.AudioSTTPricePerHour); err != nil {
+			return nil, err
+		}
 	}
 	if input.RateMultiplier <= 0 {
 		return nil, errors.New("rate_multiplier must be > 0")
@@ -434,6 +474,13 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	if subscriptionType == "" {
 		subscriptionType = SubscriptionTypeStandard
 	}
+	if err := ValidateDailyResetMode(input.DailyResetMode); err != nil {
+		return nil, infraerrors.BadRequest("INVALID_DAILY_RESET_MODE", err.Error())
+	}
+	dailyResetMode := DailyResetModeCalendar
+	if subscriptionType == SubscriptionTypeSubscription {
+		dailyResetMode = NormalizeDailyResetMode(input.DailyResetMode)
+	}
 
 	// 限额字段：nil/负数 表示"无限制"，0 表示"不允许用量"，正数表示具体限额
 	dailyLimit := normalizeLimit(input.DailyLimitUSD)
@@ -449,6 +496,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	videoPrice1080P := normalizePrice(input.VideoPrice1080P)
 	webSearchPricePerCall := normalizePrice(input.WebSearchPricePerCall)
 	searchPricePer1k := normalizePrice(input.SearchPricePer1k)
+	fetchPricePer1k := normalizePrice(input.FetchPricePer1k)
 	grokModerationRefusalPrice := normalizePrice(input.GrokModerationRefusalPrice)
 	audioRealtimePricePerMin := normalizePrice(input.AudioRealtimePricePerMin)
 	audioTTSPricePerMillionChars := normalizePrice(input.AudioTTSPricePerMillionChars)
@@ -485,6 +533,10 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 			return nil, errors.New("video_rate_multiplier must be >= 0")
 		}
 		videoRateMultiplier = *input.VideoRateMultiplier
+	}
+	toolRateMultiplier := 1.0
+	if input.ToolRateMultiplier != nil {
+		toolRateMultiplier = *input.ToolRateMultiplier
 	}
 
 	peakRateMultiplier := 1.0
@@ -575,6 +627,15 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		return nil, err
 	}
 
+	openAIFastMultiplier, err := normalizeGroupOpenAITierMultiplier("openai_fast_multiplier", input.OpenAIFastMultiplier)
+	if err != nil {
+		return nil, err
+	}
+	openAIUltrafastMultiplier, err := normalizeGroupOpenAITierMultiplier("openai_ultrafast_multiplier", input.OpenAIUltrafastMultiplier)
+	if err != nil {
+		return nil, err
+	}
+
 	group := &Group{
 		Name:                            input.Name,
 		Description:                     input.Description,
@@ -583,6 +644,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		IsExclusive:                     input.IsExclusive,
 		Status:                          StatusActive,
 		SubscriptionType:                subscriptionType,
+		DailyResetMode:                  dailyResetMode,
 		DailyLimitUSD:                   dailyLimit,
 		WeeklyLimitUSD:                  weeklyLimit,
 		MonthlyLimitUSD:                 monthlyLimit,
@@ -611,7 +673,11 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		VideoPrice1080P:                 videoPrice1080P,
 		VideoModelPrices:                NormalizeVideoModelPrices(input.VideoModelPrices),
 		WebSearchPricePerCall:           webSearchPricePerCall,
+		ToolRateIndependent:             input.ToolRateIndependent,
+		ToolRateMultiplier:              toolRateMultiplier,
 		SearchPricePer1k:                searchPricePer1k,
+		FetchPricePer1k:                 fetchPricePer1k,
+		OCRPricePer1kPages:              normalizePrice(input.OCRPricePer1kPages),
 		GrokModerationRefusalPrice:      grokModerationRefusalPrice,
 		SearchProviderBaseURL:           trimOptionalString(input.SearchProviderBaseURL),
 		SearchProviderAPIKey:            trimOptionalString(input.SearchProviderAPIKey),
@@ -627,9 +693,12 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		AllowMessagesDispatch:           input.AllowMessagesDispatch,
 		CrossProtocolConversionEnabled:  input.CrossProtocolConversionEnabled,
 		ReturnRequestedModel:            input.ReturnRequestedModel,
+		SaveResponseMsgID:               platform == PlatformAnthropic && input.SaveResponseMsgID,
 		AllowLive:                       input.AllowLive,
 		ForceOpenAIFast:                 input.ForceOpenAIFast,
 		FreeOpenAIFast:                  input.FreeOpenAIFast,
+		OpenAIFastMultiplier:            openAIFastMultiplier,
+		OpenAIUltrafastMultiplier:       openAIUltrafastMultiplier,
 		RequireOAuthOnly:                input.RequireOAuthOnly,
 		RequirePrivacySet:               input.RequirePrivacySet,
 		DefaultMappedModel:              input.DefaultMappedModel,
@@ -645,6 +714,11 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 	sanitizeGroupOpenAIFast(group)
+	if group.Platform != PlatformDeepseek {
+		group.ToolRateIndependent = false
+		group.ToolRateMultiplier = 1.0
+		group.FetchPricePer1k = nil
+	}
 	if group.Platform != PlatformOpenAI && group.Platform != PlatformComposite {
 		group.AllowLive = false
 	}
@@ -794,7 +868,45 @@ func (s *adminServiceImpl) validateFallbackGroupOnInvalidRequest(ctx context.Con
 	return nil
 }
 
+func validateOCRPrice(price *float64) error {
+	// A negative value is the existing "clear this price" signal of the admin
+	// form (normalizePrice turns it into NULL), so only non-finite input fails.
+	if price != nil && (math.IsNaN(*price) || math.IsInf(*price, 0)) {
+		return infraerrors.BadRequest("INVALID_OCR_PRICE", "ocr_price_per_1k_pages must be a finite number")
+	}
+	return nil
+}
+
+func validateDeepSeekAudioPrices(tts, asr *float64) error {
+	for _, price := range []*float64{tts, asr} {
+		// Negative keeps meaning "clear" (see normalizePrice), as for every other group price.
+		if price != nil && (math.IsNaN(*price) || math.IsInf(*price, 0)) {
+			return infraerrors.BadRequest("INVALID_DEEPSEEK_AUDIO_PRICE", "DeepSeek audio prices must be finite numbers")
+		}
+	}
+	return nil
+}
+
+func validateToolPricingInputs(searchPrice, fetchPrice, toolRateMultiplier *float64) error {
+	if searchPrice != nil && (math.IsNaN(*searchPrice) || math.IsInf(*searchPrice, 0)) {
+		return infraerrors.BadRequest("INVALID_SEARCH_PRICE", "search_price_per_1k must be a finite number")
+	}
+	if fetchPrice != nil && (math.IsNaN(*fetchPrice) || math.IsInf(*fetchPrice, 0)) {
+		return infraerrors.BadRequest("INVALID_FETCH_PRICE", "fetch_price_per_1k must be a finite number")
+	}
+	if toolRateMultiplier != nil && (math.IsNaN(*toolRateMultiplier) || math.IsInf(*toolRateMultiplier, 0) || *toolRateMultiplier < 0) {
+		return infraerrors.BadRequest("INVALID_TOOL_RATE_MULTIPLIER", "tool_rate_multiplier must be a finite number >= 0")
+	}
+	return nil
+}
+
 func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error) {
+	if err := validateOCRPrice(input.OCRPricePer1kPages); err != nil {
+		return nil, err
+	}
+	if err := validateToolPricingInputs(input.SearchPricePer1k, input.FetchPricePer1k, input.ToolRateMultiplier); err != nil {
+		return nil, err
+	}
 	if err := validateGroupLimitValues(input.DailyLimitUSD, input.WeeklyLimitUSD, input.MonthlyLimitUSD); err != nil {
 		return nil, err
 	}
@@ -814,7 +926,14 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 
 	// 渠道缓存里存了 groupID → platform 的映射，改了平台要让它失效（见函数末尾）
 	previousPlatform := group.Platform
+	// 在就地修改字段前保留改价对比快照，供落库成功后通知分组订阅用户。
+	beforePricing := SnapshotGroupPricing(group)
 
+	if group.Platform == PlatformDeepseek || NormalizeGroupPlatform(input.Platform) == PlatformDeepseek {
+		if err := validateDeepSeekAudioPrices(input.AudioTTSPricePerMillionChars, input.AudioSTTPricePerHour); err != nil {
+			return nil, err
+		}
+	}
 	if input.Name != "" {
 		group.Name = input.Name
 	}
@@ -850,6 +969,17 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	// 订阅相关字段
 	if input.SubscriptionType != "" {
 		group.SubscriptionType = input.SubscriptionType
+	}
+	if input.DailyResetMode != nil {
+		if err := ValidateDailyResetMode(*input.DailyResetMode); err != nil {
+			return nil, infraerrors.BadRequest("INVALID_DAILY_RESET_MODE", err.Error())
+		}
+		group.DailyResetMode = NormalizeDailyResetMode(*input.DailyResetMode)
+	}
+	if group.SubscriptionType != SubscriptionTypeSubscription {
+		group.DailyResetMode = DailyResetModeCalendar
+	} else {
+		group.DailyResetMode = NormalizeDailyResetMode(group.DailyResetMode)
 	}
 	// 限额字段：nil 表示不修改，负数表示"无限制"，0 表示"不允许用量"，正数表示具体限额。
 	if input.DailyLimitUSD != nil {
@@ -966,7 +1096,28 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.WebSearchPricePerCall != nil {
 		group.WebSearchPricePerCall = normalizePrice(input.WebSearchPricePerCall)
 	}
-	if input.SearchPricePer1k != nil {
+	if input.OCRPricePer1kPagesSet || input.OCRPricePer1kPages != nil {
+		// Explicit null and a negative value both restore the default price.
+		group.OCRPricePer1kPages = normalizePrice(input.OCRPricePer1kPages)
+	}
+	if group.Platform == PlatformDeepseek {
+		if input.ToolRateIndependent != nil {
+			group.ToolRateIndependent = *input.ToolRateIndependent
+		}
+		if input.ToolRateMultiplier != nil {
+			group.ToolRateMultiplier = *input.ToolRateMultiplier
+		}
+		if input.FetchPricePer1kSet || input.FetchPricePer1k != nil {
+			group.FetchPricePer1k = normalizePrice(input.FetchPricePer1k)
+		}
+	} else {
+		group.ToolRateIndependent = false
+		group.ToolRateMultiplier = 1.0
+		group.FetchPricePer1k = nil
+	}
+	if group.Platform == PlatformDeepseek && input.SearchPricePer1kSet {
+		group.SearchPricePer1k = normalizePrice(input.SearchPricePer1k)
+	} else if input.SearchPricePer1k != nil {
 		group.SearchPricePer1k = normalizePrice(input.SearchPricePer1k)
 	}
 	if input.GrokModerationRefusalPrice != nil {
@@ -981,10 +1132,14 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.AudioRealtimePricePerMin != nil {
 		group.AudioRealtimePricePerMin = normalizePrice(input.AudioRealtimePricePerMin)
 	}
-	if input.AudioTTSPricePerMillionChars != nil {
+	if group.Platform == PlatformDeepseek && input.AudioTTSPricePerMillionCharsSet {
+		group.AudioTTSPricePerMillionChars = normalizePrice(input.AudioTTSPricePerMillionChars)
+	} else if input.AudioTTSPricePerMillionChars != nil {
 		group.AudioTTSPricePerMillionChars = normalizePrice(input.AudioTTSPricePerMillionChars)
 	}
-	if input.AudioSTTPricePerHour != nil {
+	if group.Platform == PlatformDeepseek && input.AudioSTTPricePerHourSet {
+		group.AudioSTTPricePerHour = normalizePrice(input.AudioSTTPricePerHour)
+	} else if input.AudioSTTPricePerHour != nil {
 		group.AudioSTTPricePerHour = normalizePrice(input.AudioSTTPricePerHour)
 	}
 
@@ -1045,6 +1200,11 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.ReturnRequestedModel != nil {
 		group.ReturnRequestedModel = *input.ReturnRequestedModel
 	}
+	if group.Platform != PlatformAnthropic {
+		group.SaveResponseMsgID = false
+	} else if input.SaveResponseMsgID != nil {
+		group.SaveResponseMsgID = *input.SaveResponseMsgID
+	}
 	if input.AllowLive != nil {
 		group.AllowLive = *input.AllowLive
 	}
@@ -1053,6 +1213,20 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	if input.FreeOpenAIFast != nil {
 		group.FreeOpenAIFast = *input.FreeOpenAIFast
+	}
+	if input.OpenAIFastMultiplier != nil {
+		multiplier, err := normalizeGroupOpenAITierMultiplier("openai_fast_multiplier", input.OpenAIFastMultiplier)
+		if err != nil {
+			return nil, err
+		}
+		group.OpenAIFastMultiplier = multiplier
+	}
+	if input.OpenAIUltrafastMultiplier != nil {
+		multiplier, err := normalizeGroupOpenAITierMultiplier("openai_ultrafast_multiplier", input.OpenAIUltrafastMultiplier)
+		if err != nil {
+			return nil, err
+		}
+		group.OpenAIUltrafastMultiplier = multiplier
 	}
 	if input.RequireOAuthOnly != nil {
 		group.RequireOAuthOnly = *input.RequireOAuthOnly
@@ -1102,6 +1276,11 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 	sanitizeGroupOpenAIFast(group)
+	if group.Platform != PlatformDeepseek {
+		group.ToolRateIndependent = false
+		group.ToolRateMultiplier = 1.0
+		group.FetchPricePer1k = nil
+	}
 	if group.Platform != PlatformOpenAI && group.Platform != PlatformComposite {
 		group.AllowLive = false
 	}
@@ -1129,6 +1308,10 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	// 期间定价查不到会静默回落到 LiteLLM 价格表、映射与白名单也不生效。
 	if group.Platform != previousPlatform && s.channelCacheInvalidator != nil {
 		s.channelCacheInvalidator.InvalidateCache()
+	}
+
+	if s.groupPriceChangeNotifier != nil {
+		s.groupPriceChangeNotifier.NotifyGroupPriceChanged(ctx, beforePricing, SnapshotGroupPricing(group))
 	}
 
 	// 如果指定了复制账号的源分组，同步绑定（替换当前分组的账号）
@@ -1252,11 +1435,11 @@ func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmp
 		return fmt.Errorf("guarded group deletion is unavailable")
 	}
 
-	var groupKeys []string
+	var groupKeyHashes []string
 	if s.authCacheInvalidator != nil {
-		keys, err := s.apiKeyRepo.ListKeysByGroupID(ctx, id)
+		hashes, err := s.apiKeyRepo.ListKeyHashesByGroupID(ctx, id)
 		if err == nil {
-			groupKeys = keys
+			groupKeyHashes = hashes
 		}
 	}
 
@@ -1286,8 +1469,8 @@ func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmp
 		}()
 	}
 	if s.authCacheInvalidator != nil {
-		for _, key := range groupKeys {
-			s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, key)
+		for _, hash := range groupKeyHashes {
+			s.authCacheInvalidator.InvalidateAuthCacheByHash(ctx, hash)
 		}
 	}
 
@@ -1471,7 +1654,7 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 
 			// 失效认证缓存（在事务提交后执行）
 			if s.authCacheInvalidator != nil {
-				s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+				s.authCacheInvalidator.InvalidateAuthCacheForAPIKey(ctx, apiKey)
 			}
 
 			result.APIKey = apiKey
@@ -1490,7 +1673,7 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 
 	// 失效认证缓存
 	if s.authCacheInvalidator != nil {
-		s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+		s.authCacheInvalidator.InvalidateAuthCacheForAPIKey(ctx, apiKey)
 	}
 
 	result.APIKey = apiKey
@@ -1524,7 +1707,7 @@ func (s *adminServiceImpl) AdminResetAPIKeyRateLimitUsage(ctx context.Context, k
 		return nil, fmt.Errorf("reset api key rate limit usage: %w", err)
 	}
 	if s.authCacheInvalidator != nil {
-		s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+		s.authCacheInvalidator.InvalidateAuthCacheForAPIKey(ctx, apiKey)
 	}
 	if s.billingCacheService != nil {
 		_ = s.billingCacheService.InvalidateAPIKeyRateLimit(ctx, apiKey.ID)
@@ -1599,12 +1782,12 @@ func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGrou
 		}
 	}
 
-	// 失效该用户所有 Key 的认证缓存
+	// 失效该用户所有 Key 的认证缓存（批量查询返回 key_hash，按哈希失效）
 	if s.authCacheInvalidator != nil {
-		keys, keyErr := s.apiKeyRepo.ListKeysByUserID(ctx, userID)
+		hashes, keyErr := s.apiKeyRepo.ListKeyHashesByUserID(ctx, userID)
 		if keyErr == nil {
-			for _, k := range keys {
-				s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, k)
+			for _, hash := range hashes {
+				s.authCacheInvalidator.InvalidateAuthCacheByHash(ctx, hash)
 			}
 		}
 	}

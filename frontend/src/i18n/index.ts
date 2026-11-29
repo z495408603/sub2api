@@ -1,5 +1,6 @@
 import { createI18n } from 'vue-i18n'
 import { getAppRuntimeContext } from '@runtime/context'
+import { registerStepUpTranslator } from '@/utils/stepUpErrors'
 
 type LocaleCode = 'en' | 'zh'
 
@@ -54,6 +55,19 @@ export const i18n = new Proxy(standaloneI18n, {
   }
 })
 
+// Step-up 2FA error copy lives in the shared i18n bundle (stepUp.*) instead of
+// being hard-coded per page; the API client and apiError helpers ask this
+// translator to localize STEP_UP_* codes before they reach a toast.
+registerStepUpTranslator((key) => {
+  const composer = i18n.global as unknown as {
+    te?: (key: string) => boolean
+    t: (key: string) => string
+  }
+  if (composer.te && !composer.te(key)) return undefined
+  const text = composer.t(key)
+  return typeof text === 'string' && text !== key ? text : undefined
+})
+
 const loadedLocales = new WeakMap<object, Set<LocaleCode>>()
 
 export async function loadLocaleMessages(locale: LocaleCode): Promise<void> {
@@ -89,21 +103,10 @@ export async function setLocale(locale: string): Promise<void> {
   document.documentElement.setAttribute('lang', locale)
 
   // 同步更新浏览器页签标题，使其跟随语言切换
-  const { resolveRouteDocumentTitle } = await import('@/router/title')
+  const { applyDocumentTitle } = await import('@/router/documentTitle')
   const runtime = getAppRuntimeContext()
   const router = runtime?.router ?? (await import('@/router')).default
-  const { useAppStore } = await import('@/stores/app')
-  const { useAuthStore } = await import('@/stores/auth')
-  const { useAdminSettingsStore } = await import('@/stores/adminSettings')
-  const route = router.currentRoute.value
-  const appStore = useAppStore()
-  const authStore = useAuthStore()
-  const adminSettingsStore = useAdminSettingsStore()
-  const customMenuItems = [
-    ...(appStore.cachedPublicSettings?.custom_menu_items ?? []),
-    ...(authStore.isAdmin ? adminSettingsStore.customMenuItems : []),
-  ]
-  document.title = resolveRouteDocumentTitle(route, appStore.siteName, customMenuItems)
+  applyDocumentTitle(router.currentRoute.value)
 }
 
 export function getLocale(): LocaleCode {

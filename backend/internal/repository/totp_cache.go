@@ -16,6 +16,7 @@ const (
 	totpLoginKeyPrefix        = "totp:login:"
 	totpAttemptsKeyPrefix     = "totp:attempts:"
 	totpStepUpKeyPrefix       = "totp:stepup:"
+	totpLoginReplayKeyPrefix  = "totp:login-replay:"
 	admin2FAApprovalKeyPrefix = "totp:admin-approval:"
 	totpAttemptsTTL           = 15 * time.Minute
 )
@@ -55,8 +56,24 @@ func (c *TotpCache) ConsumeAdmin2FAApproval(ctx context.Context, userID int64, d
 	return consumed == 1, err
 }
 
+// MarkLoginCodeUsed 用 SETNX 记录登录动态码重放键：只有第一次写入成功，
+// 之后的同一码（同用户+同时间步）在 TTL 内会被判定为重放。
+func (c *TotpCache) MarkLoginCodeUsed(ctx context.Context, userID int64, codeDigest string, ttl time.Duration) (bool, error) {
+	if c == nil || c.rdb == nil || userID <= 0 || codeDigest == "" || ttl <= 0 {
+		return false, fmt.Errorf("invalid login code replay marker")
+	}
+	key := fmt.Sprintf("%s{%d}:%s", totpLoginReplayKeyPrefix, userID, codeDigest)
+	return c.rdb.SetNX(ctx, key, "1", ttl).Result()
+}
+
 // NewTotpCache creates a new TOTP cache
 func NewTotpCache(rdb *redis.Client) service.TotpCache {
+	return NewTotpCacheStore(rdb)
+}
+
+// NewTotpCacheStore 返回具体类型：需要 step-up 授权撤销（break-glass 重置 2FA）
+// 或其它 TotpCache 接口之外能力的装配点用它，避免调用方再做类型断言。
+func NewTotpCacheStore(rdb *redis.Client) *TotpCache {
 	return &TotpCache{rdb: rdb}
 }
 
@@ -228,18 +245,89 @@ func (c *TotpCache) ReleaseCryptoValue(ctx context.Context, key, value string) e
 	return cryptoTotpReleaseScript.Run(ctx, c.rdb, []string{key}, value).Err()
 }
 
-func totpStepUpKey(userID int64, sessionKey string) string {
+// totpStepUpKey 按「用户 + 会话 + 因子」隔离 step-up 授权：
+// 同一会话里 TOTP 与 Passkey 各有一枚 5 分钟授权，互不覆盖。
+func totpStepUpKey(userID int64, sessionKey string, factor service.Factor) string {
+	return fmt.Sprintf("%s%d:%s:%s", totpStepUpKeyPrefix, userID, factor, sessionKey)
+}
+
+// totpStepUpLegacyKey 是 #561 之前的旧布局（没有因子维度）。滚动发布期间旧二进制
+// 仍按它读写授权，所以撤销时必须一并删除。
+func totpStepUpLegacyKey(userID int64, sessionKey string) string {
 	return fmt.Sprintf("%s%d:%s", totpStepUpKeyPrefix, userID, sessionKey)
 }
 
-// SetStepUpGrant 记录一次 step-up 验证通过（sudo 窗口），绑定用户+会话。
-func (c *TotpCache) SetStepUpGrant(ctx context.Context, userID int64, sessionKey string, ttl time.Duration) error {
-	return c.rdb.Set(ctx, totpStepUpKey(userID, sessionKey), "1", ttl).Err()
+// TotpStepUpGrantKeys 列出某用户在某个会话下全部可能存在的 step-up 授权键：
+// 每个受支持因子各一枚，外加旧布局键。break-glass 重置 2FA 用它撤销授权：
+// 只能按会话键枚举，不能 SCAN Redis；键格式因此只在本文件定义一份。
+func TotpStepUpGrantKeys(userID int64, sessionKey string) []string {
+	factors := service.AllFactors()
+	keys := make([]string, 0, len(factors)+1)
+	for _, factor := range factors {
+		keys = append(keys, totpStepUpKey(userID, sessionKey, factor))
+	}
+	return append(keys, totpStepUpLegacyKey(userID, sessionKey))
 }
 
-// HasStepUpGrant 检查 step-up 授权是否仍在有效期内。
-func (c *TotpCache) HasStepUpGrant(ctx context.Context, userID int64, sessionKey string) (bool, error) {
-	_, err := c.rdb.Get(ctx, totpStepUpKey(userID, sessionKey)).Result()
+// RevokeStepUpGrantsForUser 撤销某用户全部会话、全部因子的 step-up 授权。
+//
+// 与 RevokeTwoFactorGrantsForUser 的区别：后者撤销的是登录用的 2FA 凭证
+// （two_factor_grant:*，按用户索引集合删除），而 step-up 的 5 分钟免验证窗口
+// 是按「用户 + 会话 + 因子」存的（totp:stepup:*），删前者不会让后者失效。
+// 管理员破玻璃重置 2FA 必须两者都撤销，否则重置前刚过 2FA 的那台浏览器还能
+// 在 5 分钟内继续跑敏感操作。
+//
+// 会话键来源：
+//   - 遗留会话键 u<uid>（无会话绑定的旧 JWT）；
+//   - 该用户每个 refresh token 的 FamilyID（当前会话）。只按用户索引集合列举，
+//     绝不 SCAN 整库。
+func (c *TotpCache) RevokeStepUpGrantsForUser(ctx context.Context, userID int64, sessionKeys []string) (int64, error) {
+	if c == nil || c.rdb == nil || userID <= 0 {
+		return 0, fmt.Errorf("invalid step-up grant user")
+	}
+	seen := make(map[string]struct{}, len(sessionKeys)+1)
+	sessions := make([]string, 0, len(sessionKeys)+1)
+	addSession := func(key string) {
+		if key == "" {
+			return
+		}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		sessions = append(sessions, key)
+	}
+	addSession(fmt.Sprintf("u%d", userID))
+	for _, key := range sessionKeys {
+		addSession(key)
+	}
+
+	keys := make([]string, 0, len(sessions)*len(service.AllFactors()))
+	for _, session := range sessions {
+		keys = append(keys, TotpStepUpGrantKeys(userID, session)...)
+	}
+	// 旧二进制会在滚动发布期间按旧布局读写，键清单里已包含旧布局；
+	// 这里一次性 DEL（键数量 = 会话数 × (因子数+1)，极小，不需要分块）。
+	if _, err := c.rdb.Del(ctx, keys...).Result(); err != nil {
+		return 0, fmt.Errorf("delete step-up grants: %w", err)
+	}
+	return int64(len(keys)), nil
+}
+
+// SetStepUpGrant 记录一次某因子的 step-up 验证通过（sudo 窗口），绑定用户+会话+因子。
+func (c *TotpCache) SetStepUpGrant(ctx context.Context, userID int64, sessionKey string, factor service.Factor, ttl time.Duration) error {
+	if !factor.Valid() || userID <= 0 || sessionKey == "" {
+		return fmt.Errorf("invalid step-up grant")
+	}
+	return c.rdb.Set(ctx, totpStepUpKey(userID, sessionKey, factor), "1", ttl).Err()
+}
+
+// HasStepUpGrant 检查某因子的 step-up 授权是否仍在有效期内。
+func (c *TotpCache) HasStepUpGrant(ctx context.Context, userID int64, sessionKey string, factor service.Factor) (bool, error) {
+	if !factor.Valid() {
+		return false, fmt.Errorf("invalid step-up factor")
+	}
+	_, err := c.rdb.Get(ctx, totpStepUpKey(userID, sessionKey, factor)).Result()
 	if err != nil {
 		if err == redis.Nil {
 			return false, nil
@@ -247,4 +335,26 @@ func (c *TotpCache) HasStepUpGrant(ctx context.Context, userID int64, sessionKey
 		return false, fmt.Errorf("get step-up grant: %w", err)
 	}
 	return true, nil
+}
+
+// StepUpGrantRemaining 返回 step-up 授权的剩余有效期（Redis PTTL，毫秒精度）。
+//
+// 门控用它向响应头回传「还剩多少秒免授权」，所以必须读真实 TTL，不能拿
+// StepUpGrantTTL 常量代替。key 不存在 → (0, false, nil)。PTTL 对没有过期时间
+// 的 key 返回 -1：这种异常状态同样按「无授权」处理（fail-closed），绝不放行。
+func (c *TotpCache) StepUpGrantRemaining(ctx context.Context, userID int64, sessionKey string, factor service.Factor) (time.Duration, bool, error) {
+	if !factor.Valid() {
+		return 0, false, fmt.Errorf("invalid step-up factor")
+	}
+	ttl, err := c.rdb.PTTL(ctx, totpStepUpKey(userID, sessionKey, factor)).Result()
+	if err != nil {
+		if err == redis.Nil {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("read step-up grant ttl: %w", err)
+	}
+	if ttl <= 0 {
+		return 0, false, nil
+	}
+	return ttl, true, nil
 }

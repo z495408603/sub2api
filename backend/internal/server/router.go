@@ -32,6 +32,32 @@ var upstreamMonitorStarted atomic.Bool
 // router setup in tests.
 var upstreamChannelStarted atomic.Bool
 
+// configureAccountVerificationBudgets 装配账号维度的校验失败预算（Redis 滑动窗口，60 秒内
+// 最多 5 次，成功清零，按用户 ID 而不是 IP）：
+//   - 2FA 桶：/auth/login/2fa、/user/totp/step-up、/user/totp/enable、/user/totp/disable、
+//     Passkey step-up；
+//   - API Key 登录密码因子的独立桶：创建 / 轮换 / 封存 / 二次查看里的密码校验。
+//
+// 抽成函数是为了能单测「装配没漏接」；redisClient 为 nil（单机 / 单测）时什么都不装配。
+func configureAccountVerificationBudgets(handlers *handler.Handlers, redisClient *redis.Client) {
+	if redisClient == nil || handlers == nil {
+		return
+	}
+	twoFactorLimiter := middleware2.NewTwoFactorRateLimiter(redisClient)
+	if handlers.Auth != nil {
+		handlers.Auth.SetTwoFactorRateLimiter(twoFactorLimiter)
+	}
+	if handlers.Totp != nil {
+		handlers.Totp.SetTwoFactorRateLimiter(twoFactorLimiter)
+	}
+	if handlers.Passkey != nil {
+		handlers.Passkey.SetTwoFactorRateLimiter(twoFactorLimiter)
+	}
+	if handlers.APIKey != nil {
+		handlers.APIKey.SetPasswordAttemptLimiter(middleware2.NewAPIKeyPasswordRateLimiter(redisClient))
+	}
+}
+
 // SetupRouter 配置路由器中间件和路由
 func SetupRouter(
 	r *gin.Engine,
@@ -42,6 +68,9 @@ func SetupRouter(
 	apiKeyAuth middleware2.APIKeyAuthMiddleware,
 	auditLog middleware2.AuditLogMiddleware,
 	stepUpAuth middleware2.StepUpAuthMiddleware,
+	keyRotationGate middleware2.KeyRotationGateMiddleware,
+	subsiteOwnerAuth middleware2.SubsiteOwnerAuthMiddleware,
+	subsiteOwnerStepUp middleware2.SubsiteOwnerStepUpMiddleware,
 	apiKeyService *service.APIKeyService,
 	subscriptionService *service.SubscriptionService,
 	opsService *service.OpsService,
@@ -51,7 +80,12 @@ func SetupRouter(
 	redisClient *redis.Client,
 	db *sql.DB,
 ) *gin.Engine {
+	if cfg.Server.DelegatePayments {
+		// Reject misrouted payments before ingress, CORS preflight, or frontend handling.
+		r.Use(middleware2.DelegatedPaymentRoutesGuard())
+	}
 	adminhandler.ConfigureReportCacheRedis(redisClient)
+	configureAccountVerificationBudgets(handlers, redisClient)
 	if handlers.Admin != nil && handlers.Admin.Setting != nil && settingService != nil {
 		regional, err := service.NewServerlessRouting(settingService, db, redisClient, cfg)
 		if err != nil {
@@ -161,7 +195,16 @@ func SetupRouter(
 	// 解析模式按请求快照：兼容开关开启时信任原始转发头，关闭时使用 server.trusted_proxies。
 	r.Use(middleware2.SessionBindingContext(cfg))
 	r.Use(middleware2.Logger())
-	r.Use(middleware2.CORS(cfg.CORS))
+	var subsiteService *service.SubsiteService
+	if handlers != nil && handlers.Subsite != nil {
+		subsiteService = handlers.Subsite.SubsiteService()
+	}
+	if subsiteService != nil {
+		r.Use(middleware2.SubsiteTenant(subsiteService, cfg))
+		r.Use(middleware2.CORSWithDynamicOriginValidator(cfg.CORS, middleware2.SubsiteCORSOriginValidator(subsiteService)))
+	} else {
+		r.Use(middleware2.CORS(cfg.CORS))
+	}
 	r.Use(middleware2.SecurityHeaders(cfg.Security.CSP, func() []string {
 		if p := cachedFrameOrigins.Load(); p != nil {
 			return *p
@@ -185,6 +228,9 @@ func SetupRouter(
 				frontendServer.InvalidateCache()
 				refreshFrameOrigins()
 			})
+			if subsiteService != nil {
+				subsiteService.OnInvalidate(frontendServer.InvalidateCache)
+			}
 			r.Use(frontendServer.Middleware())
 		}
 	} else {
@@ -192,7 +238,7 @@ func SetupRouter(
 	}
 
 	// 注册路由
-	registerRoutes(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient, db)
+	registerRoutes(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, keyRotationGate, subsiteOwnerAuth, subsiteOwnerStepUp, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient, db)
 
 	return r
 }
@@ -207,6 +253,9 @@ func registerRoutes(
 	apiKeyAuth middleware2.APIKeyAuthMiddleware,
 	auditLog middleware2.AuditLogMiddleware,
 	stepUpAuth middleware2.StepUpAuthMiddleware,
+	keyRotationGate middleware2.KeyRotationGateMiddleware,
+	subsiteOwnerAuth middleware2.SubsiteOwnerAuthMiddleware,
+	subsiteOwnerStepUp middleware2.SubsiteOwnerStepUpMiddleware,
 	apiKeyService *service.APIKeyService,
 	subscriptionService *service.SubscriptionService,
 	opsService *service.OpsService,
@@ -238,13 +287,35 @@ func registerRoutes(
 	if h.Admin != nil && h.Admin.Serverless != nil {
 		r.GET("/internal/serverless/probe", h.Admin.Serverless.Engine().ProbeHandler)
 	}
+	if h.Subsite != nil {
+		r.GET("/internal/subsites/tls-ask", h.Subsite.TLSAsk)
+	}
 	routes.RegisterAuthRoutes(v1, h, jwtAuth, auditLog, redisClient, settingService, panelRateLimiter)
-	routes.RegisterUserRoutes(v1, h, jwtAuth, auditLog, settingService, panelRateLimiter)
+	routes.RegisterUserRoutes(v1, h, jwtAuth, auditLog, keyRotationGate, settingService, panelRateLimiter)
+	routes.RegisterSubsiteAdminRoutes(v1, h, jwtAuth, auditLog, subsiteOwnerAuth, subsiteOwnerStepUp, panelRateLimiter)
 	routes.RegisterModelPlazaRoutes(v1, h, optionalJWTAuth, settingService, panelRateLimiter)
-	routes.RegisterAdminRoutes(v1, h, adminAuth, auditLog, stepUpAuth, settingService, panelRateLimiter)
+	// 管理端 401/403 探测告警：Redis 轻量计数 + 复用 ops_alert 事件/审计日志。
+	// 依赖不齐（无 Redis / 无设置服务）时保持 nil，鉴权路径完全不受影响。
+	var adminAuthProbe *service.AdminAuthProbeMonitor
+	if redisClient != nil && settingService != nil {
+		var auditRecorder service.AdminAuthProbeAuditRecorder
+		if h != nil && h.Admin != nil && h.Admin.AuditLog != nil {
+			if auditService := h.Admin.AuditLog.AuditService(); auditService != nil {
+				auditRecorder = auditService
+			}
+		}
+		var alertWriter service.AdminAuthProbeAlertWriter
+		if opsService != nil {
+			alertWriter = opsService
+		}
+		adminAuthProbe = service.NewAdminAuthProbeMonitor(redisClient, settingService, alertWriter, auditRecorder)
+	}
+	routes.RegisterAdminRoutes(v1, h, adminAuth, auditLog, stepUpAuth, settingService, panelRateLimiter, adminAuthProbe)
+	// 旧版全权管理员 API Key 只保留读取与使用；启动时提示迁移，避免遗忘。
+	go routes.MigrateAndWarnLegacyAdminAPIKey(settingService)
 	routes.RegisterGatewayRoutes(r, h, apiKeyAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient)
-	routes.RegisterPaymentRoutes(v1, h.Payment, h.PaymentWebhook, h.Admin.Payment, jwtAuth, adminAuth, auditLog, settingService, panelRateLimiter)
-	routes.RegisterCryptoRoutes(v1, h.Crypto, h.CryptoDeposit, jwtAuth, settingService, panelRateLimiter)
+	routes.RegisterPaymentRoutes(v1, h.Payment, h.PaymentWebhook, h.Admin.Payment, jwtAuth, adminAuth, auditLog, stepUpAuth, keyRotationGate, settingService, panelRateLimiter)
+	routes.RegisterCryptoRoutes(v1, h.Crypto, h.CryptoDeposit, jwtAuth, keyRotationGate, settingService, panelRateLimiter)
 
-	handler.RegisterPageRoutes(v1, cfg.Pricing.DataDir, gin.HandlerFunc(jwtAuth), gin.HandlerFunc(adminAuth), settingService)
+	handler.RegisterPageRoutes(v1, cfg.Pricing.DataDir, gin.HandlerFunc(jwtAuth), gin.HandlerFunc(adminAuth), settingService, panelRateLimiter)
 }

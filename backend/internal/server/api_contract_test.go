@@ -77,6 +77,8 @@ func TestAPIContracts(t *testing.T) {
 					"oidc_bound": false,
 					"wechat_bound": false,
 					"dingtalk_bound": false,
+					"github_bound": false,
+					"google_bound": false,
 					"identities": {
 						"email": {
 							"provider": "email",
@@ -89,6 +91,22 @@ func TestAPIContracts(t *testing.T) {
 							"subject_hint": "a***e@example.com",
 							"note_key": "profile.authBindings.notes.emailManagedFromProfile",
 							"note": "Primary account email is managed from the profile form."
+						},
+						"github": {
+							"provider": "github",
+							"bound": false,
+							"bound_count": 0,
+							"can_bind": true,
+							"can_unbind": false,
+							"bind_start_path": "/api/v1/auth/oauth/github/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
+						},
+						"google": {
+							"provider": "google",
+							"bound": false,
+							"bound_count": 0,
+							"can_bind": true,
+							"can_unbind": false,
+							"bind_start_path": "/api/v1/auth/oauth/google/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
 						},
 						"linuxdo": {
 							"provider": "linuxdo",
@@ -136,6 +154,22 @@ func TestAPIContracts(t *testing.T) {
 							"note_key": "profile.authBindings.notes.emailManagedFromProfile",
 							"note": "Primary account email is managed from the profile form."
 						},
+						"github": {
+							"provider": "github",
+							"bound": false,
+							"bound_count": 0,
+							"can_bind": true,
+							"can_unbind": false,
+							"bind_start_path": "/api/v1/auth/oauth/github/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
+						},
+						"google": {
+							"provider": "google",
+							"bound": false,
+							"bound_count": 0,
+							"can_bind": true,
+							"can_unbind": false,
+							"bind_start_path": "/api/v1/auth/oauth/google/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
+						},
 						"linuxdo": {
 							"provider": "linuxdo",
 							"bound": false,
@@ -181,6 +215,22 @@ func TestAPIContracts(t *testing.T) {
 							"subject_hint": "a***e@example.com",
 							"note_key": "profile.authBindings.notes.emailManagedFromProfile",
 							"note": "Primary account email is managed from the profile form."
+						},
+						"github": {
+							"provider": "github",
+							"bound": false,
+							"bound_count": 0,
+							"can_bind": true,
+							"can_unbind": false,
+							"bind_start_path": "/api/v1/auth/oauth/github/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
+						},
+						"google": {
+							"provider": "google",
+							"bound": false,
+							"bound_count": 0,
+							"can_bind": true,
+							"can_unbind": false,
+							"bind_start_path": "/api/v1/auth/oauth/google/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
 						},
 						"linuxdo": {
 							"provider": "linuxdo",
@@ -235,8 +285,13 @@ func TestAPIContracts(t *testing.T) {
 					"id": 100,
 					"user_id": 1,
 					"key": "sk_custom_1234567890",
+					"key_prefix": "sk_custo",
+					"key_masked": "sk_custo****7890",
 					"name": "Key One",
 					"group_id": null,
+					"route_mode": "none",
+					"route_group_count": 0,
+					"is_smart_routing": false,
 					"status": "active",
 					"ip_whitelist": null,
 					"ip_blacklist": null,
@@ -253,6 +308,8 @@ func TestAPIContracts(t *testing.T) {
 					"deepseek_tool_injection_enabled": true,
 					"auto_block_datacenter_ips": false,
 					"risk_disabled": false,
+					"needs_rotation": false,
+					"has_sealed_secret": false,
 					"usage_5h": 0,
 					"usage_1d": 0,
 					"usage_7d": 0,
@@ -290,9 +347,13 @@ func TestAPIContracts(t *testing.T) {
 						{
 							"id": 100,
 							"user_id": 1,
-							"key": "sk_custom_1234567890",
+							"key_prefix": "sk_custo",
+							"key_masked": "sk_custo****7890",
 							"name": "Key One",
 							"group_id": null,
+							"route_mode": "none",
+							"route_group_count": 0,
+							"is_smart_routing": false,
 							"status": "active",
 							"ip_whitelist": null,
 							"ip_blacklist": null,
@@ -309,6 +370,8 @@ func TestAPIContracts(t *testing.T) {
 							"deepseek_tool_injection_enabled": true,
 							"auto_block_datacenter_ips": false,
 							"risk_disabled": false,
+							"needs_rotation": false,
+							"has_sealed_secret": false,
 							"usage_5h": 0,
 							"usage_1d": 0,
 							"usage_7d": 0,
@@ -378,6 +441,7 @@ func TestAPIContracts(t *testing.T) {
 						"is_exclusive": false,
 						"status": "active",
 						"subscription_type": "standard",
+						"daily_reset_mode": "calendar",
 						"daily_limit_usd": null,
 						"weekly_limit_usd": null,
 						"monthly_limit_usd": null,
@@ -390,6 +454,8 @@ func TestAPIContracts(t *testing.T) {
 						"video_price_1080p": null,
 						"web_search_price_per_call": null,
 						"search_price_per_1k": null,
+						"fetch_price_per_1k": null,
+						"ocr_price_per_1k_pages": null,
 						"grok_moderation_refusal_price": null,
 						"audio_tts_price_per_million_chars": null,
 						"audio_stt_price_per_hour": null,
@@ -402,17 +468,14 @@ func TestAPIContracts(t *testing.T) {
 						"image_rate_multiplier": 0,
 						"video_rate_independent": false,
 						"video_rate_multiplier": 0,
+						"tool_rate_independent": false,
+						"tool_rate_multiplier": 0,
 						"claude_code_only": false,
 						"allow_messages_dispatch": false,
 						"cross_protocol_conversion_enabled": false,
 						"allow_live": false,
-						"fallback_group_id": null,
-						"fallback_group_id_on_invalid_request": null,
-						"require_oauth_only": false,
-						"require_privacy_set": false,
 						"max_reasoning_effort": "",
 						"max_reasoning_effort_over_limit": "",
-						"reasoning_effort_mappings": null,
 						"rpm_limit": 0,
 						"created_at": "2025-01-02T03:04:05Z",
 						"updated_at": "2025-01-02T03:04:05Z"
@@ -498,7 +561,8 @@ func TestAPIContracts(t *testing.T) {
 				"data": [
 					{
 						"id": 900,
-						"code": "CODE-123",
+						"code": "CODE****",
+						"code_prefix": "CODE-123",
 						"type": "balance",
 						"value": 1.25,
 						"status": "used",
@@ -606,7 +670,6 @@ func TestAPIContracts(t *testing.T) {
 							"id": 1,
 							"user_id": 1,
 							"api_key_id": 100,
-							"account_id": 200,
 								"request_id": "req_123",
 								"model": "claude-3",
 								"request_type": "stream",
@@ -747,8 +810,9 @@ func TestAPIContracts(t *testing.T) {
 						"passkey_configured": false,
 						"passkey_rp_id": "",
 						"passkey_rp_origins": [],
-						"session_binding_enabled": false,
+						"session_binding_enabled": true,
 						"step_up_enabled": false,
+						"login_shape_disguise_enabled": false,
 						"audit_log_retention_days": 180,
 						"login_agreement_enabled": false,
 						"login_agreement_mode": "modal",
@@ -1108,8 +1172,9 @@ func TestAPIContracts(t *testing.T) {
 						"passkey_configured": false,
 						"passkey_rp_id": "",
 						"passkey_rp_origins": [],
-						"session_binding_enabled": false,
+						"session_binding_enabled": true,
 						"step_up_enabled": false,
+						"login_shape_disguise_enabled": false,
 						"audit_log_retention_days": 180,
 						"login_agreement_enabled": false,
 						"login_agreement_mode": "modal",
@@ -1519,7 +1584,7 @@ func newContractDeps(t *testing.T) *contractDeps {
 
 	adminService := service.NewAdminService(nil, userRepo, groupRepo, &accountRepo, proxyRepo, apiKeyRepo, redeemRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	authHandler := handler.NewAuthHandler(cfg, nil, userService, settingService, nil, redeemService, nil, nil)
-	apiKeyHandler := handler.NewAPIKeyHandler(apiKeyService)
+	apiKeyHandler := handler.NewAPIKeyHandler(apiKeyService, nil)
 	usageHandler := handler.NewUsageHandler(usageService, apiKeyService, nil, nil)
 	adminSettingHandler := adminhandler.NewSettingHandler(settingService, nil, nil, nil, nil, nil, nil)
 	adminAccountHandler := adminhandler.NewAccountHandler(adminService, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
@@ -2396,7 +2461,7 @@ func (r *stubApiKeyRepo) GetByID(ctx context.Context, id int64) (*service.APIKey
 	return &clone, nil
 }
 
-func (r *stubApiKeyRepo) GetKeyAndOwnerID(ctx context.Context, id int64) (string, int64, error) {
+func (r *stubApiKeyRepo) GetKeyHashAndOwnerID(ctx context.Context, id int64) (string, int64, error) {
 	key, ok := r.byID[id]
 	if !ok {
 		return "", 0, service.ErrAPIKeyNotFound
@@ -2551,11 +2616,11 @@ func (r *stubApiKeyRepo) CountByGroupID(ctx context.Context, groupID int64) (int
 	return 0, errors.New("not implemented")
 }
 
-func (r *stubApiKeyRepo) ListKeysByUserID(ctx context.Context, userID int64) ([]string, error) {
+func (r *stubApiKeyRepo) ListKeyHashesByUserID(ctx context.Context, userID int64) ([]string, error) {
 	return nil, errors.New("not implemented")
 }
 
-func (r *stubApiKeyRepo) ListKeysByGroupID(ctx context.Context, groupID int64) ([]string, error) {
+func (r *stubApiKeyRepo) ListKeyHashesByGroupID(ctx context.Context, groupID int64) ([]string, error) {
 	return nil, errors.New("not implemented")
 }
 

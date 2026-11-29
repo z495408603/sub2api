@@ -16,6 +16,15 @@
           <template #left>
             <UInput
               v-model="searchQuery"
+              type="search"
+              name="admin-users-search"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-form-type="other"
               icon="i-lucide-search"
               :placeholder="t('admin.users.searchUsers')"
               class="w-full sm:w-80"
@@ -242,17 +251,17 @@
                   variant="ghost"
                   size="xs"
                   icon="i-lucide-shield"
-                  class="-mx-1.5"
+                  class="-mx-1.5 max-sm:min-h-11 pointer-coarse:min-h-11"
                   :title="getUserGroups(row).exclusive.map(g => g.name).join('\n')"
                 >
-                  <span class="font-medium text-highlighted">{{ getUserGroups(row).exclusive.length }}</span>
+                  <span class="font-medium tabular-nums text-highlighted">{{ getUserGroups(row).exclusive.length }}</span>
                   <span class="text-muted">{{ t('admin.users.exclusiveLabel') }}</span>
                 </UButton>
               </UDropdownMenu>
               <UTooltip v-if="getUserGroups(row).publicGroups.length > 0" :content="{ side: 'bottom', align: 'start' }">
                 <span class="inline-flex cursor-default items-center gap-1 px-0.5 text-xs">
                   <UIcon name="i-lucide-globe" class="size-3.5 text-dimmed" />
-                  <span class="font-medium text-default">{{ getUserGroups(row).publicGroups.length }}</span>
+                  <span class="font-medium tabular-nums text-default">{{ getUserGroups(row).publicGroups.length }}</span>
                   <span class="text-muted">{{ t('admin.users.publicLabel') }}</span>
                 </span>
                 <template #content>
@@ -301,6 +310,7 @@
                 color="success"
                 variant="ghost"
                 size="xs"
+                class="max-sm:min-h-11 pointer-coarse:min-h-11"
                 :label="t('admin.users.deposit')"
                 :title="t('admin.users.deposit')"
                 @click.stop="handleDeposit(row)"
@@ -334,6 +344,7 @@
                   :color="usageSort && usageSort.key === usageKey ? 'primary' : 'neutral'"
                   variant="ghost"
                   size="xs"
+                  class="max-sm:min-h-11 max-sm:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
                   :trailing-icon="usageSortIcon(usageKey)"
                   :label="usageSort && usageSort.key === usageKey ? (usageSort.metric === 'today' ? t('admin.users.today') : t('admin.users.total')) : undefined"
                   :title="t('admin.users.sortBy')"
@@ -378,13 +389,13 @@
           </template>
 
           <template #cell-created_at="{ value }">
-            <span class="text-muted">{{ formatDateTime(value) }}</span>
+            <span class="whitespace-nowrap text-xs tabular-nums text-muted">{{ formatDateTime(value) }}</span>
           </template>
           <template #cell-last_used_at="{ value }">
-            <span class="text-muted">{{ value ? formatDateTime(value) : '-' }}</span>
+            <span class="whitespace-nowrap text-xs tabular-nums text-muted">{{ value ? formatDateTime(value) : '-' }}</span>
           </template>
           <template #cell-last_active_at="{ value }">
-            <span class="text-muted">{{ value ? formatDateTime(value) : '-' }}</span>
+            <span class="whitespace-nowrap text-xs tabular-nums text-muted">{{ value ? formatDateTime(value) : '-' }}</span>
           </template>
 
           <template #cell-actions="{ row }">
@@ -456,7 +467,14 @@
     <UserBalanceHistoryModal :show="showBalanceHistoryModal" :user="balanceHistoryUser" @close="closeBalanceHistoryModal" @deposit="handleDepositFromHistory" @withdraw="handleWithdrawFromHistory" />
     <GroupReplaceModal :show="showGroupReplaceModal" :user="groupReplaceUser" :old-group="groupReplaceOldGroup" :all-groups="allGroups" @close="closeGroupReplaceModal" @success="loadUsers" />
     <UserAttributesConfigModal :show="showAttributesModal" @close="handleAttributesModalClose" />
+    <UserReset2FAModal
+      :show="showReset2FAModal"
+      :user="reset2FAUser"
+      @close="closeReset2FAModal"
+      @success="handleReset2FASuccess"
+    />
   </AppLayout>
+  <TotpStepUpDialog :controller="stepUp" />
 </template>
 
 <script setup lang="ts">
@@ -501,8 +519,13 @@ import UserAllowedGroupsModal from '@/components/admin/user/UserAllowedGroupsMod
 import UserBalanceModal from '@/components/admin/user/UserBalanceModal.vue'
 import UserBalanceHistoryModal from '@/components/admin/user/UserBalanceHistoryModal.vue'
 import GroupReplaceModal from '@/components/admin/user/GroupReplaceModal.vue'
+import UserReset2FAModal from '@/components/admin/user/UserReset2FAModal.vue'
+import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
+import { useStepUp, isStepUpRequired, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 
 const appStore = useAppStore()
+// 删号属不可逆敏感操作：后端要求 step-up 二次验证，这里负责弹码并重试一次。
+const stepUp = useStepUp()
 
 // Generate dynamic attribute columns from enabled definitions
 const attributeColumns = computed<Column[]>(() =>
@@ -1172,6 +1195,18 @@ const rowMenuItems = (user: AdminUser): DropdownMenuItem[][] => {
       { label: t('admin.users.withdraw'), icon: 'i-lucide-circle-minus', onSelect: () => handleWithdraw(user) },
       { label: t('admin.users.platformQuota.menuItem'), icon: 'i-lucide-chart-column', onSelect: () => handlePlatformQuota(user) },
       { label: t('admin.users.balanceHistory'), icon: 'i-lucide-wallet', onSelect: () => handleBalanceHistory(user) }
+    ],
+    [
+      // 破玻璃重置 2FA：用户自己关 2FA 要输动态码，忘了就只能在管理端重置。
+      // 危险操作单独成组（error 色），对其他管理员目标也开放（后端审计里会标注
+      // target_role=admin）。重置自己的 2FA 后端一律拒绝（RESET_2FA_SELF_TARGET）：
+      // 过 step-up 本身就要 2FA，自己丢码走服务器上的 -reset-admin-2fa 命令行。
+      {
+        label: t('admin.users.reset2fa.menuItem'),
+        icon: 'i-lucide-shield-off',
+        color: 'error',
+        onSelect: () => handleReset2FA(user)
+      }
     ]
   ]
   if (user.role !== 'admin') {
@@ -1198,6 +1233,10 @@ const allowedGroupsUser = ref<AdminUser | null>(null)
 const showGroupReplaceModal = ref(false)
 const groupReplaceUser = ref<AdminUser | null>(null)
 const groupReplaceOldGroup = ref<{ id: number; name: string } | null>(null)
+
+// 破玻璃重置 2FA 弹窗状态：目标用户、原因必填、step-up 二次验证都在弹窗内完成。
+const showReset2FAModal = ref(false)
+const reset2FAUser = ref<AdminUser | null>(null)
 
 // Balance (Deposit/Withdraw) modal state
 const showBalanceModal = ref(false)
@@ -1416,12 +1455,22 @@ const closeEditModal = () => {
 const handleToggleStatus = async (user: AdminUser) => {
   const newStatus = user.status === 'active' ? 'disabled' : 'active'
   try {
-    await adminAPI.users.toggleStatus(user.id, newStatus)
+    // 启停账号属账号安全敏感操作：后端要求 step-up 二次验证，这里负责弹码并重试。
+    await stepUp.run(() => adminAPI.users.toggleStatus(user.id, newStatus))
     appStore.showSuccess(
       newStatus === 'active' ? t('admin.users.userEnabled') : t('admin.users.userDisabled')
     )
     loadUsers()
   } catch (error: any) {
+    if (isStepUpCancelled(error)) return
+    if (isStepUpBlocked(error)) {
+      appStore.showError(
+        stepUpBlockReason(error) === 'STEP_UP_ADMIN_API_KEY_FORBIDDEN'
+          ? t('stepUp.adminApiKeyForbidden')
+          : t('stepUp.notEnabled')
+      )
+      return
+    }
     appStore.showError(error.response?.data?.detail || t('admin.users.failedToToggle'))
     console.error('Error toggling user status:', error)
   }
@@ -1459,20 +1508,45 @@ const closeGroupReplaceModal = () => {
   groupReplaceOldGroup.value = null
 }
 
+const handleReset2FA = (user: AdminUser) => {
+  reset2FAUser.value = user
+  showReset2FAModal.value = true
+}
+
+const closeReset2FAModal = () => {
+  showReset2FAModal.value = false
+  reset2FAUser.value = null
+}
+
+// 重置成功后刷新列表：2FA 状态变了，行上的数据要重新取。
+const handleReset2FASuccess = () => {
+  loadUsers()
+}
+
 const handleDelete = (user: AdminUser) => {
   deletingUser.value = user
   showDeleteDialog.value = true
 }
 
 const confirmDelete = async () => {
-  if (!deletingUser.value) return
+  const user = deletingUser.value
+  if (!user) return
   try {
-    await adminAPI.users.delete(deletingUser.value.id)
+    await stepUp.run(() => adminAPI.users.delete(user.id))
     appStore.showSuccess(t('common.success'))
     showDeleteDialog.value = false
     deletingUser.value = null
     loadUsers()
   } catch (error: any) {
+    if (isStepUpCancelled(error)) return
+    if (isStepUpBlocked(error)) {
+      appStore.showError(
+        stepUpBlockReason(error) === 'STEP_UP_ADMIN_API_KEY_FORBIDDEN'
+          ? t('stepUp.adminApiKeyForbidden')
+          : t('stepUp.notEnabled')
+      )
+      return
+    }
     appStore.showError(error.response?.data?.detail || t('admin.users.failedToDelete'))
     console.error('Error deleting user:', error)
   }
@@ -1483,13 +1557,31 @@ const confirmBulkDelete = async () => {
   bulkDeleteIds.value = []
   bulkDeleting.value = true
   const deletedIds: number[] = []
-  for (const id of ids) {
-    try {
-      await adminAPI.users.delete(id)
-      deletedIds.push(id)
-    } catch (error) {
-      console.error('Error deleting user:', error)
+  try {
+    // 批量删除同样需要 step-up：首次调用弹码，授权后整批重试一次。
+    await stepUp.run(async () => {
+      for (const id of ids) {
+        try {
+          await adminAPI.users.delete(id)
+          deletedIds.push(id)
+        } catch (error) {
+          if (isStepUpRequired(error)) throw error
+          console.error('Error deleting user:', error)
+        }
+      }
+    })
+  } catch (error: unknown) {
+    bulkDeleting.value = false
+    if (isStepUpCancelled(error)) return
+    if (isStepUpBlocked(error)) {
+      appStore.showError(
+        stepUpBlockReason(error) === 'STEP_UP_ADMIN_API_KEY_FORBIDDEN'
+          ? t('stepUp.adminApiKeyForbidden')
+          : t('stepUp.notEnabled')
+      )
+      return
     }
+    throw error
   }
   removeSelectedIds(deletedIds)
   if (deletedIds.length > 0) {

@@ -798,13 +798,18 @@ func TestForwardAsRawChatCompletions_EmptyStreamBeforeOutputTriggersFailover(t *
 	}
 
 	result, err := svc.forwardAsRawChatCompletions(context.Background(), c, rawChatCompletionsTestAccount(), body, "")
-	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
 	require.True(t, errors.As(err, &failoverErr))
 	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
 	require.Equal(t, OpenAIUpstreamStreamTruncatedCode,
 		gjson.GetBytes(failoverErr.ResponseBody, "error.code").String())
 	require.True(t, failoverErr.ShouldRetryNextAccount())
+	// The upstream accepted the request and may already have billed it: the attempt
+	// keeps an input estimate for the handler to settle when no retry succeeds (#456).
+	require.True(t, failoverErr.StreamEndedWithoutTerminal)
+	require.NotNil(t, result)
+	require.Greater(t, result.Usage.InputTokens, 0)
+	require.Zero(t, result.Usage.OutputTokens)
 	require.False(t, c.Writer.Written(), "换号重试前不得提交 200 响应头")
 	require.Empty(t, rec.Body.String())
 }
@@ -958,7 +963,7 @@ func TestForwardAsRawChatCompletions_ClientDisconnectTruncationStillBills(t *tes
 	require.NotNil(t, result)
 }
 
-// 客户端取消会连带取消上游请求，上游读因此报 context.Canceled：同样不判为上游截断。
+// 客户端在流式读取途中取消，上游读因此报 context.Canceled：不判为上游截断，仍按已产出/估算计费。
 func TestForwardAsRawChatCompletions_ClientCancelTruncationStillBills(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -966,18 +971,21 @@ func TestForwardAsRawChatCompletions_ClientCancelTruncationStillBills(t *testing
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)).WithContext(reqCtx)
 	c.Request.Header.Set("Content-Type", "application/json")
-	cancelReq()
 
-	upstream := &httpUpstreamRecorder{resp: &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_cancel"}},
-		Body: &openAIChatStreamReadErrorCloser{
-			payload: []byte(`data: {"id":"chatcmpl_cancel","object":"chat.completion.chunk","model":"deepseek-v4-pro","choices":[{"index":0,"delta":{"content":"ok"}}]}` + "\n\n"),
-			err:     context.Canceled,
+	upstream := &httpUpstreamRecorder{
+		resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_cancel"}},
+			Body: &openAIChatStreamReadErrorCloser{
+				payload: []byte(`data: {"id":"chatcmpl_cancel","object":"chat.completion.chunk","model":"deepseek-v4-pro","choices":[{"index":0,"delta":{"content":"ok"}}]}` + "\n\n"),
+				err:     context.Canceled,
+				onErr:   cancelReq,
+			},
 		},
-	}}
+	}
 
 	svc := &OpenAIGatewayService{
 		cfg:          rawChatCompletionsTestConfig(),
@@ -987,6 +995,7 @@ func TestForwardAsRawChatCompletions_ClientCancelTruncationStillBills(t *testing
 	result, err := svc.forwardAsRawChatCompletions(context.Background(), c, rawChatCompletionsTestAccount(), body, "")
 	require.NoError(t, err)
 	require.NotNil(t, result)
+	require.True(t, result.ClientDisconnect)
 }
 
 func TestOpenAIRawStreamTerminalState(t *testing.T) {
@@ -1095,7 +1104,8 @@ func TestForwardAsRawChatCompletions_ClientDisconnectDrainsUsage(t *testing.T) {
 	require.True(t, gjson.GetBytes(upstream.lastBody, "stream_options.include_usage").Bool())
 }
 
-func TestForwardAsRawChatCompletions_UpstreamRequestIgnoresClientCancel(t *testing.T) {
+// Stage 1A: 客户端在请求发出前已取消时，不再向上游派发请求、也不计费。
+func TestForwardAsRawChatCompletions_ClientCanceledBeforeDispatchSkipsUpstream(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	reqCtx, cancel := context.WithCancel(context.Background())
@@ -1125,10 +1135,9 @@ func TestForwardAsRawChatCompletions_UpstreamRequestIgnoresClientCancel(t *testi
 	account := rawChatCompletionsTestAccount()
 
 	result, err := svc.forwardAsRawChatCompletions(reqCtx, c, account, body, "")
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.NotNil(t, upstream.lastReq)
-	require.NoError(t, upstream.lastReq.Context().Err())
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, result)
+	require.Nil(t, upstream.lastReq, "pre-canceled client must not dispatch upstream")
 }
 
 func TestForwardAsChatCompletions_UnknownResponsesSupportFallbackUsesVersionedChatURL(t *testing.T) {
@@ -1229,10 +1238,13 @@ func TestForwardAsRawChatCompletions_TruncatedBeforeOutputTriggersFailover(t *te
 	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
 	result, err := svc.forwardAsRawChatCompletions(context.Background(), c, rawChatCompletionsTestAccount(), body, "")
 	require.Error(t, err)
-	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, OpenAIUpstreamStreamTruncatedCode, gjson.GetBytes(failoverErr.ResponseBody, "error.code").String())
+	require.True(t, failoverErr.StreamEndedWithoutTerminal)
+	require.NotNil(t, result, "an accepted request must not be dropped for free")
+	require.Greater(t, result.Usage.InputTokens, 0)
+	require.Zero(t, result.Usage.OutputTokens)
 	require.False(t, c.Writer.Written())
 }
 
@@ -1290,4 +1302,113 @@ func largeRawChatCompletionsBody() []byte {
 	return []byte(`{"model":"gpt-5.5","messages":[{"role":"user","content":"` +
 		strings.Repeat("x", openAISilentRefusalMinRequestBodyBytes) +
 		`"}],"stream":true}`)
+}
+
+func TestForwardAsRawChatCompletions_RepeatedToolCallIDAccountScoping(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	makeBody := func(model string) []byte {
+		return []byte(`{"model":"` + model + `","stream":false,"messages":[` +
+			`{"role":"user","content":"Run both tools and report the latest result."},` +
+			`{"role":"assistant","tool_calls":[{"id":"dup","type":"function","function":{"name":"legacy_lookup_with_a_much_longer_name","arguments":"{\"key\":\"old\"}"}}]},` +
+			`{"role":"tool","tool_call_id":"dup","content":"old_result"},` +
+			`{"role":"assistant","tool_calls":[{"id":"dup","type":"function","function":{"name":"f_new","arguments":"{\"key\":\"new\"}"}}]},` +
+			`{"role":"tool","tool_call_id":"dup","content":"new_result"},` +
+			`{"role":"user","content":"Which tool produced the latest result?"}]}`)
+	}
+
+	okJSON := `{"id":"chatcmpl-test","object":"chat.completion","model":"kimi-k3.1-pro","choices":[{"index":0,"message":{"role":"assistant","content":"f_new"},"finish_reason":"stop"}],"usage":{"prompt_tokens":350,"completion_tokens":5,"total_tokens":355}}`
+
+	cases := []struct {
+		name         string
+		model        string
+		account      *Account
+		wantMessages int
+		wantFNew     bool
+	}{
+		{
+			name:  "openai relay mapping neutral alias to kimi preserves both turns",
+			model: "custom-k3",
+			account: &Account{
+				ID:          201,
+				Name:        "openai-relay-kimi",
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Concurrency: 1,
+				Credentials: map[string]any{
+					"api_key":       "test-key-must-not-leak",
+					"base_url":      "http://platform.deepseek.example/v1",
+					"model_mapping": map[string]any{"custom-k3": "kimi-k3.1-pro"},
+				},
+			},
+			wantMessages: 6,
+			wantFNew:     true,
+		},
+		{
+			name:  "kimi platform account behind deepseek URL preserves both turns",
+			model: "kimi-k3.1-pro",
+			account: &Account{
+				ID:          202,
+				Name:        "kimi-direct",
+				Platform:    PlatformKimi,
+				Type:        AccountTypeAPIKey,
+				Concurrency: 1,
+				Credentials: map[string]any{
+					"api_key":  "test-key-must-not-leak",
+					"base_url": "http://platform.deepseek.example/v1",
+				},
+			},
+			wantMessages: 6,
+			wantFNew:     true,
+		},
+		{
+			name:  "openai relay mapping neutral alias to deepseek still dedupes",
+			model: "custom-ds",
+			account: &Account{
+				ID:          203,
+				Name:        "openai-relay-ds",
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Concurrency: 1,
+				Credentials: map[string]any{
+					"api_key":       "test-key-must-not-leak",
+					"base_url":      "http://relay.example/v1",
+					"model_mapping": map[string]any{"custom-ds": "deepseek-chat"},
+				},
+			},
+			wantMessages: 4,
+			wantFNew:     false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := makeBody(tc.model)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(okJSON)),
+			}}
+			svc := &OpenAIGatewayService{
+				cfg:          rawChatCompletionsTestConfig(),
+				httpUpstream: upstream,
+			}
+
+			result, err := svc.forwardAsRawChatCompletions(context.Background(), c, tc.account, body, "")
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Len(t, gjson.GetBytes(upstream.lastBody, "messages").Array(), tc.wantMessages)
+			if tc.wantFNew {
+				require.Contains(t, string(upstream.lastBody), "legacy_lookup_with_a_much_longer_name")
+				require.Contains(t, string(upstream.lastBody), "f_new")
+			} else {
+				require.NotContains(t, string(upstream.lastBody), "f_new")
+			}
+		})
+	}
 }

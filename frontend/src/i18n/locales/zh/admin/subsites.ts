@@ -1,0 +1,192 @@
+export default {
+  subsites: {
+    title: '分站管理',
+    description: '分站审核、域名接入、分销底价与分润总账',
+    tabs: {
+      subsites: '分站与域名',
+      groups: '分销分组',
+      ledger: '分润总账',
+      audit: '操作审计'
+    },
+    cnameConfig: {
+      title: '接入 CNAME 目标',
+      placeholder: '例如：edge.example.com（留空则清除数据库配置）',
+      unsetWarning: '未配置接入 CNAME 目标，分站长将无法完成域名解析。',
+      currentHint: '当前生效：{target}',
+      envFallbackHint: '环境默认：{target}',
+      save: '保存',
+      saveSuccess: 'CNAME 目标已更新',
+      invalidTarget: '请输入合法的域名（禁 IP、协议或路径）'
+    },
+    kpi: {
+      totalSubsites: '分站总数',
+      activeSubsites: '运行中',
+      pendingSubsites: '待审核',
+      activeDomains: '已生效域名',
+      awaitingDomains: '待启用域名'
+    },
+    actions: {
+      create: '新建分站',
+      approve: '通过',
+      policy: '策略',
+      domains: '域名',
+      suspend: '暂停',
+      resume: '恢复',
+      close: '关闭',
+      activateDomain: '启用域名',
+      quickActivate: '一键启用',
+      disableDomain: '停用',
+      deleteDomain: '删除'
+    },
+    filters: {
+      searchPlaceholder: '搜索站名、邮箱、域名或 ID...',
+      statusAll: '全部状态',
+      awaitingDomainsOnly: '仅看待启用域名 ({count})',
+      subsiteIdPlaceholder: '分站 ID',
+      ledgerStatusAll: '全部状态',
+      auditActionPlaceholder: '筛选操作...'
+    },
+    columns: {
+      subsite: '分站',
+      owner: '分站长',
+      status: '状态',
+      domains: '域名状态',
+      policy: '分润规则',
+      wallet: '分润钱包',
+      users: '用户数',
+      actions: '操作'
+    },
+    createDialog: {
+      title: '新建分站',
+      ownerUserIdLabel: '分站长用户 ID',
+      ownerUserIdPlaceholder: '输入用户数字 ID',
+      siteNameLabel: '分站名称',
+      siteNamePlaceholder: '例如：星河 AI',
+      initialDomainLabel: '初始域名（可选）',
+      initialDomainPlaceholder: '例如：sub.partner.example.com',
+      rebateModeLabel: '分润模式',
+      maxMarkupLabel: '加价上限倍数',
+      freezeDaysLabel: '冻结周期（天）',
+      submit: '创建',
+      success: '分站已创建',
+      validationError: '请填写有效的用户 ID、站名与策略参数'
+    },
+    policyDialog: {
+      title: '分润策略：{name}',
+      rebateModeLabel: '分润模式',
+      maxMarkupLabel: '加价上限倍数',
+      freezeDaysLabel: '冻结周期（天）',
+      autoApproveDomainsLabel: 'TXT 验证通过后自动启用域名',
+      save: '保存',
+      success: '策略已更新',
+      validationError: '上限倍数须为 1–20，冻结天数须为 0–90 整数'
+    },
+    domainsDialog: {
+      title: '域名管理：{name}',
+      empty: '暂无自定义域名',
+      verifyToken: 'TXT 令牌',
+      awaitingHighlight: 'TXT 已验证，可一键启用',
+      txtRequiredHint: '需先完成 TXT 验证',
+      activateSuccess: '域名已启用',
+      disableSuccess: '域名已停用',
+      deleteConfirm: '确定删除 {domain}？',
+      deleteSuccess: '域名已删除'
+    },
+    suspendDialog: {
+      title: '暂停分站：{name}',
+      hint: '暂停后分站将暂停服务并限制写操作。',
+      reasonLabel: '原因（必填）',
+      reasonPlaceholder: '填写暂停原因',
+      confirm: '确认暂停',
+      success: '已暂停'
+    },
+    resumeDialog: {
+      title: '恢复分站：{name}',
+      reasonLabel: '说明（可选）',
+      confirm: '确认恢复',
+      success: '已恢复'
+    },
+    closeDialog: {
+      title: '永久关闭：{name}',
+      hint: '关闭后不可逆，请确认下级用户处理方式。',
+      migrationLabel: '用户处理方式',
+      migrationPolicies: {
+        fallback_main_standard: '保留余额与订单，回退主站标准计费',
+        keep_disabled: '停用分站并冻结下级账号'
+      },
+      reasonLabel: '原因（必填）',
+      confirm: '确认关闭',
+      success: '已关闭'
+    },
+    approveSuccess: '已审核通过',
+    ownerUserFallback: '用户 #{id}',
+    empty: '暂无分站记录',
+    groups: {
+      description: '配置可分销分组及平台底价倍率。',
+      empty: '暂无分组',
+      columns: {
+        group: '分组',
+        platform: '平台',
+        baseRate: '基础倍率',
+        distributable: '开放分销',
+        floorRate: '底价倍率',
+        effectiveFloor: '生效底价',
+        actions: '操作'
+      },
+      floorPlaceholder: '留空沿用基础倍率',
+      save: '保存',
+      saveSuccess: '分组配置已更新',
+      invalidFloor: '底价倍率须大于 0',
+      quickSetup: {
+        title: '一键设置',
+        distributionLabel: '分销开关',
+        distributionKeep: '保持当前开关',
+        distributionEnableAll: '全部开放分销',
+        distributionDisableAll: '全部关闭分销',
+        floorStrategyLabel: '底价策略',
+        floorKeep: '保持当前底价',
+        floorInherit: '全部沿用基础倍率',
+        floorPercent: '按基础倍率上浮 (%)',
+        floorFixedDelta: '按基础倍率加固定值 (+x)',
+        floorUniform: '统一固定底价 (x)',
+        percentPlaceholder: '如 10',
+        deltaPlaceholder: '如 0.05',
+        uniformPlaceholder: '如 0.5',
+        applyButton: '一键应用 ({count})',
+        saveDirtyButton: '保存已修改 ({count})',
+        nothingToApply: '请先选择至少一项变更',
+        invalidPercent: '上浮比例须为非负数字',
+        invalidDelta: '固定加价须为非负数字',
+        invalidUniform: '统一底价倍率须大于 0',
+        batchSuccess: '已一键更新 {count} 个分组'
+      }
+    },
+    ledger: {
+      empty: '暂无分润流水',
+      columns: {
+        time: '时间',
+        subsite: '分站',
+        ref: '单号',
+        user: '用户',
+        group: '分组',
+        billed: '标价',
+        platformCost: '底价',
+        spread: '分润',
+        status: '状态',
+        thawAt: '解冻时间'
+      }
+    },
+    audit: {
+      empty: '暂无审计日志',
+      columns: {
+        time: '时间',
+        subsite: '分站',
+        actor: '操作人',
+        action: '操作',
+        target: '对象',
+        ip: 'IP',
+        detail: '详情'
+      }
+    }
+  }
+}

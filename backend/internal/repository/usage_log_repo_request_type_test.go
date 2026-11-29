@@ -99,9 +99,13 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // billing_tier
 			sqlmock.AnyArg(), // billing_mode
 			sqlmock.AnyArg(), // account_stats_cost
+			sqlmock.AnyArg(), // response_request_id
+			sqlmock.AnyArg(), // client_request_id
+			sqlmock.AnyArg(), // response_msg_id
 			sqlmock.AnyArg(), // upstream_request_id
 			sqlmock.AnyArg(), // session_id
 			log.NativeCompactionV2,
+			sqlmock.AnyArg(), // service_tier_multiplier
 			createdAt,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
@@ -194,9 +198,13 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // billing_tier
 			sqlmock.AnyArg(), // billing_mode
 			sqlmock.AnyArg(), // account_stats_cost
+			sqlmock.AnyArg(), // response_request_id
+			sqlmock.AnyArg(), // client_request_id
+			sqlmock.AnyArg(), // response_msg_id
 			sqlmock.AnyArg(), // upstream_request_id
 			sqlmock.AnyArg(), // session_id
 			log.NativeCompactionV2,
+			sqlmock.AnyArg(), // service_tier_multiplier
 			createdAt,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(100), createdAt))
@@ -278,12 +286,37 @@ func TestPrepareUsageLogInsert_PersistsNativeCompactionV2WithoutChangingRequestT
 	prepared := prepareUsageLogInsert(log)
 
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-	require.Equal(t, "boolean", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-2])
-	require.Equal(t, true, prepared.args[len(prepared.args)-2])
+	require.Equal(t, "boolean", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-3])
+	require.Equal(t, true, prepared.args[len(prepared.args)-3])
 	require.Equal(t, int16(service.RequestTypeStream), prepared.args[30])
 	require.Equal(t, service.RequestTypeStream, log.RequestType)
 	require.True(t, log.Stream)
 	require.False(t, log.OpenAIWSMode)
+}
+
+func TestPrepareUsageLogInsert_ClaudeRefusalKeepsStreamFlag(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		log := &service.UsageLog{
+			UserID:         1,
+			APIKeyID:       2,
+			AccountID:      3,
+			RequestID:      "req-claude-refusal",
+			Model:          "claude-sonnet-4",
+			RequestedModel: "claude-sonnet-4",
+			InputTokens:    44,
+			RequestType:    service.RequestTypeClaudeRefusal,
+			Stream:         stream,
+			CreatedAt:      time.Date(2025, 1, 5, 14, 0, 0, 0, time.UTC),
+		}
+
+		prepared := prepareUsageLogInsert(log)
+
+		require.Len(t, prepared.args, len(usageLogInsertArgTypes))
+		require.Equal(t, int16(service.RequestTypeClaudeRefusal), prepared.args[30], "request_type 入库值是 6")
+		require.Equal(t, stream, prepared.args[31], "拒答不覆盖真实 stream 字段")
+		require.Equal(t, false, prepared.args[32])
+		require.Equal(t, service.RequestTypeClaudeRefusal, log.RequestType)
+	}
 }
 
 func TestPrepareUsageLogInsert_PersistsImageSizeMetadata(t *testing.T) {
@@ -434,9 +467,9 @@ func TestUsageLogRepositoryListWithFiltersRequestID(t *testing.T) {
 
 	filters := usagestats.UsageLogFilters{RequestID: " req-0123 "}
 
-	// 片段匹配：request_id 与 upstream_request_id 任一命中即可，参数已 trim 并加通配装饰符。
-	mock.ExpectQuery("SELECT .* FROM usage_logs WHERE \\(request_id ILIKE \\$1 OR upstream_request_id ILIKE \\$1\\) ORDER BY id DESC LIMIT \\$2 OFFSET \\$3").
-		WithArgs("%req-0123%", 21, 0).
+	// 默认精确匹配：命中 btree 索引（支持裸 ID 与 client:/local: 前缀变体）。
+	mock.ExpectQuery("SELECT .* FROM usage_logs WHERE \\(request_id IN \\(\\$1, \\$2, \\$3\\) OR response_request_id = \\$4 OR client_request_id = \\$1 OR response_msg_id = \\$4 OR upstream_request_id = \\$4\\) ORDER BY id DESC LIMIT \\$5 OFFSET \\$6").
+		WithArgs("req-0123", "client:req-0123", "local:req-0123", "req-0123", 21, 0).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
 
 	logs, page, err := repo.ListWithFilters(context.Background(), pagination.PaginationParams{Page: 1, PageSize: 20}, filters)
@@ -450,10 +483,10 @@ func TestUsageLogRepositoryListWithFiltersRequestIDEscapesLikeWildcards(t *testi
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}
 
-	// `%` / `_` / `\` 必须先转义，否则 `%` 拼成 '%%%' 会命中全表。
-	filters := usagestats.UsageLogFilters{RequestID: ` 100%_\x `}
+	// 显式 * 包含匹配中 `%` / `_` / `\` 必须先转义，否则 `%` 拼成 '%%%' 会命中全表。
+	filters := usagestats.UsageLogFilters{RequestID: ` *100%_\x `}
 
-	mock.ExpectQuery("SELECT .* FROM usage_logs WHERE \\(request_id ILIKE \\$1 OR upstream_request_id ILIKE \\$1\\) ORDER BY id DESC LIMIT \\$2 OFFSET \\$3").
+	mock.ExpectQuery("SELECT .* FROM usage_logs WHERE \\(request_id ILIKE \\$1 OR response_request_id ILIKE \\$1 OR client_request_id ILIKE \\$1 OR response_msg_id ILIKE \\$1 OR upstream_request_id ILIKE \\$1\\) ORDER BY id DESC LIMIT \\$2 OFFSET \\$3").
 		WithArgs(`%100\%\_\\x%`, 21, 0).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
 
@@ -467,11 +500,11 @@ func TestUsageLogRepositoryListWithFiltersRequestIDMatchesClientPrefixFragment(t
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}
 
-	// 落库的 request_id 形如 client:<uuid>，片段搜索要能命中该前缀，代码不做任何前缀剥离。
+	// 落库的 request_id 形如 client:<uuid>，默认精确查询归一为裸 ID 并同时匹配 client:/local: 与原始 client_request_id。
 	filters := usagestats.UsageLogFilters{RequestID: "client:0f3a"}
 
-	mock.ExpectQuery("SELECT .* FROM usage_logs WHERE \\(request_id ILIKE \\$1 OR upstream_request_id ILIKE \\$1\\) ORDER BY id DESC LIMIT \\$2 OFFSET \\$3").
-		WithArgs("%client:0f3a%", 21, 0).
+	mock.ExpectQuery("SELECT .* FROM usage_logs WHERE \\(request_id IN \\(\\$1, \\$2, \\$3\\) OR response_request_id = \\$4 OR client_request_id IN \\(\\$1, \\$4\\) OR response_msg_id = \\$4 OR upstream_request_id = \\$4\\) ORDER BY id DESC LIMIT \\$5 OFFSET \\$6").
+		WithArgs("0f3a", "client:0f3a", "local:0f3a", "client:0f3a", 21, 0).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
 
 	_, _, err := repo.ListWithFilters(context.Background(), pagination.PaginationParams{Page: 1, PageSize: 20}, filters)
@@ -906,6 +939,13 @@ func TestBuildRequestTypeFilterConditionLegacyFallback(t *testing.T) {
 			wantArg:   int16(service.RequestTypeWSV2),
 		},
 		{
+			// 拒答是显式类型，没有 legacy 推导：只按 request_type 精确匹配，不能顺带命中 request_type=0 的旧行。
+			name:      "claude_refusal_exact_match",
+			request:   int16(service.RequestTypeClaudeRefusal),
+			wantWhere: "request_type = $3",
+			wantArg:   int16(service.RequestTypeClaudeRefusal),
+		},
+		{
 			name:      "invalid_request_type_normalized_to_unknown",
 			request:   int16(99),
 			wantWhere: "request_type = $3",
@@ -991,12 +1031,22 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},
 			sql.NullString{},
 			sql.NullFloat64{},
+			sql.NullString{Valid: true, String: "4276cee5-69e9-497a-9318-f99c84625bac"}, // response_request_id
+			sql.NullString{Valid: true, String: "564966d3-8995-44d3-bc78-b5730b19a922"}, // client_request_id
+			sql.NullString{Valid: true, String: "msg_011ChSwsWaLgTDX3Ay9jabZw"},         // response_msg_id
 			sql.NullString{}, // upstream_request_id
 			sql.NullString{},
-			false, // native_compaction_v2
+			false,             // native_compaction_v2
+			sql.NullFloat64{}, // service_tier_multiplier
 			now,
 		}})
 		require.NoError(t, err)
+		require.NotNil(t, log.ResponseRequestID)
+		require.Equal(t, "4276cee5-69e9-497a-9318-f99c84625bac", *log.ResponseRequestID)
+		require.NotNil(t, log.ClientRequestID)
+		require.Equal(t, "564966d3-8995-44d3-bc78-b5730b19a922", *log.ClientRequestID)
+		require.NotNil(t, log.ResponseMsgID)
+		require.Equal(t, "msg_011ChSwsWaLgTDX3Ay9jabZw", *log.ResponseMsgID)
 		require.Equal(t, 2, log.ImageCount)
 		require.NotNil(t, log.ImageSize)
 		require.Equal(t, "4K", *log.ImageSize)
@@ -1071,9 +1121,13 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // billing_tier
 			sql.NullString{},  // billing_mode
 			sql.NullFloat64{}, // account_stats_cost
+			sql.NullString{},  // response_request_id
+			sql.NullString{},  // client_request_id
+			sql.NullString{},  // response_msg_id
 			sql.NullString{},  // upstream_request_id
 			sql.NullString{},  // session_id
 			false,             // native_compaction_v2
+			sql.NullFloat64{}, // service_tier_multiplier
 			now,
 		}})
 		require.NoError(t, err)
@@ -1134,9 +1188,13 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // billing_tier
 			sql.NullString{},  // billing_mode
 			sql.NullFloat64{}, // account_stats_cost
+			sql.NullString{},  // response_request_id
+			sql.NullString{},  // client_request_id
+			sql.NullString{},  // response_msg_id
 			sql.NullString{},  // upstream_request_id
 			sql.NullString{},  // session_id
 			true,              // native_compaction_v2
+			sql.NullFloat64{}, // service_tier_multiplier
 			now,
 		}})
 		require.NoError(t, err)
@@ -1198,9 +1256,13 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // billing_tier
 			sql.NullString{},  // billing_mode
 			sql.NullFloat64{}, // account_stats_cost
+			sql.NullString{},  // response_request_id
+			sql.NullString{},  // client_request_id
+			sql.NullString{},  // response_msg_id
 			sql.NullString{},  // upstream_request_id
 			sql.NullString{},  // session_id
 			false,             // native_compaction_v2
+			sql.NullFloat64{}, // service_tier_multiplier
 			now,
 		}})
 		require.NoError(t, err)

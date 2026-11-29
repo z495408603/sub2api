@@ -27,7 +27,8 @@
       </div>
 
       <!-- Registration Form -->
-      <form v-else @submit.prevent="handleRegister" class="space-y-5">
+      <!-- 标准注册表单：显式 on + username/new-password 语义，避免自动填充串到其它页面。 -->
+      <form v-else autocomplete="on" @submit.prevent="handleFormSubmit" class="space-y-5">
         <!-- Step head: "Step N of M" on the left, dotted progress on the right -->
         <div v-if="totalSteps > 1" class="auth-step-head" data-testid="register-step-head">
           <span class="auth-step-label">{{ stepLabel }}</span>
@@ -49,8 +50,14 @@
           </span>
         </div>
 
-        <!-- Step 1: account. Panes stay mounted so field values survive navigation. -->
-        <div class="auth-step-pane" :data-pane-state="paneState('account')">
+        <!-- Step 1: account. Panes stay mounted so field values survive navigation.
+             Invitation / promo codes live on this step too, so the flow is only
+             "account -> verify" (or a single step when neither is required). -->
+        <div
+          class="auth-step-pane"
+          data-testid="register-account-pane"
+          :data-pane-state="paneState('account')"
+        >
         <!-- Email Input -->
         <div>
           <label for="email" class="input-label">
@@ -59,13 +66,14 @@
           <div class="relative">
             <input
               id="email"
+              ref="emailInput"
+              name="email"
               v-model="formData.email"
               type="email"
               maxlength="254"
               required
-              autofocus
-              autocomplete="email"
-              :disabled="registrationActionDisabled"
+              autocomplete="username"
+              :disabled="registrationFieldsDisabled"
               class="input"
               :class="{ 'input-error': errors.email }"
               :placeholder="t('auth.emailPlaceholder')"
@@ -81,20 +89,23 @@
           <div class="relative">
             <input
               id="password"
+              name="password"
               v-model="formData.password"
               :type="showPassword ? 'text' : 'password'"
               required
               autocomplete="new-password"
-              :disabled="registrationActionDisabled"
+              :disabled="registrationFieldsDisabled"
               class="input pr-10"
               :class="{ 'input-error': errors.password }"
               :placeholder="t('auth.createPasswordPlaceholder')"
             />
             <button
               type="button"
-              :disabled="registrationActionDisabled"
+              :disabled="registrationFieldsDisabled"
+              :aria-pressed="showPassword"
+              :aria-label="t('auth.passwordLabel')"
               @click="showPassword = !showPassword"
-              class="absolute inset-y-0 right-0 flex items-center pr-3 text-dimmed transition-colors hover:text-default"
+              class="absolute inset-y-0 right-0 flex items-center justify-center rounded-md pr-3 text-dimmed transition-colors hover:text-default focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary [@media(pointer:coarse)]:min-w-11"
             >
               <Icon v-if="showPassword" name="eyeOff" size="md" />
               <Icon v-else name="eye" size="md" />
@@ -105,10 +116,7 @@
           </p>
         </div>
 
-        </div>
-
-        <!-- Step 2: invitation / promo, only when one of those fields exists -->
-        <div v-if="hasDetailsStep" class="auth-step-pane" :data-pane-state="paneState('details')">
+        <!-- Invitation / promo codes: same fields as before, now on the account step -->
         <!-- Invitation Code Input (Required when enabled) -->
         <div v-if="invitationCodeEnabled">
           <label for="invitation_code" class="input-label">
@@ -119,18 +127,18 @@
               id="invitation_code"
               v-model="formData.invitation_code"
               type="text"
-              :disabled="registrationActionDisabled"
+              :disabled="registrationFieldsDisabled"
               class="input pr-10"
               :class="{
-                'border-green-500 focus:border-green-500 focus:ring-green-500': invitationValidation.valid,
-                'border-red-500 focus:border-red-500 focus:ring-red-500': invitationValidation.invalid || errors.invitation_code
+                'ring-1 ring-inset ring-emerald-500': invitationValidation.valid,
+                'input-error': invitationValidation.invalid || errors.invitation_code
               }"
               :placeholder="t('auth.invitationCodePlaceholder')"
               @input="handleInvitationCodeInput"
             />
             <!-- Validation indicator -->
             <div v-if="invitationValidating" class="absolute inset-y-0 right-0 flex items-center pr-3.5">
-              <svg class="h-4 w-4 animate-spin text-gray-400" fill="none" viewBox="0 0 24 24">
+              <svg class="h-4 w-4 animate-spin text-dimmed motion-reduce:animate-none" fill="none" viewBox="0 0 24 24">
                 <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                 <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
               </svg>
@@ -157,14 +165,14 @@
         <div v-else-if="affiliateEnabled" data-testid="affiliate-invitation-field">
           <label for="affiliate_code" class="input-label">
             {{ t('auth.invitationCodeLabel') }}
-            <span class="ml-1 text-xs font-normal text-gray-400 dark:text-dark-500">({{ t('common.optional') }})</span>
+            <span class="ml-1 text-xs font-normal text-muted">({{ t('common.optional') }})</span>
           </label>
           <div class="relative">
             <input
               id="affiliate_code"
               v-model="formData.aff_code"
               type="text"
-              :disabled="registrationActionDisabled"
+              :disabled="registrationFieldsDisabled"
               class="input"
               :placeholder="t('auth.invitationCodePlaceholder')"
             />
@@ -175,25 +183,25 @@
         <div v-if="promoCodeEnabled">
           <label for="promo_code" class="input-label">
             {{ t('auth.promoCodeLabel') }}
-            <span class="ml-1 text-xs font-normal text-gray-400 dark:text-dark-500">({{ t('common.optional') }})</span>
+            <span class="ml-1 text-xs font-normal text-muted">({{ t('common.optional') }})</span>
           </label>
           <div class="relative">
             <input
               id="promo_code"
               v-model="formData.promo_code"
               type="text"
-              :disabled="registrationActionDisabled"
+              :disabled="registrationFieldsDisabled"
               class="input pr-10"
               :class="{
-                'border-green-500 focus:border-green-500 focus:ring-green-500': promoValidation.valid,
-                'border-red-500 focus:border-red-500 focus:ring-red-500': promoValidation.invalid
+                'ring-1 ring-inset ring-emerald-500': promoValidation.valid,
+                'input-error': promoValidation.invalid
               }"
               :placeholder="t('auth.promoCodePlaceholder')"
               @input="handlePromoCodeInput"
             />
             <!-- Validation indicator -->
             <div v-if="promoValidating" class="absolute inset-y-0 right-0 flex items-center pr-3.5">
-              <svg class="h-4 w-4 animate-spin text-gray-400" fill="none" viewBox="0 0 24 24">
+              <svg class="h-4 w-4 animate-spin text-dimmed motion-reduce:animate-none" fill="none" viewBox="0 0 24 24">
                 <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                 <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
               </svg>
@@ -218,8 +226,16 @@
 
         </div>
 
-        <!-- Step 3: verification / agreement, only when one of those is required -->
-        <div v-if="hasVerifyStep" class="auth-step-pane" :data-pane-state="paneState('verify')">
+        <!-- Step 2: verification / agreement, only when one of those is required.
+             The agreement is always rendered inline here (even in modal mode) so the
+             step can never be blank: previously a modal-mode agreement with captcha
+             disabled left this pane completely empty. -->
+        <div
+          v-if="hasVerifyStep"
+          class="auth-step-pane"
+          data-testid="register-verify-pane"
+          :data-pane-state="paneState('verify')"
+        >
         <!-- Turnstile Widget -->
         <div v-if="captchaEnabled" data-testid="registration-turnstile">
           <TurnstileWidget
@@ -239,17 +255,38 @@
           />
         </div>
 
-        <LoginAgreementPrompt
-          v-if="loginAgreementEnabled"
-          :accepted="agreementAccepted"
-          :documents="loginAgreementDocuments"
-          :mode="loginAgreementMode"
-          :updated-at="loginAgreementUpdatedAt"
-          :visible="showAgreementModal"
-          @accept="acceptLoginAgreement"
-          @reject="rejectLoginAgreement"
-          @open="showAgreementModal = true"
-        />
+        <!-- Agreement confirmation: sentence + document links + checkbox.
+             Forced to the inline checkbox layout regardless of the admin's
+             mode, because the modal-only layout renders no page content. -->
+        <div v-if="loginAgreementEnabled" data-testid="registration-agreement">
+          <LoginAgreementPrompt
+            :accepted="agreementAccepted"
+            :documents="loginAgreementDocuments"
+            mode="checkbox"
+            :updated-at="loginAgreementUpdatedAt"
+            :visible="showAgreementModal"
+            @accept="acceptLoginAgreement"
+            @reject="rejectLoginAgreement"
+            @open="showAgreementModal = true"
+          />
+        </div>
+        </div>
+
+        <!-- Step 3: email verification, kept inside the card instead of a jump to
+             /email-verify. The card is shared with the standalone route and stays
+             mounted, so going back to edit the email keeps the sent/countdown state. -->
+        <div
+          v-if="emailVerifyEnabled"
+          class="auth-step-pane"
+          data-testid="register-email-verify-pane"
+          :data-pane-state="paneState('verify_email')"
+        >
+          <EmailVerifyCard
+            v-if="emailVerifyReady"
+            ref="emailVerifyCardRef"
+            embedded
+            :restart-key="emailVerifyRestartKey"
+          />
         </div>
 
         <!-- Footer: Back pinned left, primary action pinned right -->
@@ -269,10 +306,13 @@
             v-if="!isLastStep"
             type="button"
             class="btn btn-primary ml-auto px-5"
+            :disabled="agreementGateActive && currentStepKey === 'verify'"
             @click="goNext"
           >
             {{ t('auth.continue') }}
           </button>
+          <!-- The verification step owns its own "验证并创建账户" button inside the card. -->
+          <span v-else-if="currentStepKey === 'verify_email'" />
           <button
             v-else
             type="submit"
@@ -281,7 +321,7 @@
           >
             <svg
               v-if="isLoading"
-              class="-ml-1 mr-2 h-4 w-4 animate-spin text-white"
+              class="-ml-1 mr-2 h-4 w-4 animate-spin text-white motion-reduce:animate-none"
               fill="none"
               viewBox="0 0 24 24"
             >
@@ -349,11 +389,11 @@
 
     <!-- Footer -->
     <template #footer>
-      <p class="text-gray-500 dark:text-dark-400">
+      <p class="text-muted">
         {{ t('auth.alreadyHaveAccount') }}
         <router-link
-          to="/login"
-          class="font-medium text-primary-600 transition-colors hover:text-primary-500 dark:text-primary-400 dark:hover:text-primary-300"
+          :to="loginLocation"
+          class="rounded-sm font-medium text-primary transition-colors hover:text-primary/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
         >
           {{ t('auth.signIn') }}
         </router-link>
@@ -363,7 +403,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, reactive, onMounted, onUnmounted, watch } from 'vue'
+import { computed, nextTick, ref, reactive, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { AuthLayout } from '@/components/layout'
@@ -372,6 +412,7 @@ import OidcOAuthSection from '@/components/auth/OidcOAuthSection.vue'
 import WechatOAuthSection from '@/components/auth/WechatOAuthSection.vue'
 import EmailOAuthButtons from '@/components/auth/EmailOAuthButtons.vue'
 import LoginAgreementPrompt from '@/components/auth/LoginAgreementPrompt.vue'
+import EmailVerifyCard from '@/components/auth/EmailVerifyCard.vue'
 import Icon from '@/components/icons/Icon.vue'
 import TurnstileWidget from '@/components/CaptchaChallenge.vue'
 import { useAuthStore, useAppStore } from '@/stores'
@@ -381,6 +422,7 @@ import {
   isWeChatWebOAuthEnabled,
   startOAuthLogin,
   type OAuthLoginStart,
+  type SubsiteOAuthBrokerContext,
   validatePromoCode,
   validateInvitationCode
 } from '@/api/auth'
@@ -398,7 +440,8 @@ import {
   loadAffiliateReferralCode,
   resolveAffiliateReferralCode
 } from '@/utils/oauthAffiliate'
-import type { LoginAgreementDocument } from '@/types'
+import { sanitizeInternalRedirectPath } from '@/utils/url'
+import type { LoginAgreementDocument, RegisterRequest } from '@/types'
 
 const { t, locale } = useI18n()
 const LOGIN_AGREEMENT_STORAGE_KEY = 'sub2api_login_agreement_consent'
@@ -409,6 +452,10 @@ const router = useRouter()
 const route = useRoute()
 const authStore = useAuthStore()
 const appStore = useAppStore()
+const loginLocation = computed(() => {
+  const safeRedirect = sanitizeInternalRedirectPath(route.query?.redirect, '')
+  return safeRedirect ? { path: '/login', query: { redirect: safeRedirect } } : '/login'
+})
 
 // ==================== State ====================
 
@@ -416,6 +463,7 @@ const isLoading = ref<boolean>(false)
 const settingsLoaded = ref<boolean>(false)
 const errorMessage = ref<string>('')
 const showPassword = ref<boolean>(false)
+const emailInput = ref<HTMLInputElement | null>(null)
 
 // Quiet step flow. Presentation only: the form model, validation rules, error
 // copy, navigation targets and i18n keys are untouched.
@@ -436,6 +484,7 @@ const promoCodeEnabled = ref<boolean>(
 const invitationCodeEnabled = ref<boolean>(false)
 const affiliateEnabled = ref<boolean>(false)
 const turnstileEnabled = ref<boolean>(false)
+const subsiteBroker = ref<SubsiteOAuthBrokerContext | undefined>(undefined)
 const turnstileSiteKey = ref<string>('')
 const tencentCaptchaEnabled = ref<boolean>(false)
 const tencentCaptchaAppId = ref<string>('')
@@ -463,6 +512,12 @@ const loginAgreementDocuments = ref<LoginAgreementDocument[]>([])
 const agreementAccepted = ref<boolean>(false)
 const showAgreementModal = ref<boolean>(false)
 
+// In-card email verification step (email_verify_enabled)
+const emailVerifyReady = ref<boolean>(false)
+const emailVerifyRestartKey = ref<number>(0)
+const emailVerifySignature = ref<string>('')
+const emailVerifyCardRef = ref<InstanceType<typeof EmailVerifyCard> | null>(null)
+
 // Turnstile
 const turnstileRef = ref<InstanceType<typeof TurnstileWidget> | null>(null)
 const turnstileToken = ref<string>('')
@@ -485,16 +540,14 @@ const captchaEnabled = computed(
 )
 
 // ==================== Quiet step flow ====================
-// Each step only asks for the fields it owns; a step is skipped entirely when it
-// would have no field, so the indicator never shows an empty pane.
-const hasDetailsStep = computed(
-  () => invitationCodeEnabled.value || affiliateEnabled.value || promoCodeEnabled.value
-)
+// The account step also owns the invitation / promo fields, acceptance /
+// verification adds one page, and email verification adds the final in-card
+// page. A step is skipped entirely when it would have no field.
 const hasVerifyStep = computed(() => captchaEnabled.value || loginAgreementEnabled.value)
 const stepKeys = computed<string[]>(() => {
   const keys = ['account']
-  if (hasDetailsStep.value) keys.push('details')
   if (hasVerifyStep.value) keys.push('verify')
+  if (emailVerifyEnabled.value) keys.push('verify_email')
   return keys
 })
 const totalSteps = computed(() => stepKeys.value.length)
@@ -526,9 +579,9 @@ function prefersReducedMotion(): boolean {
   )
 }
 
-// 320ms is the exit duration measured on the reference page; the incoming pane
-// then runs its own 200ms enter animation (see auth-quiet.css).
-const STEP_EXIT_MS = 320
+// 150ms matches the exit animation in auth-quiet.css; the incoming pane
+// then runs its own 200ms enter animation.
+const STEP_EXIT_MS = 150
 
 function goToStep(nextIndex: number): void {
   const clamped = Math.max(0, Math.min(nextIndex, stepKeys.value.length - 1))
@@ -550,11 +603,85 @@ function goToStep(nextIndex: number): void {
   }, STEP_EXIT_MS)
 }
 
-function goNext(): void {
+async function goNext(): Promise<void> {
   if (isLastStep.value) return
-  const scope = currentStepKey.value === 'account' ? 'account' : 'details'
-  if (!validateForm(scope)) return
+  const nextKey = stepKeys.value[stepIndex.value + 1]
+  // Reaching the email verification page needs the full submission checks
+  // (agreement consent + captcha token), not just the account fields.
+  if (!validateForm(nextKey === 'verify_email' ? 'full' : 'account')) return
+  if (nextKey === 'verify_email') {
+    await beginEmailVerification()
+    return
+  }
   goToStep(stepIndex.value + 1)
+}
+
+function buildRegistrationPayload(): RegisterRequest {
+  const affCode = formData.aff_code.trim() || loadAffiliateReferralCode()
+  if (affCode) {
+    formData.aff_code = affCode
+  }
+  return {
+    email: formData.email,
+    password: formData.password,
+    turnstile_token:
+      turnstileEnabled.value || aliyunCaptchaEnabled.value ? turnstileToken.value : undefined,
+    tencent_captcha_ticket: tencentCaptchaEnabled.value ? turnstileToken.value : undefined,
+    tencent_captcha_randstr: tencentCaptchaEnabled.value ? tencentCaptchaRandstr.value : undefined,
+    promo_code: formData.promo_code || undefined,
+    invitation_code: formData.invitation_code || undefined,
+    ...(affCode ? { aff_code: affCode } : {})
+  }
+}
+
+// Only user-editable fields matter for "same data, keep the sent code/countdown".
+function emailVerificationSignature(): string {
+  return JSON.stringify([
+    formData.email,
+    formData.password,
+    formData.promo_code,
+    formData.invitation_code,
+    formData.aff_code
+  ])
+}
+
+// Hand the account data to the shared verification card and move to its step.
+// The card stays mounted, so going back and returning with the same data keeps
+// the sent state and countdown; changed data restarts the send for the new email.
+async function beginEmailVerification(options: { requestProof?: boolean } = {}): Promise<void> {
+  if (!emailVerifyEnabled.value) return
+  if (options.requestProof !== false && !(await acquireActionProof())) return
+  const pendingRedirect = sanitizeInternalRedirectPath(route.query?.redirect, '')
+  sessionStorage.setItem(
+    'register_data',
+    JSON.stringify({
+      ...buildRegistrationPayload(),
+      ...(pendingRedirect ? { pending_redirect: pendingRedirect } : {})
+    })
+  )
+  const signature = emailVerificationSignature()
+  if (!emailVerifyReady.value) {
+    emailVerifySignature.value = signature
+    emailVerifyReady.value = true
+  } else if (signature !== emailVerifySignature.value) {
+    emailVerifySignature.value = signature
+    emailVerifyRestartKey.value += 1
+  }
+  goToStep(stepKeys.value.indexOf('verify_email'))
+}
+
+// The card owns the submit button on the verification step; Enter and the outer
+// form submit are routed to it.
+function handleFormSubmit(): void {
+  if (currentStepKey.value === 'verify_email') {
+    void emailVerifyCardRef.value?.submit()
+    return
+  }
+  if (!isLastStep.value) {
+    void goNext()
+    return
+  }
+  void handleRegister()
 }
 
 function goBack(): void {
@@ -619,8 +746,15 @@ const agreementGateActive = computed(
   () => loginAgreementEnabled.value && !agreementAccepted.value
 )
 
+// The agreement gate belongs to the registration action (final submit, OAuth
+// start), not to typing: gating the fields would leave the account step
+// unfillable whenever the consent checkbox only shows on a later step.
+const registrationFieldsDisabled = computed(
+  () => isLoading.value || !settingsLoaded.value
+)
+
 const registrationActionDisabled = computed(
-  () => isLoading.value || !settingsLoaded.value || agreementGateActive.value
+  () => registrationFieldsDisabled.value || agreementGateActive.value
 )
 
 watch(validationToastMessage, (value, previousValue) => {
@@ -681,6 +815,13 @@ onMounted(async () => {
     )
     emailDomainQuotaEnabled.value = settings.registration_email_domain_quota_enabled === true
     emailAliasBlockEnabled.value = settings.registration_email_alias_block_enabled === true
+    if (settings.subsite_id && settings.subsite_id > 0 && settings.oauth_broker_origin) {
+      subsiteBroker.value = {
+        subsite_id: settings.subsite_id,
+        subsite_domain: settings.subsite_domain,
+        oauth_broker_origin: settings.oauth_broker_origin
+      }
+    }
     applyLoginAgreementSettings(settings)
 
     // Read promo code from URL parameter only if promo code is enabled
@@ -700,10 +841,19 @@ onMounted(async () => {
   } finally {
     settingsLoaded.value = true
   }
+
+  if (
+    registrationEnabled.value &&
+    !showAgreementModal.value &&
+    window.matchMedia?.('(pointer: fine)').matches
+  ) {
+    await nextTick()
+    emailInput.value?.focus()
+  }
 })
 
 watch(
-  () => [route.query.aff, route.query.aff_code],
+  [() => route.query.aff, () => route.query.aff_code],
   () => {
     syncAffiliateReferralCode()
   }
@@ -959,11 +1109,28 @@ async function acquireActionProof(): Promise<boolean> {
   return true
 }
 
+function activeSubsiteBroker(): SubsiteOAuthBrokerContext | undefined {
+  const fromLocal = subsiteBroker.value
+  if (fromLocal?.subsite_id && fromLocal.subsite_id > 0 && fromLocal.oauth_broker_origin) {
+    return fromLocal
+  }
+  const fromStore = appStore.cachedPublicSettings
+  if (fromStore?.subsite_id && fromStore.subsite_id > 0 && fromStore.oauth_broker_origin) {
+    return {
+      subsite_id: fromStore.subsite_id,
+      subsite_domain: fromStore.subsite_domain,
+      oauth_broker_origin: fromStore.oauth_broker_origin
+    }
+  }
+  return undefined
+}
+
 async function handleOAuthStart(request: OAuthLoginStart): Promise<void> {
   if (registrationActionDisabled.value) return
+  const broker = activeSubsiteBroker()
 
   if (!actionCaptchaEnabled.value) {
-    window.location.href = buildOAuthLoginStartURL(request)
+    window.location.href = broker ? buildOAuthLoginStartURL(request, broker) : buildOAuthLoginStartURL(request)
     return
   }
 
@@ -972,15 +1139,15 @@ async function handleOAuthStart(request: OAuthLoginStart): Promise<void> {
     const proof = await turnstileRef.value?.verifyAction()
     if (!proof) return
 
-    const result = await startOAuthLogin(
-      request,
-      tencentCaptchaEnabled.value
-        ? {
-            tencent_captcha_ticket: proof.token,
-            tencent_captcha_randstr: proof.randstr
-          }
-        : { turnstile_token: proof.token }
-    )
+    const proofPayload = tencentCaptchaEnabled.value
+      ? {
+          tencent_captcha_ticket: proof.token,
+          tencent_captcha_randstr: proof.randstr
+        }
+      : { turnstile_token: proof.token }
+    const result = broker
+      ? await startOAuthLogin(request, proofPayload, broker)
+      : await startOAuthLogin(request, proofPayload)
     window.location.href = result.authorize_url
   } catch (error: unknown) {
     errorMessage.value = extractI18nErrorMessage(
@@ -1019,7 +1186,7 @@ function buildEmailSuffixNotAllowedMessage(): string {
   })
 }
 
-function validateForm(scope: 'account' | 'details' | 'full' = 'full'): boolean {
+function validateForm(scope: 'account' | 'full' = 'full'): boolean {
   // Reset errors
   errors.email = ''
   errors.password = ''
@@ -1070,8 +1237,9 @@ function validateForm(scope: 'account' | 'details' | 'full' = 'full'): boolean {
     isValid = false
   }
 
-  // Invitation code validation (required when enabled)
-  if (scope !== 'account' && invitationCodeEnabled.value) {
+  // Invitation code validation (required when enabled). The field sits on the
+  // account step, so it is validated both when leaving that step and on submit.
+  if (invitationCodeEnabled.value) {
     if (!formData.invitation_code.trim()) {
       errors.invitation_code = t('auth.invitationCodeRequired')
       isValid = false
@@ -1143,53 +1311,21 @@ async function handleRegister(): Promise<void> {
   isLoading.value = true
 
   try {
-    const affCode = formData.aff_code.trim() || loadAffiliateReferralCode()
-    if (affCode) {
-      formData.aff_code = affCode
-    }
-
-    // If email verification is enabled, redirect to verification page
+    // Email verification is rendered as the in-card final step; never register
+    // without the code (the submit button is not reachable here, but fail safe).
     if (emailVerifyEnabled.value) {
-      // Store registration data in sessionStorage
-      sessionStorage.setItem(
-        'register_data',
-        JSON.stringify({
-          email: formData.email,
-          password: formData.password,
-          turnstile_token:
-            turnstileEnabled.value || aliyunCaptchaEnabled.value ? turnstileToken.value : undefined,
-          tencent_captcha_ticket: tencentCaptchaEnabled.value ? turnstileToken.value : undefined,
-          tencent_captcha_randstr: tencentCaptchaEnabled.value ? tencentCaptchaRandstr.value : undefined,
-          promo_code: formData.promo_code || undefined,
-          invitation_code: formData.invitation_code || undefined,
-          ...(affCode ? { aff_code: affCode } : {})
-        })
-      )
-
-      // Navigate to email verification page
-      await router.push('/email-verify')
+      await beginEmailVerification({ requestProof: false })
       return
     }
 
-    // Otherwise, directly register
-    await authStore.register({
-      email: formData.email,
-      password: formData.password,
-      turnstile_token:
-        turnstileEnabled.value || aliyunCaptchaEnabled.value ? turnstileToken.value : undefined,
-      tencent_captcha_ticket: tencentCaptchaEnabled.value ? turnstileToken.value : undefined,
-      tencent_captcha_randstr: tencentCaptchaEnabled.value ? tencentCaptchaRandstr.value : undefined,
-      promo_code: formData.promo_code || undefined,
-      invitation_code: formData.invitation_code || undefined,
-      ...(affCode ? { aff_code: affCode } : {})
-    })
+    await authStore.register(buildRegistrationPayload())
     clearAffiliateReferralCode()
 
     // Show success toast
     appStore.showSuccess(t('auth.accountCreatedSuccess', { siteName: siteName.value }))
 
-    // Redirect to dashboard
-    await router.push('/dashboard')
+    // Redirect to intended page or dashboard
+    await router.push(sanitizeInternalRedirectPath(route.query?.redirect))
   } catch (error: unknown) {
     // Handle registration error
     errorMessage.value = buildRegistrationErrorMessage(error, t('auth.registrationFailed'))
@@ -1211,19 +1347,41 @@ function buildRegistrationErrorMessage(error: unknown, fallback: string): string
   if (extractApiErrorCode(error) === 'EMAIL_DOMAIN_REGISTRATION_LIMIT') {
     return t('auth.emailDomainRegistrationLimit')
   }
+  if (extractApiErrorCode(error) === 'EMAIL_BLOCKED') {
+    return t('auth.errors.EMAIL_BLOCKED')
+  }
   return buildAuthErrorMessage(error, { fallback })
 }
 </script>
 
 <style scoped>
-.fade-enter-active,
+.fade-enter-active {
+  transition:
+    opacity 180ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 180ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
 .fade-leave-active {
-  transition: opacity 0.3s ease, transform 0.3s ease;
+  transition:
+    opacity 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .fade-enter-from,
 .fade-leave-to {
   opacity: 0;
   transform: translateY(-8px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-enter-active,
+  .fade-leave-active {
+    transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  }
+
+  .fade-enter-from,
+  .fade-leave-to {
+    transform: none;
+  }
 }
 </style>

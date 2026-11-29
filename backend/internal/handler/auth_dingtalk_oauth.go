@@ -140,13 +140,16 @@ func (h *AuthHandler) DingTalkOAuthStart(c *gin.Context) {
 		return
 	}
 
-	secureCookie := isRequestHTTPS(c)
+	secureCookie := h.isRequestHTTPS(c)
 	setDingTalkCookie(c, dingTalkOAuthStateCookieName, encodeCookieValue(state), dingTalkOAuthCookieMaxAgeSec, secureCookie)
 	setDingTalkCookie(c, dingTalkOAuthRedirectCookie, encodeCookieValue(redirectTo), dingTalkOAuthCookieMaxAgeSec, secureCookie)
 
 	intent := normalizeOAuthIntent(c.Query("intent"))
 	setDingTalkCookie(c, dingTalkOAuthIntentCookieName, encodeCookieValue(intent), dingTalkOAuthCookieMaxAgeSec, secureCookie)
 	captureOAuthPromoCode(c, secureCookie)
+	if !h.captureOAuthSubsiteOrigin(c, secureCookie) {
+		return
+	}
 
 	setOAuthPendingBrowserCookie(c, browserSessionKey, secureCookie)
 	clearOAuthPendingSessionCookie(c, secureCookie)
@@ -316,12 +319,13 @@ func (h *AuthHandler) DingTalkOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	secureCookie := isRequestHTTPS(c)
+	secureCookie := h.isRequestHTTPS(c)
 	defer func() {
 		clearDingTalkCookie(c, dingTalkOAuthStateCookieName, secureCookie)
 		clearDingTalkCookie(c, dingTalkOAuthRedirectCookie, secureCookie)
 		clearDingTalkCookie(c, dingTalkOAuthIntentCookieName, secureCookie)
 		clearOAuthPromoCodeCookie(c, secureCookie)
+		clearOAuthSubsiteOriginCookie(c, secureCookie)
 	}()
 
 	expectedState, err := readCookieDecoded(c, dingTalkOAuthStateCookieName)
@@ -414,11 +418,12 @@ func (h *AuthHandler) DingTalkOAuthCallback(c *gin.Context) {
 
 	// ─── S1 主动绑定分支（PR-3 才走到这里）───
 	if intent == oauthIntentBindCurrentUser {
-		targetUserID, err := h.readOAuthBindUserIDFromCookie(c, dingTalkOAuthBindUserCookieName)
+		bindMeta, err := h.readOAuthBindUserMetaFromCookie(c, dingTalkOAuthBindUserCookieName)
 		if err != nil {
 			redirectOAuthError(c, frontendCallback, "invalid_state", "invalid bind user cookie", "")
 			return
 		}
+		targetUserID := bindMeta.UserID
 		// policy=none 跨组织用户绑定时 staff.Email=""，用合成邮箱占位（用于 audit log，不用于注册）
 		bindResolvedEmail := staff.Email
 		if bindResolvedEmail == "" {
@@ -426,8 +431,12 @@ func (h *AuthHandler) DingTalkOAuthCallback(c *gin.Context) {
 		}
 		if err := h.createOAuthPendingSession(c, oauthPendingSessionPayload{
 			Intent: oauthIntentBindCurrentUser, Identity: identityKey,
-			TargetUserID: &targetUserID, ResolvedEmail: bindResolvedEmail,
-			RedirectTo: redirectTo, BrowserSessionKey: browserSessionKey,
+			TargetUserID:        &targetUserID,
+			BindTokenIssuedAt:   bindMeta.TokenIssuedAt,
+			BindTokenVersion:    bindMeta.TokenVersion,
+			HasBindTokenVersion: bindMeta.HasTokenVersion,
+			ResolvedEmail:       bindResolvedEmail,
+			RedirectTo:          redirectTo, BrowserSessionKey: browserSessionKey,
 			UpstreamIdentityClaims: upstreamClaims,
 			CompletionResponse:     map[string]any{"redirect": redirectTo},
 		}); err != nil {
@@ -707,7 +716,7 @@ func (h *AuthHandler) CompleteDingTalkOAuthRegistration(c *gin.Context) {
 		return
 	}
 
-	secureCookie := isRequestHTTPS(c)
+	secureCookie := h.isRequestHTTPS(c)
 	sessionToken, err := readOAuthPendingSessionCookie(c)
 	if err != nil {
 		clearOAuthPendingSessionCookie(c, secureCookie)
@@ -784,8 +793,9 @@ func (h *AuthHandler) CompleteDingTalkOAuthRegistration(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	regCtx := h.applyPendingOAuthSubsiteContext(c.Request.Context(), session)
 	tokenPair, user, err := h.authService.LoginOrRegisterOAuthWithTokenPairAndPromoCode(
-		c.Request.Context(),
+		regCtx,
 		email,
 		username,
 		req.InvitationCode,
@@ -810,16 +820,12 @@ func (h *AuthHandler) CompleteDingTalkOAuthRegistration(c *gin.Context) {
 			h.syncDingTalkIdentityFromClaims(ctx, completionCfg, dtClient, user.ID, claims, true)
 		})
 	}
+	markAuthAuditSuccess(c, user.ID, user.Email)
 	h.authService.RecordSuccessfulLogin(c.Request.Context(), user.ID)
 	clearOAuthPendingSessionCookie(c, secureCookie)
 	clearOAuthPendingBrowserCookie(c, secureCookie)
 
-	c.JSON(http.StatusOK, gin.H{
-		"access_token":  tokenPair.AccessToken,
-		"refresh_token": tokenPair.RefreshToken,
-		"expires_in":    tokenPair.ExpiresIn,
-		"token_type":    "Bearer",
-	})
+	h.writeOAuthTokenPairWithSubsiteHandoff(c, session, user, "dingtalk", tokenPair)
 }
 
 // CreateDingTalkOAuthAccount creates a new user account from a pending DingTalk OAuth session.

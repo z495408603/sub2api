@@ -210,6 +210,14 @@ func (s *stubAdminService) BatchUpdateLimits(ctx context.Context, userIDs []int6
 	return len(userIDs), nil
 }
 
+func (s *stubAdminService) FindActiveUsersByBlacklistedEmails(ctx context.Context, emails []string) ([]service.User, error) {
+	return []service.User{}, nil
+}
+
+func (s *stubAdminService) BatchDisableUsers(ctx context.Context, userIDs []int64) (int, error) {
+	return len(userIDs), nil
+}
+
 func (s *stubAdminService) GetUserAPIKeys(ctx context.Context, userID int64, page, pageSize int, sortBy, sortOrder string) ([]service.APIKey, int64, error) {
 	return s.apiKeys, int64(len(s.apiKeys)), nil
 }
@@ -252,24 +260,26 @@ func (s *stubAdminService) BindUserAuthIdentity(ctx context.Context, userID int6
 
 	now := time.Now().UTC()
 	result := &service.AdminBoundAuthIdentity{
-		UserID:          userID,
-		ProviderType:    input.ProviderType,
-		ProviderKey:     input.ProviderKey,
-		ProviderSubject: input.ProviderSubject,
-		VerifiedAt:      &now,
-		Issuer:          input.Issuer,
-		Metadata:        input.Metadata,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+		UserID:                userID,
+		ProviderType:          input.ProviderType,
+		ProviderKey:           input.ProviderKey,
+		ProviderSubjectPrefix: service.AuthSubjectPrefixFromHash(service.HashAuthIdentitySubject(input.ProviderType, input.ProviderSubject)),
+		ProviderSubjectMasked: service.MaskAuthSubjectHash(service.HashAuthIdentitySubject(input.ProviderType, input.ProviderSubject)),
+		VerifiedAt:            &now,
+		Issuer:                input.Issuer,
+		Metadata:              input.Metadata,
+		CreatedAt:             now,
+		UpdatedAt:             now,
 	}
 	if input.Channel != nil {
 		result.Channel = &service.AdminBoundAuthIdentityChannel{
-			Channel:        input.Channel.Channel,
-			ChannelAppID:   input.Channel.ChannelAppID,
-			ChannelSubject: input.Channel.ChannelSubject,
-			Metadata:       input.Channel.Metadata,
-			CreatedAt:      now,
-			UpdatedAt:      now,
+			Channel:              input.Channel.Channel,
+			ChannelAppID:         input.Channel.ChannelAppID,
+			ChannelSubjectPrefix: service.AuthSubjectPrefixFromHash(service.HashAuthChannelSubject(input.ProviderType, input.Channel.ChannelSubject)),
+			ChannelSubjectMasked: service.MaskAuthSubjectHash(service.HashAuthChannelSubject(input.ProviderType, input.Channel.ChannelSubject)),
+			Metadata:             input.Channel.Metadata,
+			CreatedAt:            now,
+			UpdatedAt:            now,
 		}
 	}
 	return result, nil
@@ -293,7 +303,9 @@ func (s *stubAdminService) GetAllGroupsIncludingInactive(ctx context.Context) ([
 }
 
 func (s *stubAdminService) GetGroup(ctx context.Context, id int64) (*service.Group, error) {
-	group := service.Group{ID: id, Name: "group", Status: service.StatusActive}
+	// RateMultiplier 取默认值 1：分组改价的 step-up 判定会拿存储值做「是否真的
+	// 改动」比较，默认值必须与前端整表单回传的 1 一致，否则日常编辑会被误判。
+	group := service.Group{ID: id, Name: "group", Status: service.StatusActive, RateMultiplier: 1}
 	return &group, nil
 }
 

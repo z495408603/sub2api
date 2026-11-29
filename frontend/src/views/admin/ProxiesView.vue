@@ -16,6 +16,15 @@
           <template #left>
             <UInput
               v-model="searchQuery"
+              type="search"
+              name="admin-proxies-search"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-form-type="other"
               icon="i-lucide-search"
               :placeholder="t('admin.proxies.searchProxies')"
               class="w-56 sm:w-64"
@@ -146,6 +155,7 @@
                   variant="ghost"
                   size="xs"
                   square
+                  class="max-sm:min-h-11 max-sm:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
                   icon="i-lucide-copy"
                   :title="t('admin.proxies.copyProxyUrl')"
                   :aria-label="t('admin.proxies.copyProxyUrl')"
@@ -169,6 +179,7 @@
                 variant="ghost"
                 size="xs"
                 square
+                class="max-sm:min-h-11 max-sm:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
                 :icon="visiblePasswordIds.has(row.id) ? 'i-lucide-eye-off' : 'i-lucide-eye'"
                 :aria-label="t('admin.proxies.password')"
                 @click.stop="visiblePasswordIds.has(row.id) ? visiblePasswordIds.delete(row.id) : visiblePasswordIds.add(row.id)"
@@ -179,11 +190,13 @@
 
           <template #cell-location="{ row }">
             <div class="flex items-center gap-2">
-              <img
+              <UBadge
                 v-if="row.country_code"
-                :src="flagUrl(row.country_code)"
-                :alt="row.country || row.country_code"
-                class="h-4 w-6 rounded-xs"
+                color="neutral"
+                variant="outline"
+                size="xs"
+                class="shrink-0 font-mono uppercase"
+                :label="row.country_code.toUpperCase()"
               />
               <span v-if="formatLocation(row)" class="text-default">{{ formatLocation(row) }}</span>
               <span v-else class="text-dimmed">-</span>
@@ -196,6 +209,7 @@
               color="neutral"
               variant="soft"
               size="xs"
+              class="tabular-nums max-sm:min-h-11 pointer-coarse:min-h-11"
               :label="t('admin.groups.accountsCount', { count: value || 0 })"
               @click="openAccountsModal(row)"
             />
@@ -703,11 +717,37 @@ import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import { useClipboard } from '@/composables/useClipboard'
 import { useSwipeSelect } from '@/composables/useSwipeSelect'
 import { useTableSelection } from '@/composables/useTableSelection'
+import { isStepUpBlocked, isStepUpCancelled, stepUpBlockReason, useStepUp } from '@/composables/useStepUp'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { formatDateTime } from '@/utils/format'
 import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
 
 const { t } = useI18n()
+const stepUp = useStepUp()
+
+// 代理列表/详情/统计的密码已在 #497 改掩码，属于无秘密的只读：页面加载不再弹 TOTP
+// （读取 API 已标 silentStepUp）。这里仍保留统一封装给写操作/明文导出用：
+// 命中 403 STEP_UP_REQUIRED 时弹码并自动重试；机器凭据命中
+// STEP_UP_ADMIN_API_KEY_FORBIDDEN 时明确提示禁止访问。
+async function withStepUp<T>(action: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await stepUp.run(action)
+  } catch (error: any) {
+    if (isStepUpCancelled(error)) {
+      appStore.showInfo(t('stepUp.cancelled'))
+      return undefined
+    }
+    if (isStepUpBlocked(error)) {
+      appStore.showError(
+        stepUpBlockReason(error) === 'STEP_UP_ADMIN_API_KEY_FORBIDDEN'
+          ? t('stepUp.adminApiKeyForbidden')
+          : t('stepUp.notEnabled')
+      )
+      return undefined
+    }
+    throw error
+  }
+}
 const appStore = useAppStore()
 const { copyToClipboard } = useClipboard()
 
@@ -917,13 +957,15 @@ const loadProxies = async () => {
   abortController = currentAbortController
   loading.value = true
   try {
-    const response = await adminAPI.proxies.list(
-      pagination.page,
-      pagination.page_size,
-      buildProxyQueryFilters(),
-      { signal: currentAbortController.signal }
+    const response = await withStepUp(() =>
+      adminAPI.proxies.list(
+        pagination.page,
+        pagination.page_size,
+        buildProxyQueryFilters(),
+        { signal: currentAbortController.signal }
+      )
     )
-    if (currentAbortController.signal.aborted || abortController !== currentAbortController) {
+    if (!response || currentAbortController.signal.aborted || abortController !== currentAbortController) {
       return
     }
     proxies.value = response.items
@@ -1264,9 +1306,6 @@ const formatLocation = (proxy: Proxy) => {
   const parts = [proxy.country, proxy.city].filter(Boolean) as string[]
   return parts.join(' · ')
 }
-
-const flagUrl = (code: string) =>
-  `https://unpkg.com/flag-icons/flags/4x3/${code.toLowerCase()}.svg`
 
 const startTestingProxy = (proxyId: number) => {
   testingProxyIds.value = new Set([...testingProxyIds.value, proxyId])

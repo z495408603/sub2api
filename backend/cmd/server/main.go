@@ -17,8 +17,11 @@ import (
 	"time"
 
 	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
+	"github.com/Wei-Shaw/sub2api/internal/atrestmigrate"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/atrest"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -91,23 +94,52 @@ func main() {
 	logger.InitBootstrap()
 	defer logger.Sync()
 
+	// at-rest 加密写入由 SUB2API_ATREST_ENABLED 控制，默认 false（关闭）：
+	// 只有显式设为 "true" 且 SUB2API_ATREST_KEY 有效时才允许写密文。
+	// 读取路径与开关无关：历史 enc:v2: 密文在加载到有效密钥时仍能解密，
+	// 没有密钥时 fail-closed（绝不把密文当业务值返回）。
+	// 开启前必须先跑真实网关请求验收（2026-11-22 上游 api_key 读不到导致全站 502）。
+	if _, err := atrest.ConfigureFromEnv(); err != nil {
+		log.Fatalf("Invalid at-rest configuration (check %s / %s): %v", atrest.EnabledEnv, atrest.KeyEnv, err)
+	}
+
 	// Parse command line flags
 	setupMode := flag.Bool("setup", false, "Run setup wizard in CLI mode")
 	showVersion := flag.Bool("version", false, "Show version information")
 	migrateOnly := flag.Bool("migrate-only", false, "Apply database migrations and exit")
 	checkMigrations := flag.Bool("check-migrations", false, "Validate database migrations without changing schema and exit")
+	atRestMigrate := flag.Bool("atrest-migrate", false, "Encrypt plaintext credentials/proxy passwords/settings at rest in batches and exit")
+	atRestVerify := flag.Bool("atrest-verify", false, "Read-only report of remaining plaintext at-rest rows and exit")
+	atRestTables := flag.String("atrest-tables", atrestmigrate.DefaultTables, "Comma-separated tables for -atrest-migrate/-atrest-verify (accounts,proxies,settings)")
+	atRestBatch := flag.Int("atrest-batch", atrestmigrate.DefaultBatchSize, "Rows per batch for -atrest-migrate")
+	atRestDryRun := flag.Bool("atrest-dry-run", true, "Only count rows for -atrest-migrate; set =false to write (dry-run by default)")
 	resetAdmin2FA := flag.Bool("reset-admin-2fa", false, "Recover a forgotten administrator TOTP configuration and exit")
+	clearAdminPasskeys := flag.Bool("clear-admin-passkeys", false, admin2FAClearPasskeysUsage)
 	issueAdmin2FACode := flag.Bool("issue-admin-2fa-code", false, "Issue a one-time administrator TOTP disable authorization code and exit")
 	resetAdminUserID := flag.Int64("user-id", 0, "Administrator user ID for -reset-admin-2fa or -issue-admin-2fa-code")
-	confirmAdmin2FAReset := flag.Bool("confirm", false, "Confirm administrator TOTP recovery")
+	confirmAdmin2FAReset := flag.Bool("confirm", false, "Confirm administrator TOTP recovery or TOTP installation key export")
+	exportTOTPKey := flag.Bool("export-totp-key", false, "Print the transitional database TOTP installation key and the environment migration steps, then exit")
 	flag.Parse()
+	if *atRestMigrate || *atRestVerify {
+		if *atRestMigrate && *atRestVerify {
+			log.Fatal("-atrest-migrate and -atrest-verify are mutually exclusive")
+		}
+		runAtRestCommand(*atRestMigrate, *atRestVerify, *atRestTables, *atRestBatch, *atRestDryRun)
+		return
+	}
+	if handled, err := dispatchTOTPKeyExport(flag.CommandLine, *exportTOTPKey, *confirmAdmin2FAReset, runTOTPKeyExportCommand); handled {
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if handled, err := dispatchAdmin2FAApproval(flag.CommandLine, *issueAdmin2FACode, *resetAdminUserID, runAdmin2FAApprovalCommand); handled {
 		if err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
-	if handled, err := dispatchAdmin2FAReset(flag.CommandLine, *resetAdmin2FA, *resetAdminUserID, *confirmAdmin2FAReset, runAdmin2FAResetCommand); handled {
+	if handled, err := dispatchAdmin2FAReset(flag.CommandLine, *resetAdmin2FA, *resetAdminUserID, *confirmAdmin2FAReset, *clearAdminPasskeys, runAdmin2FAResetCommand); handled {
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -165,6 +197,9 @@ func runMigrationCommand(validateOnly bool) {
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
 	}
+
+	// 协议转换层的 max_output_tokens 下限来自配置；启动时注入一次。
+	apicompat.SetMinOutputTokens(cfg.Gateway.MinOutputTokens)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	if err := repository.RunConfiguredMigrations(ctx, cfg, validateOnly); err != nil {
@@ -231,6 +266,14 @@ func runMainServer() {
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
 	}
+
+	// 协议转换层的 max_output_tokens 下限来自配置；启动时注入一次。
+	apicompat.SetMinOutputTokens(cfg.Gateway.MinOutputTokens)
+	// 无 usage 的异常结束/客户端断连按请求体估算输入时的缓存读占比：
+	// 全协议默认 0 = 不臆造缓存折扣，避免未收到上游 usage 时按 95% 缓存价倒挂。
+	service.SetOpenAIIncompleteInputCacheReadPercent(cfg.Billing.OpenAIIncompleteInputCacheReadPercent)
+	service.SetAnthropicIncompleteInputCacheReadPercent(cfg.Billing.AnthropicIncompleteInputCacheReadPercent)
+	service.SetGeminiIncompleteInputCacheReadPercent(cfg.Billing.GeminiIncompleteInputCacheReadPercent)
 	if err := logger.Init(logger.OptionsFromConfig(cfg.Log)); err != nil {
 		log.Fatalf("Failed to initialize logger: %v", err)
 	}

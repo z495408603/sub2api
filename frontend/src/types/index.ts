@@ -44,7 +44,8 @@ export interface UserAuthBindingStatus {
   bound_count?: number
   provider?: UserAuthProvider | string
   provider_key?: string | null
-  provider_subject?: string | null
+  // provider_subject 已哈希化，接口只返回掩码提示（subject_hint）；
+  // 不再下发完整 subject，也不再有 provider_subject 字段。
   issuer?: string | null
   label?: string | null
   provider_label?: string | null
@@ -98,6 +99,9 @@ export interface User {
   balance_notify_threshold: number | null
   balance_notify_extra_emails: NotifyEmailEntry[]
   subscriptions?: UserSubscription[] // User's active subscriptions
+  subsite_id?: number | null
+  owns_subsite?: boolean
+  owned_subsite_id?: number | null
   last_active_at?: string | null
   created_at: string
   updated_at: string
@@ -327,6 +331,11 @@ export interface PublicSettings {
   theme_radius?: number
   theme_font?: string
   theme_default_mode?: 'system' | 'light' | 'dark' | string
+  subsite_id?: number
+  subsite_domain?: string
+  oauth_broker_origin?: string
+  subsite_footer_text?: string
+  subsite_contact_url?: string
 }
 
 export interface AuthResponse {
@@ -335,6 +344,10 @@ export interface AuthResponse {
   expires_in?: number     // New: Access Token expiry time in seconds
   token_type: string
   user: User & { run_mode?: 'standard' | 'simple' }
+  subsite_handoff_url?: string
+  subsite_callback_url?: string
+  subsite_domain?: string
+  subsite_ticket?: string
 }
 
 export interface CurrentUserResponse extends User {
@@ -600,6 +613,8 @@ export interface ReasoningEffortMapping {
   model?: string
 }
 
+export type DailyResetMode = 'calendar' | 'anchored_24h'
+
 export interface Group {
   id: number
   name: string
@@ -613,6 +628,7 @@ export interface Group {
   is_exclusive: boolean
   status: 'active' | 'inactive'
   subscription_type: SubscriptionType
+  daily_reset_mode?: DailyResetMode
   daily_limit_usd: number | null
   weekly_limit_usd: number | null
   monthly_limit_usd: number | null
@@ -636,8 +652,15 @@ export interface Group {
   video_model_prices?: VideoModelPrices
   // Codex 网页搜索单次价格（USD/次）；null 表示使用默认价 0.01
   web_search_price_per_call: number | null
-  // Grok Voice 显式定价（分组级）
+  // DeepSeek 工具独立倍率配置（Search/Fetch/OCR/TTS/ASR）
+  tool_rate_independent?: boolean
+  tool_rate_multiplier?: number
+  // 搜索每千次基准价（Grok/DeepSeek）；null = 默认价，0 = 免费
   search_price_per_1k: number | null
+  // DeepSeek Fetch 每千次基准价；null = 继承搜索价（再回落默认 5），0 = 免费
+  fetch_price_per_1k?: number | null
+  // DeepSeek OCR 每千页基准价；null = 默认 1.5，0 = 免费
+  ocr_price_per_1k_pages?: number | null
   // Grok 安全拒绝单次扣费（USD/次）；null = 默认 0.1，0 = 不扣费
   grok_moderation_refusal_price: number | null
   search_provider_base_url?: string | null
@@ -692,6 +715,10 @@ export interface GroupRecentRateChange {
 export interface AdminGroup extends Group {
   force_openai_fast: boolean
   free_openai_fast: boolean
+  // 叠在分组倍率上的服务档位倍率（OpenAI / Composite 分组）；null / 缺省 = 官方默认。
+  // 例：分组倍率 0.16、Fast 档位倍率 2 → Fast 请求按 0.32 倍计费；填 1 = 不加价。
+  openai_fast_multiplier?: number | null
+  openai_ultrafast_multiplier?: number | null
   model_pricing: import('@/api/admin/channels').ChannelModelPricing[]
   // 分组利润控制（openai/anthropic/gemini/grok/antigravity 分组可启用；margin/buffer 为小数存储）。
   // 仅管理员可见：与 rate_multiplier 相乘即可反推上游成本上限，不得下放到 Group。
@@ -702,6 +729,9 @@ export interface AdminGroup extends Group {
   // 模型路由配置（仅管理员可见，内部信息）
   model_routing: Record<string, number[]> | null
   model_routing_enabled: boolean
+
+  // Claude 分组保存响应消息 ID（仅 anthropic 平台使用）
+  save_response_msg_id?: boolean
 
   // MCP XML 协议注入（仅 antigravity 平台使用）
   mcp_xml_inject: boolean
@@ -797,10 +827,20 @@ export interface ApiKey {
   concurrency_limit?: number // 0 keeps user-level admission only
   id: number
   user_id: number
-  key: string
+  // 后端只回脱敏视图：前 8 位前缀 + 掩码（前 8 + **** + 后 4）。
+  // 明文 key 只在创建/轮换的当次响应里出现（见 ApiKeySecret），列表永不回读。
+  key_prefix: string
+  key_masked: string
+  // RFC3339 UTC；未轮换或旧服务可省略或为 null。
+  key_rotated_at?: string | null
   name: string
   group_id: number | null
   group_ids?: number[]
+  // 管理端列表用的分组路由模式（后端按 CandidateGroupIDs 计算）：none / single / smart。
+  // 旧服务不返回这三个字段时，前端回退到 group_ids 自行判定，不能白屏。
+  route_mode?: 'none' | 'single' | 'smart'
+  route_group_count?: number
+  is_smart_routing?: boolean
   status: 'active' | 'inactive' | 'quota_exhausted' | 'expired'
   ip_whitelist: string[]
   ip_blacklist: string[]
@@ -836,7 +876,133 @@ export interface ApiKey {
   risk_disabled?: boolean
   risk_hit_ip?: string | null
   risk_hit_at?: string | null
+  // 与充值/兑换门禁同源的待整改标记：启用中、创建/轮换时间早于门槛且没有
+  // IP 白名单的 Key 为 true；旧服务不返回该字段时按 false 处理。
+  needs_rotation?: boolean
+  // 待整改原因分类：created_before_cutoff / no_ip_allowlist。
+  rotation_reasons?: string[]
+  // 是否已在服务端存有「用登录密码加密」的密文。旧服务不返回该字段时按 false 处理。
+  has_sealed_secret?: boolean
+  // 封存时授权的因子（password/totp/passkey）；空/缺省表示旧密文，查看时不限制因子。
+  seal_auth_factor?: ApiKeyVerificationMethod | ''
 }
+
+/**
+ * API Key 三选一身份校验因子：登录密码 / TOTP / Passkey。
+ *
+ * - 创建 Key 前必须完成一次（账号存在可用因子时）；
+ * - 「以后还能查看」的密文会记录当时用的因子，再次查看必须用同一因子；
+ * - 可用性以服务端 `GET /user/security/verification-factors` 为准，前端只渲染可用项。
+ */
+export type ApiKeyVerificationMethod = 'password' | 'totp' | 'passkey'
+
+/**
+ * 用户在「创建 API Key 时需要验证身份」开关上的设置：
+ * auto（没设置过，沿用默认规则）/ on（有可用因子就必须校验）/ off（不要求校验，即使开了 2FA）。
+ */
+export type ApiKeyCreateVerificationMode = 'auto' | 'on' | 'off'
+
+export interface ApiKeyVerificationFactors {
+  password_available: boolean
+  totp_enabled: boolean
+  passkey_count: number
+  /** 推荐因子：passkey > totp > password；一个都不可用时为空串。 */
+  preferred: ApiKeyVerificationMethod | ''
+  /** 可用因子（顺序即展示顺序）。 */
+  available_methods: ApiKeyVerificationMethod[]
+  /** 是否支持「以后还能查看」：本地解密必须用登录密码派生密钥。 */
+  seal_available: boolean
+  /**
+   * 创建 / 轮换 Key 前是否必须先过一次身份校验（服务端判定的**有效值**）：默认只有开了 TOTP 或绑了 Passkey 的账号才强制，
+   * 只有登录密码的账号（含用 Google / GitHub 登录的用户）不强制；用户可以在个人资料里自己改成必须 / 不要
+   * （见 create_verification_mode），账号一个可用因子都没有时恒为 false。旧服务端没有这个字段：
+   * 前端按「有任何可用因子就强制」处理（见 utils/apiKeyVerification.ts）。
+   */
+  create_verification_required?: boolean
+  /** 用户在开关上的设置（auto / on / off）。旧服务端没有这个字段。 */
+  create_verification_mode?: ApiKeyCreateVerificationMode
+  /** 账号至少有一个可用因子时才为 true；为 false 时开关没有意义（无处可验），界面置灰。旧服务端没有这个字段。 */
+  create_verification_configurable?: boolean
+  /**
+   * 默认规则（auto）下这个账号创建 Key 是否必须校验：开了 TOTP 或绑了 Passkey 才为 true，与用户设置无关。
+   * 界面据此决定把开关拨回「不需要」时写 off 还是 auto：默认本来就不要求的账号写 auto（恢复默认），
+   * 不留下显式的 off——否则它以后开了 2FA，这个旧 off 会让创建 Key 悄悄不受保护。旧服务端没有这个字段（按 auto 处理）。
+   */
+  create_verification_default_required?: boolean
+}
+
+/** 创建 Key / 二次查看时的身份校验载荷。 */
+export interface ApiKeyVerificationPayload {
+  method: ApiKeyVerificationMethod
+  password?: string
+  totp_code?: string
+  /** Passkey 校验成功后的 5 分钟一次性票据（通过 verify/finish 获取）。 */
+  passkey_session_token?: string
+}
+
+export interface ApiKeyPasskeyVerificationBegin {
+  session_token: string
+  options: { publicKey: Record<string, unknown> }
+}
+
+export interface ApiKeyPasskeyVerificationTicket {
+  passkey_session_token: string
+  factor: ApiKeyVerificationMethod
+  expires_in: number
+}
+
+export interface UserPersonalApiKeyStatus {
+  exists: boolean
+  key_prefix?: string
+  created_at?: string | null
+  updated_at?: string | null
+  last_used_at?: string | null
+  last_used_ip?: string
+  rate_limit_rpm: number
+  write_rate_limit_rpm: number
+}
+
+export interface CreateUserPersonalApiKeyResponse {
+  key: string
+  regenerated: boolean
+  status: UserPersonalApiKeyStatus
+}
+
+/** 二次查看授权回执：grant 只回一次，5 分钟一次性，随 GET secret-seal 头发送。 */
+export interface ApiKeyRevealGrant {
+  grant: string
+  factor: ApiKeyVerificationMethod
+  expires_in: number
+}
+
+/** KDF 参数由浏览器生成，服务端原样保存，解密时下发给同一浏览器。 */
+export interface ApiKeySecretSealKdf {
+  algo: 'PBKDF2-SHA256'
+  iterations: number
+  /** base64(16-byte random salt) */
+  salt: string
+}
+
+/**
+ * 「以后用登录密码查看」的密文信封（服务端只存这一坨，看不到明文和密码）：
+ * sealed = base64(iv(12) || AES-256-GCM ciphertext || 16-byte tag)，明文是 sk-... key。
+ */
+export interface ApiKeySecretSeal {
+  version: 1
+  kdf: ApiKeySecretSealKdf
+  sealed: string
+}
+
+/**
+ * 创建 / 轮换密钥的当次响应：这是后端唯一一次返回明文 key。
+ * 拿到后必须立刻展示给用户保存，不要写进持久化存储，也不要拼进列表行。
+ */
+export interface ApiKeySecret extends ApiKey {
+  key: string
+}
+
+/** 更新接口：只有 regenerate_key=true 时才会带明文 key。 */
+export type ApiKeyUpdateResult = ApiKey & { key?: string }
 
 export interface CreateApiKeyRequest {
   concurrency_limit?: number // 0 keeps user-level admission only
@@ -854,6 +1020,8 @@ export interface CreateApiKeyRequest {
   anthropic_cache_ttl_mode?: 'inherit' | 'off' | '1h' | '5m'
   deepseek_tool_injection_enabled?: boolean
   auto_block_datacenter_ips?: boolean
+  /** 创建前的三选一身份校验；账号存在可用因子时必填。 */
+  verification?: ApiKeyVerificationPayload
 }
 
 export interface UpdateApiKeyRequest {
@@ -876,6 +1044,8 @@ export interface UpdateApiKeyRequest {
   auto_block_datacenter_ips?: boolean
   // 轮换密钥：重新生成 key 值，旧值立即失效；被风控停用的 key 恢复可用。
   regenerate_key?: boolean
+  // 本次编辑会下发明文（regenerate_key=true）时的三选一身份校验载荷。
+  verification?: ApiKeyVerificationPayload
 }
 
 export interface CreateGroupRequest {
@@ -885,12 +1055,16 @@ export interface CreateGroupRequest {
   rate_multiplier?: number
   is_exclusive?: boolean
   subscription_type?: SubscriptionType
+  daily_reset_mode?: DailyResetMode
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
   long_context_pricing_enabled?: boolean
   force_openai_fast?: boolean
   free_openai_fast?: boolean
+  // 档位倍率：省略 = 不改（更新）/ 默认（创建）；>0 设置（≤100、最多 4 位小数）；0 = 清除回官方默认。
+  openai_fast_multiplier?: number
+  openai_ultrafast_multiplier?: number
   model_pricing?: import('@/api/admin/channels').ChannelModelPricing[]
   allow_image_generation?: boolean
   allow_batch_image_generation?: boolean
@@ -908,7 +1082,11 @@ export interface CreateGroupRequest {
   video_price_1080p?: number | null
   video_model_prices?: VideoModelPrices
   web_search_price_per_call?: number | null
+  tool_rate_independent?: boolean
+  tool_rate_multiplier?: number
   search_price_per_1k?: number | null
+  fetch_price_per_1k?: number | null
+  ocr_price_per_1k_pages?: number | null
   // Grok 安全拒绝单次扣费（USD/次）；null = 默认 0.1，0 = 不扣费
   grok_moderation_refusal_price?: number | null
   search_provider_base_url?: string | null
@@ -926,6 +1104,7 @@ export interface CreateGroupRequest {
   profit_min_margin?: number
   profit_safety_buffer?: number
   claude_code_only?: boolean
+  save_response_msg_id?: boolean
   fallback_group_id?: number | null
   fallback_group_id_on_invalid_request?: number | null
   mcp_xml_inject?: boolean
@@ -958,12 +1137,16 @@ export interface UpdateGroupRequest {
   is_exclusive?: boolean
   status?: 'active' | 'inactive'
   subscription_type?: SubscriptionType
+  daily_reset_mode?: DailyResetMode
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
   long_context_pricing_enabled?: boolean
   force_openai_fast?: boolean
   free_openai_fast?: boolean
+  // 档位倍率：省略 = 不改（更新）/ 默认（创建）；>0 设置（≤100、最多 4 位小数）；0 = 清除回官方默认。
+  openai_fast_multiplier?: number
+  openai_ultrafast_multiplier?: number
   model_pricing?: import('@/api/admin/channels').ChannelModelPricing[]
   allow_image_generation?: boolean
   allow_batch_image_generation?: boolean
@@ -981,7 +1164,11 @@ export interface UpdateGroupRequest {
   video_price_1080p?: number | null
   video_model_prices?: VideoModelPrices
   web_search_price_per_call?: number | null
+  tool_rate_independent?: boolean
+  tool_rate_multiplier?: number
   search_price_per_1k?: number | null
+  fetch_price_per_1k?: number | null
+  ocr_price_per_1k_pages?: number | null
   // Grok 安全拒绝单次扣费（USD/次）；null = 默认 0.1，0 = 不扣费
   grok_moderation_refusal_price?: number | null
   search_provider_base_url?: string | null
@@ -999,6 +1186,7 @@ export interface UpdateGroupRequest {
   profit_min_margin?: number
   profit_safety_buffer?: number
   claude_code_only?: boolean
+  save_response_msg_id?: boolean
   fallback_group_id?: number | null
   fallback_group_id_on_invalid_request?: number | null
   mcp_xml_inject?: boolean
@@ -1212,7 +1400,9 @@ export interface UpstreamBalanceData {
   key_status?: string
   plan_name?: string
   unit?: string
-  // new-api amounts are converted with its default 500000 points = 1 USD ratio.
+  // The configured New API quota ratio is cached from /api/status.
+  quota_per_unit?: number
+  wallet_status?: 'available' | 'forbidden' | 'unlimited'
   unit_assumed?: boolean
   // Headroom left on this API key. Absent when unlimited.
   remaining?: number
@@ -1850,7 +2040,7 @@ export interface CodexSessionImportResult {
 // ==================== Usage & Redeem Types ====================
 
 export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation'
-export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live'
+export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live' | 'claude_refusal'
 export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
 export type ImageSizeBreakdown = Record<string, number>
 
@@ -1860,10 +2050,15 @@ export interface UsageLog {
   api_key_id: number
   account_id: number | null
   request_id: string
+  response_request_id?: string | null
+  client_request_id?: string | null
+  response_msg_id?: string | null
   model: string
   /** Conservatively associated semantic error; not a durable delivery outcome or wire status. */
   failure_status_code?: number | null
   service_tier?: string | null
+  /** 该请求服务档位（Fast / UltraFast）实际叠加的档位倍率；null / 缺省 = 没有记录（老数据）。 */
+  service_tier_multiplier?: number | null
   reasoning_effort?: string | null
   inbound_endpoint?: string | null
   upstream_endpoint?: string | null
@@ -1999,7 +2194,11 @@ export interface UsageCleanupTask {
 
 export interface RedeemCode {
   id: number
+  // code 永远只是掩码（前 4 位 + ****）。完整卡密只在「生成」接口的当次响应里
+  // 出现一次，后台列表 / 详情 / 历史 / 导出都不会返回明文。
   code: string
+  // code_prefix 是落库的展示前缀（前 8 位），不是凭据。
+  code_prefix?: string
   type: RedeemCodeType
   value: number
   status: 'active' | 'used' | 'expired' | 'unused' | 'disabled'
@@ -2049,6 +2248,8 @@ export interface DashboardStats {
   today_new_users: number // 今日新增用户数
   active_users: number // 今日有请求的用户数
   hourly_active_users: number // 当前小时活跃用户数（UTC）
+  users_with_balance: number // 有余额的用户数
+  users_with_balance_total: number // 有余额用户的余额合计
   stats_updated_at: string // 统计更新时间（UTC RFC3339）
   stats_stale: boolean // 统计是否过期
 
@@ -2137,6 +2338,8 @@ export interface ModelStat {
   cost: number // 标准计费
   actual_cost: number // 实际扣除
   account_cost?: number // 账号成本（仅管理员接口返回）
+  // 分组已被删除，但历史用量必须继续显示，否则总量对不上账。
+  deleted?: boolean
 }
 
 export interface EndpointStat {
@@ -2155,6 +2358,8 @@ export interface GroupStat {
   cost: number // 标准计费
   actual_cost: number // 实际扣除
   account_cost?: number // 账号成本（仅管理员接口返回）
+  // 分组已被删除，但历史用量必须继续显示，否则总量对不上账。
+  deleted?: boolean
 }
 
 export interface UserBreakdownItem {
@@ -2243,6 +2448,7 @@ export interface UserSubscription {
   weekly_usage_usd: number
   monthly_usage_usd: number
   daily_window_start: string | null
+  next_daily_reset_at?: string | null
   weekly_window_start: string | null
   monthly_window_start: string | null
   created_at: string
@@ -2572,11 +2778,40 @@ export interface TotpLoginResponse {
   requires_2fa: boolean
   temp_token?: string
   user_email_masked?: string
+  /** 本次登录必须全部完成的因子（顺序：totp,passkey）。 */
+  required_factors?: string[]
+  /** 已经完成的因子（5 分钟凭证跳过或前一步已通过）。 */
+  passed_factors?: string[]
+  /** 下一步要验证的因子。 */
+  next_factor?: string
+  /** next_factor=passkey 时下发：WebAuthn assertion 会话与选项。 */
+  passkey_session_token?: string
+  passkey_options?: { publicKey: Record<string, unknown> }
+}
+
+export interface TotpLogin2FAPasskeyFinishRequest {
+  temp_token: string
+  session_token: string
+  credential: Record<string, unknown>
+}
+
+export interface TwoFactorPolicy {
+  /** 已绑定的因子（顺序：totp,passkey）。登录要求全部完成；step-up 按 step_up_mode 满足。 */
+  required_factors: string[]
+  totp_enabled: boolean
+  passkey_bound: boolean
+  step_up_enabled: boolean
+  /** step-up 的满足规则：any = 已绑定因子任选其一即可（目前唯一取值；缺省表示后端较旧、没有声明）。 */
+  step_up_mode?: 'any'
 }
 
 export interface TotpLogin2FARequest {
   temp_token: string
   totp_code: string
+  // 统一登录协议（两步验证）：第二步同时回传邮箱+密码，服务端重新校验凭据。
+  // 老版本后端只读 temp_token/totp_code，多传字段不影响兼容。
+  email?: string
+  password?: string
 }
 
 // ==================== Scheduled Test Types ====================
@@ -2667,3 +2902,4 @@ export type {
   PlatformQuotaWindow,
   PlatformQuotasResponse,
 } from '@/api/admin/users'
+

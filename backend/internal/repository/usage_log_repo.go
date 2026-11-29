@@ -55,6 +55,15 @@ func safeDateFormat(granularity string) string {
 	return "YYYY-MM-DD"
 }
 
+// usageGranularityKey is the granularity as the SQL sees it: every spelling safeDateFormat does not know
+// is grouped by day, so it shares the day entry instead of minting one cache key per spelling.
+func usageGranularityKey(granularity string) string {
+	if _, ok := dateFormatWhitelist[granularity]; ok {
+		return granularity
+	}
+	return "day"
+}
+
 // appendRawUsageLogModelWhereCondition keeps direct model filters on the raw model column for backward
 // compatibility with historical rows. Requested/upstream analytics must use
 // resolveModelDimensionExpression instead.
@@ -150,6 +159,10 @@ type usageLogRepository struct {
 	sql             sqlExecutor
 	db              *sql.DB
 
+	connectionExited     chan struct{}         // closed once the trace writer has drained and returned
+	connectionQueueDrops connectionDropCounter // trace queue full
+	connectionWriteDrops connectionDropCounter // trace oversize, bad value or database failure
+
 	createBatchOnce      sync.Once
 	createBatchCh        chan usageLogCreateRequest
 	bestEffortBatchOnce  sync.Once
@@ -161,6 +174,8 @@ type usageLogRepository struct {
 	// aggregates. Nil (no Redis, disabled, or a transaction-scoped repo) keeps
 	// the plain database path.
 	statsCache *usageStatsCache
+	// clock tells keyWindowSplit what day it is. Nil means time.Now; only tests set it.
+	clock func() time.Time
 }
 
 // NewUsageLogRepository builds the usage log repository. rdb and cfg feed the

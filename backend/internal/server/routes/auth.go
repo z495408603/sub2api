@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"context"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler"
@@ -24,6 +25,17 @@ func RegisterAuthRoutes(
 ) {
 	// 创建速率限制器
 	rateLimiter := middleware.NewRateLimiter(redisClient)
+	if h != nil && h.Auth != nil {
+		// 统一 OAuth bind-login 的 IP+邮箱限流器，避免攻击者跨 provider 端点拆桶绕过。
+		h.Auth.SetBindLoginRateLimiter(func(ctx context.Context, key string, limit int, window time.Duration) (bool, time.Duration, error) {
+			res, err := rateLimiter.Allow(ctx, key, limit, window)
+			return res.Allowed, res.RetryAfter, err
+		})
+		// 将个人接口密钥吊销器同步给 TotpHandler/TotpService，确保关闭/重置 2FA 时同步吊销 uak_。
+		if h.Totp != nil {
+			h.Totp.SetPersonalAPIKeyRevoker(h.Auth.PersonalAPIKeyRevoker())
+		}
+	}
 
 	// 公开接口
 	auth := v1.Group("/auth")
@@ -41,6 +53,11 @@ func RegisterAuthRoutes(
 		auth.POST("/login/2fa", rateLimiter.LimitWithOptions("auth-login-2fa", 20, time.Minute, middleware.RateLimitOptions{
 			FailureMode: middleware.RateLimitFailClose,
 		}), h.Auth.Login2FA)
+		// 密码登录第二因子（Passkey assertion）：仅在账号同时绑定了 TOTP+Passkey
+		// 时使用；漏一个因子不签发令牌（fail-closed）。
+		auth.POST("/login/2fa/passkey/finish", rateLimiter.LimitWithOptions("auth-login-2fa-passkey", 20, time.Minute, middleware.RateLimitOptions{
+			FailureMode: middleware.RateLimitFailClose,
+		}), h.Auth.Login2FAPasskeyFinish)
 		auth.POST("/passkey/login/begin", rateLimiter.LimitWithOptions("passkey-login-begin", 20, time.Minute, middleware.RateLimitOptions{
 			FailureMode: middleware.RateLimitFailClose,
 		}), h.Passkey.BeginLogin)
@@ -56,6 +73,14 @@ func RegisterAuthRoutes(
 		}), h.Auth.RefreshToken)
 		// 登出接口（公开，允许未认证用户调用以撤销Refresh Token）
 		auth.POST("/logout", h.Auth.Logout)
+		// OAuth 回调一次性登录码兑换：60 秒有效、只能消费一次（Redis 故障时 fail-close）
+		auth.POST("/oauth/exchange", rateLimiter.LimitWithOptions("oauth-code-exchange", 10, time.Minute, middleware.RateLimitOptions{
+			FailureMode: middleware.RateLimitFailClose,
+		}), h.Auth.OAuthCodeExchange)
+		// 分站跨域名 OAuth 一次性票据兑换（30 秒有效、严格校验目标分站域名与单次消费）
+		auth.POST("/subsite-exchange", rateLimiter.LimitWithOptions("subsite-oauth-exchange", 10, time.Minute, middleware.RateLimitOptions{
+			FailureMode: middleware.RateLimitFailClose,
+		}), h.Auth.ExchangeSubsiteOAuthTicket)
 		// 优惠码验证接口添加速率限制：每分钟最多 10 次（Redis 故障时 fail-close）
 		auth.POST("/validate-promo-code", rateLimiter.LimitWithOptions("validate-promo", 10, time.Minute, middleware.RateLimitOptions{
 			FailureMode: middleware.RateLimitFailClose,
@@ -80,6 +105,12 @@ func RegisterAuthRoutes(
 		auth.POST("/oauth/github/start", rateLimiter.LimitWithOptions("oauth-github-start", 20, time.Minute, middleware.RateLimitOptions{
 			FailureMode: middleware.RateLimitFailClose,
 		}), h.Auth.GitHubOAuthStart)
+		auth.GET("/oauth/github/bind/start", func(c *gin.Context) {
+			query := c.Request.URL.Query()
+			query.Set("intent", "bind_current_user")
+			c.Request.URL.RawQuery = query.Encode()
+			h.Auth.GitHubOAuthStart(c)
+		})
 		auth.GET("/oauth/github/callback", h.Auth.GitHubOAuthCallback)
 		auth.POST("/oauth/github/complete-registration",
 			rateLimiter.LimitWithOptions("oauth-github-complete", 10, time.Minute, middleware.RateLimitOptions{
@@ -91,6 +122,12 @@ func RegisterAuthRoutes(
 		auth.POST("/oauth/google/start", rateLimiter.LimitWithOptions("oauth-google-start", 20, time.Minute, middleware.RateLimitOptions{
 			FailureMode: middleware.RateLimitFailClose,
 		}), h.Auth.GoogleOAuthStart)
+		auth.GET("/oauth/google/bind/start", func(c *gin.Context) {
+			query := c.Request.URL.Query()
+			query.Set("intent", "bind_current_user")
+			c.Request.URL.RawQuery = query.Encode()
+			h.Auth.GoogleOAuthStart(c)
+		})
 		auth.GET("/oauth/google/callback", h.Auth.GoogleOAuthCallback)
 		auth.POST("/oauth/google/complete-registration",
 			rateLimiter.LimitWithOptions("oauth-google-complete", 10, time.Minute, middleware.RateLimitOptions{
@@ -137,7 +174,7 @@ func RegisterAuthRoutes(
 			h.Auth.CreatePendingOAuthAccount,
 		)
 		auth.POST("/oauth/pending/bind-login",
-			rateLimiter.LimitWithOptions("oauth-pending-bind-login", 10, time.Minute, middleware.RateLimitOptions{
+			rateLimiter.LimitWithOptions("oauth-bind-login", 10, time.Minute, middleware.RateLimitOptions{
 				FailureMode: middleware.RateLimitFailClose,
 			}),
 			h.Auth.BindPendingOAuthLogin,
@@ -149,7 +186,7 @@ func RegisterAuthRoutes(
 			h.Auth.CompleteLinuxDoOAuthRegistration,
 		)
 		auth.POST("/oauth/linuxdo/bind-login",
-			rateLimiter.LimitWithOptions("oauth-linuxdo-bind-login", 20, time.Minute, middleware.RateLimitOptions{
+			rateLimiter.LimitWithOptions("oauth-bind-login", 10, time.Minute, middleware.RateLimitOptions{
 				FailureMode: middleware.RateLimitFailClose,
 			}),
 			h.Auth.BindLinuxDoOAuthLogin,
@@ -167,7 +204,7 @@ func RegisterAuthRoutes(
 			h.Auth.CompleteWeChatOAuthRegistration,
 		)
 		auth.POST("/oauth/wechat/bind-login",
-			rateLimiter.LimitWithOptions("oauth-wechat-bind-login", 20, time.Minute, middleware.RateLimitOptions{
+			rateLimiter.LimitWithOptions("oauth-bind-login", 10, time.Minute, middleware.RateLimitOptions{
 				FailureMode: middleware.RateLimitFailClose,
 			}),
 			h.Auth.BindWeChatOAuthLogin,
@@ -196,7 +233,7 @@ func RegisterAuthRoutes(
 			h.Auth.CompleteOIDCOAuthRegistration,
 		)
 		auth.POST("/oauth/oidc/bind-login",
-			rateLimiter.LimitWithOptions("oauth-oidc-bind-login", 20, time.Minute, middleware.RateLimitOptions{
+			rateLimiter.LimitWithOptions("oauth-bind-login", 10, time.Minute, middleware.RateLimitOptions{
 				FailureMode: middleware.RateLimitFailClose,
 			}),
 			h.Auth.BindOIDCOAuthLogin,
@@ -225,7 +262,7 @@ func RegisterAuthRoutes(
 			h.Auth.CompleteDingTalkOAuthRegistration,
 		)
 		auth.POST("/oauth/dingtalk/bind-login",
-			rateLimiter.LimitWithOptions("oauth-dingtalk-bind-login", 20, time.Minute, middleware.RateLimitOptions{
+			rateLimiter.LimitWithOptions("oauth-bind-login", 10, time.Minute, middleware.RateLimitOptions{
 				FailureMode: middleware.RateLimitFailClose,
 			}),
 			h.Auth.BindDingTalkOAuthLogin,
@@ -253,10 +290,17 @@ func RegisterAuthRoutes(
 	authenticated.Use(servermiddleware.BackendModeUserGuard(settingService))
 	// 面板全局按用户限流
 	authenticated.Use(panelRateLimiter.Global())
+	if auditLog != nil {
+		authenticated.Use(gin.HandlerFunc(auditLog))
+	}
 	{
 		authenticated.GET("/auth/me", h.Auth.GetCurrentUser)
 		// 撤销所有会话（需要认证）
 		authenticated.POST("/auth/revoke-all-sessions", h.Auth.RevokeAllSessions)
 		authenticated.POST("/auth/oauth/bind-token", h.Auth.PrepareOAuthBindAccessTokenCookie)
+		// 主站登录/2FA 完成后为目标活跃分站签发 30s 一次性跨域名登录票据
+		authenticated.POST("/auth/subsite-ticket", rateLimiter.LimitWithOptions("subsite-oauth-ticket", 20, time.Minute, middleware.RateLimitOptions{
+			FailureMode: middleware.RateLimitFailClose,
+		}), h.Auth.IssueSubsiteOAuthTicket)
 	}
 }

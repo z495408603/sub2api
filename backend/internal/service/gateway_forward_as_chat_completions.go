@@ -36,9 +36,11 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	startTime := time.Now()
 
 	// 分组级跨协议转换开关：Anthropic 平台分组收到 OpenAI 协议族请求（CC 入站），
-	// 必须经 CC→Responses→Anthropic 转换链。默认关闭时返回可诊断的 400。
+	// 必须经 CC→Responses→Anthropic 转换链。关闭时返回携带 path/group_platform/
+	// hint 的 400 PROTOCOL_MISMATCH，与 /v1/responses 同一份对外语义。
 	if !CrossProtocolConversionAllowed(getAPIKeyFromContext(c)) {
-		writeChatCompletionsError(c, http.StatusBadRequest, crossProtocolDisabledCode, crossProtocolDisabledMessage)
+		path, platform := inboundProtocolMismatchCoordinates(c, "/v1/chat/completions")
+		WriteProtocolMismatchError(c, path, platform)
 		return nil, CrossProtocolConversionError{}
 	}
 
@@ -118,8 +120,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	// 7c. Claude 5.x（opus/sonnet 5.5+、fable-5）只认 adaptive thinking。
 	// CC→Responses→Anthropic 转换会把客户端 reasoning.effort 合成为
 	// thinking.type="enabled"+budget_tokens，直接转发必被上游 400
-	// （"requires adaptive thinking"）。这里按映射后的出站模型名统一修正。
-	anthropicBody = sanitizeAnthropicThinkingForModel(anthropicBody, mappedModel)
+	// （"requires adaptive thinking"）。这里按映射后的出站模型名统一修正；
+	// 「请求整流器」里的改写开关默认关闭，关闭时不碰 thinking，原样透传。
+	anthropicBody = s.settingService.RewriteAnthropicThinkingForModel(ctx, anthropicBody, mappedModel)
 
 	// 8. Get access token
 	token, tokenType, err := s.GetAccessToken(ctx, account)
@@ -153,6 +156,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 
 	// 11. Send request
 	resp, err := s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	releaseUpstreamRequestPayload(upstreamReq, resp)
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
@@ -203,6 +207,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
+				ResponseHeaders:        resp.Header.Clone(),
 				RetryableOnSameAccount: !shouldDisable && PoolModeSameAccountRetry(account, resp.StatusCode, resp.Header, respBody),
 			}
 		}
@@ -218,6 +223,19 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	var result *ForwardResult
 	var handleErr error
 	if clientStream {
+		var popRelease func()
+		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+			if len(estimate.body) > 0 {
+				estimate.precomputedInputToks = estimateRequestInputTokens(estimate.body)
+				estimate.hasPrecomputed = true
+			}
+			estimate.body = nil
+			body = nil
+			anthropicBody = nil
+			wireBody = nil
+		})
+		TriggerRequestBodyRelease(ctx, c, account)
+		popRelease()
 		result, handleErr = s.handleCCStreamingFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime, includeUsage, estimate)
 	} else {
 		result, handleErr = s.handleCCBufferedFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime, estimate)
@@ -271,7 +289,8 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
 	progress := &anthropicStreamProgress{}
-	sawStop := false
+	sawStop, sawError := false, false
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(context.Background(), c)
 	// 客户端一走就关上游，不再读完整个应答。
 	clientWatch := newAnthropicClientWatch(context.Background(), c, resp.Body)
 	defer clientWatch.stop()
@@ -280,8 +299,15 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		line := scanner.Text()
 		// SSE 规范允许 `event:xxx`（冒号后无空格）：Kimi 等 Anthropic 兼容上游
 		// 返回紧凑格式，严格匹配 "event: " 会丢弃全部事件（#4653 同根因）。
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
+		eventType, ok := extractOpenAISSEEventLine(line)
+		if !ok {
+			if anthropicDataOnlyErrorLine(line) {
+				sawError = true
+			}
 			continue
+		}
+		if eventType == "error" {
+			sawError = true
 		}
 
 		if !scanner.Scan() {
@@ -293,12 +319,15 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		}
 
 		if upstreamFinancialFailureEnvelope([]byte(payload)) && WriteUpstreamFinancialError(c, 0, []byte(payload)) {
-			return &ForwardResult{Usage: usage}, fmt.Errorf("anthropic upstream financial error")
+			return &ForwardResult{Usage: usage, NonBillableUpstreamError: true}, fmt.Errorf("anthropic upstream financial error")
 		}
 
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			continue
+		}
+		if event.Type == "error" {
+			sawError = true
 		}
 		progress.observeEvent(&event)
 		if event.Type == "message_stop" {
@@ -316,8 +345,11 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 			if event.Usage != nil {
 				mergeAnthropicUsage(&usage, *event.Usage)
 			}
-			if event.Delta != nil && event.Delta.StopReason != "" && finalResp != nil {
-				finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+			if event.Delta != nil {
+				usage.noteStopReason(event.Delta.StopReason)
+				if event.Delta.StopReason != "" && finalResp != nil {
+					finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+				}
 			}
 		}
 		if event.Type == "content_block_start" && event.ContentBlock != nil && finalResp != nil {
@@ -336,6 +368,32 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 				}
 			}
 		}
+		if observedBytes := anthropicEventOutputBytes(&event); observedBytes > 0 {
+			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
+				_ = resp.Body.Close()
+				if !sawStop {
+					estimate.fill(&usage, progress, requestID, false, topUpErr)
+				}
+				status, errType, msg := balanceHoldAbortClientError(topUpErr)
+				writeGatewayCCError(c, status, errType, msg)
+				responseMsgID := ""
+				if finalResp != nil {
+					responseMsgID = normalizeUsageTraceID(finalResp.ID)
+				}
+				return &ForwardResult{
+					RequestID:       requestID,
+					ResponseMsgID:   responseMsgID,
+					UpstreamHeaders: resp.Header,
+					Usage:           usage,
+					Model:           originalModel,
+					UpstreamModel:   mappedModel,
+					ReasoningEffort: reasoningEffort,
+					Stream:          false,
+					Duration:        time.Since(startTime),
+					SearchCount:     usage.WebSearchRequests,
+				}, wrapStreamOutputHoldTopUpFailure(topUpErr)
+			}
+		}
 	}
 
 	scanErr := scanner.Err()
@@ -344,16 +402,24 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	if !sawStop && clientWatch.isGone() {
 		clientWatch.markGone()
 		estimate.fill(&usage, progress, requestID, true, scanErr)
+		responseMsgID := ""
+		if finalResp != nil {
+			responseMsgID = finalResp.ID
+		}
 		return &ForwardResult{
-			RequestID:        requestID,
-			UpstreamHeaders:  resp.Header,
-			Usage:            usage,
-			Model:            originalModel,
-			UpstreamModel:    mappedModel,
-			ReasoningEffort:  reasoningEffort,
-			Stream:           false,
-			Duration:         time.Since(startTime),
-			ClientDisconnect: true,
+			RequestID:                requestID,
+			ResponseMsgID:            responseMsgID,
+			UpstreamHeaders:          resp.Header,
+			Usage:                    usage,
+			Model:                    originalModel,
+			UpstreamModel:            mappedModel,
+			ReasoningEffort:          reasoningEffort,
+			Stream:                   false,
+			Duration:                 time.Since(startTime),
+			ClientDisconnect:         true,
+			NonBillableUpstreamError: sawError && !sawStop,
+			// Anthropic 上游已完成的检索在客户端断开时仍要收费（issue #491）。
+			SearchCount: usage.WebSearchRequests,
 		}, newAnthropicClientGoneError(anthropicGoneStream, scanErr)
 	}
 	if scanErr != nil {
@@ -402,15 +468,25 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		c.JSON(http.StatusOK, ccResp)
 	}
 
+	if sawStop && !sawError && scanErr == nil {
+		s.rateLimitService.observeModelTransientSuccess(context.Background(), c, estimate.account, mappedModel)
+	}
+	var responseMsgID string
+	if finalResp != nil {
+		responseMsgID = normalizeUsageTraceID(finalResp.ID)
+	}
 	return &ForwardResult{
-		RequestID:       requestID,
-		UpstreamHeaders: resp.Header,
-		Usage:           billedUsage,
-		Model:           originalModel,
-		UpstreamModel:   mappedModel,
-		ReasoningEffort: reasoningEffort,
-		Stream:          false,
-		Duration:        time.Since(startTime),
+		RequestID:                requestID,
+		ResponseMsgID:            responseMsgID,
+		UpstreamHeaders:          resp.Header,
+		Usage:                    billedUsage,
+		NonBillableUpstreamError: sawError && !sawStop,
+		Model:                    originalModel,
+		UpstreamModel:            mappedModel,
+		ReasoningEffort:          reasoningEffort,
+		Stream:                   false,
+		Duration:                 time.Since(startTime),
+		SearchCount:              billedUsage.WebSearchRequests,
 	}, nil
 }
 
@@ -448,10 +524,13 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 
 	var usage ClaudeUsage
 	var firstTokenMs *int
+	var responseMsgID string
 	firstChunk := true
 	clientDisconnected := false
-	sawStop := false
+	sawStop, sawError := false, false
 	progress := &anthropicStreamProgress{}
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(context.Background(), c)
+	var balanceAbortErr error
 
 	scanner := bufio.NewScanner(newUpstreamErrorFrameReader(resp.Body, resolveUpstreamResponseReadLimit(s.cfg)))
 	maxLineSize := defaultMaxLineSize
@@ -483,16 +562,19 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
-			RequestID:        requestID,
-			UpstreamHeaders:  resp.Header,
-			Usage:            usage,
-			Model:            originalModel,
-			UpstreamModel:    mappedModel,
-			ReasoningEffort:  reasoningEffort,
-			Stream:           true,
-			Duration:         time.Since(startTime),
-			FirstTokenMs:     firstTokenMs,
-			ClientDisconnect: clientDisconnected,
+			RequestID:                requestID,
+			ResponseMsgID:            responseMsgID,
+			UpstreamHeaders:          resp.Header,
+			Usage:                    usage,
+			Model:                    originalModel,
+			UpstreamModel:            mappedModel,
+			ReasoningEffort:          reasoningEffort,
+			Stream:                   true,
+			Duration:                 time.Since(startTime),
+			FirstTokenMs:             firstTokenMs,
+			ClientDisconnect:         clientDisconnected,
+			NonBillableUpstreamError: sawError && !sawStop,
+			SearchCount:              usage.WebSearchRequests,
 		}
 	}
 
@@ -534,14 +616,24 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms
 		}
+		if event.Type == "error" {
+			sawError = true
+		}
 		progress.observeEvent(event)
 
 		// Extract usage from message_delta
 		if event.Type == "message_delta" && event.Usage != nil {
 			mergeAnthropicUsage(&usage, *event.Usage)
 		}
+		// 违规拒答的 message_delta 可以不带 usage，stop_reason 单独记。
+		if event.Type == "message_delta" && event.Delta != nil {
+			usage.noteStopReason(event.Delta.StopReason)
+		}
 		// Also capture usage from message_start (carries cache fields)
 		if event.Type == "message_start" && event.Message != nil {
+			if responseMsgID == "" && event.Message.ID != "" {
+				responseMsgID = normalizeUsageTraceID(event.Message.ID)
+			}
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 		if clientDisconnected {
@@ -561,6 +653,13 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		if !clientDisconnected {
 			c.Writer.Flush()
 		}
+		if observedBytes := anthropicEventOutputBytes(event); observedBytes > 0 {
+			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
+				_ = resp.Body.Close()
+				balanceAbortErr = wrapStreamOutputHoldTopUpFailure(topUpErr)
+				return true
+			}
+		}
 		return false
 	}
 
@@ -572,8 +671,15 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			break
 		}
 		// 与缓冲路径一致：接受 SSE 紧凑格式（冒号后无空格，#4653 同根因）。
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
+		eventType, ok := extractOpenAISSEEventLine(line)
+		if !ok {
+			if anthropicDataOnlyErrorLine(line) {
+				sawError = true
+			}
 			continue
+		}
+		if eventType == "error" {
+			sawError = true
 		}
 
 		dataLine, err := pump.next()
@@ -587,6 +693,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		}
 
 		if upstreamFinancialFailureEnvelope([]byte(payload)) && (clientDisconnected || WriteUpstreamFinancialError(c, 0, []byte(payload))) {
+			sawError = true
 			return resultWithUsage(), fmt.Errorf("anthropic upstream financial error")
 		}
 
@@ -596,6 +703,12 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		}
 
 		if processAnthropicEvent(&event) {
+			if balanceAbortErr != nil {
+				if !sawStop {
+					estimate.fill(&usage, progress, requestID, clientDisconnected, balanceAbortErr)
+				}
+				return resultWithUsage(), balanceAbortErr
+			}
 			return resultWithUsage(), nil
 		}
 		if event.Type == "message_stop" {
@@ -641,10 +754,15 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 
 	// Write [DONE] marker
 	if !clientDisconnected {
-		fmt.Fprint(c.Writer, "data: [DONE]\n\n") //nolint:errcheck
+		if _, err := fmt.Fprint(c.Writer, "data: [DONE]\n\n"); err != nil {
+			markClientGone("client write failed")
+		}
 		c.Writer.Flush()
 	}
 
+	if sawStop && !sawError && !clientDisconnected {
+		s.rateLimitService.observeModelTransientSuccess(context.Background(), c, estimate.account, mappedModel)
+	}
 	return resultWithUsage(), nil
 }
 
@@ -655,7 +773,7 @@ func writeGatewayCCError(c *gin.Context, statusCode int, errType, message string
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    errType,
-			"message": message,
+			"message": ClientUpstreamErrorMessage(message),
 		},
 	})
 }

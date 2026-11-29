@@ -2,12 +2,16 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,12 +19,14 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/authidentity"
 	"github.com/Wei-Shaw/sub2api/ent/authidentitychannel"
 	"github.com/Wei-Shaw/sub2api/ent/identityadoptiondecision"
+	"github.com/Wei-Shaw/sub2api/ent/pendingauthsession"
 	"github.com/Wei-Shaw/sub2api/ent/predicate"
 	dbuser "github.com/Wei-Shaw/sub2api/ent/user"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/oauth"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	entsql "entgo.io/ent/dialect/sql"
@@ -36,8 +42,11 @@ const (
 	oauthPendingCookieMaxAgeSec   = 10 * 60
 	oauthPendingChoiceStep        = "choose_account_action_required"
 
-	oauthCompletionResponseKey = "completion_response"
-	oauthPromoCodeStateKey     = "promo_code"
+	oauthCompletionResponseKey       = "completion_response"
+	oauthPromoCodeStateKey           = "promo_code"
+	oauthBindTokenIssuedAtStateKey   = "bind_token_iat"
+	oauthBindTokenVersionStateKey    = "bind_token_version"
+	oauthPendingBindAfter2FAStateKey = "pending_bind_after_2fa"
 )
 
 var pendingOAuthCreateAccountPreCommitHook func(context.Context, *dbent.PendingAuthSession) error
@@ -46,6 +55,10 @@ type oauthPendingSessionPayload struct {
 	Intent                 string
 	Identity               service.PendingAuthIdentityKey
 	TargetUserID           *int64
+	BindTokenIssuedAt      int64
+	BindTokenVersion       int64
+	HasBindTokenVersion    bool
+	PendingBindAfter2FA    bool
 	ResolvedEmail          string
 	RedirectTo             string
 	BrowserSessionKey      string
@@ -59,10 +72,13 @@ type oauthAdoptionDecisionRequest struct {
 }
 
 type bindPendingOAuthLoginRequest struct {
-	Email            string `json:"email" binding:"required,email"`
-	Password         string `json:"password" binding:"required"`
-	AdoptDisplayName *bool  `json:"adopt_display_name,omitempty"`
-	AdoptAvatar      *bool  `json:"adopt_avatar,omitempty"`
+	Email                 string `json:"email" binding:"required,email"`
+	Password              string `json:"password" binding:"required"`
+	TurnstileToken        string `json:"turnstile_token,omitempty"`
+	TencentCaptchaTicket  string `json:"tencent_captcha_ticket,omitempty"`
+	TencentCaptchaRandstr string `json:"tencent_captcha_randstr,omitempty"`
+	AdoptDisplayName      *bool  `json:"adopt_display_name,omitempty"`
+	AdoptAvatar           *bool  `json:"adopt_avatar,omitempty"`
 }
 
 type createPendingOAuthAccountRequest struct {
@@ -237,11 +253,32 @@ func (h *AuthHandler) createOAuthPendingSession(c *gin.Context, payload oauthPen
 		return err
 	}
 
+	completionResponse := clonePendingMap(payload.CompletionResponse)
+	if completionResponse == nil {
+		completionResponse = map[string]any{}
+	}
 	localFlowState := map[string]any{
-		oauthCompletionResponseKey: payload.CompletionResponse,
+		oauthCompletionResponseKey: completionResponse,
 	}
 	if promoCode := readOAuthPromoCode(c); promoCode != "" {
 		localFlowState[oauthPromoCodeStateKey] = promoCode
+	}
+	// 以十进制字符串落库 subsite_id，遵循 64-bit JSONB 不截断约束。
+	if subsiteTenant := h.readValidatedOAuthSubsiteOrigin(c); subsiteTenant != nil && subsiteTenant.IsActive() {
+		localFlowState[oauthSubsiteIDStateKey] = strconv.FormatInt(subsiteTenant.ID, 10)
+		localFlowState[oauthSubsiteDomainStateKey] = subsiteTenant.Domain
+		completionResponse[oauthSubsiteDomainStateKey] = subsiteTenant.Domain
+	}
+	// 以十进制字符串落库，避免 63 位 resolvedTokenVersion 经 JSON/JSONB 读回 map[string]any 时
+	// 被 encoding/json 解码成 float64（仅 53 位尾数精度）而静默截断，导致正常用户绑定被误判 TOKEN_REVOKED。
+	if payload.BindTokenIssuedAt > 0 {
+		localFlowState[oauthBindTokenIssuedAtStateKey] = strconv.FormatInt(payload.BindTokenIssuedAt, 10)
+	}
+	if payload.HasBindTokenVersion {
+		localFlowState[oauthBindTokenVersionStateKey] = strconv.FormatInt(payload.BindTokenVersion, 10)
+	}
+	if payload.PendingBindAfter2FA {
+		localFlowState[oauthPendingBindAfter2FAStateKey] = true
 	}
 
 	session, err := svc.CreatePendingSession(c.Request.Context(), service.CreatePendingAuthSessionInput{
@@ -266,7 +303,7 @@ func (h *AuthHandler) createOAuthPendingSession(c *gin.Context, payload oauthPen
 		return infraerrors.InternalServer("PENDING_AUTH_SESSION_CREATE_FAILED", "failed to create pending auth session").WithCause(err)
 	}
 
-	setOAuthPendingSessionCookie(c, session.SessionToken, isRequestHTTPS(c))
+	setOAuthPendingSessionCookie(c, session.SessionToken, h.isRequestHTTPS(c))
 	return nil
 }
 
@@ -474,14 +511,9 @@ func bindOptionalOAuthAdoptionDecision(c *gin.Context) (oauthAdoptionDecisionReq
 }
 
 func cloneOAuthMetadata(values map[string]any) map[string]any {
-	if len(values) == 0 {
-		return map[string]any{}
-	}
-	cloned := make(map[string]any, len(values))
-	for key, value := range values {
-		cloned[key] = value
-	}
-	return cloned
+	// 写进 auth_identities.metadata / auth_identity_channels.metadata 的副本
+	// 必须先剥掉 subject 派生字段（subject/unionid/openid/email/...）。
+	return service.SanitizeAuthIdentityMetadata(values)
 }
 
 func mergeOAuthMetadata(base map[string]any, overlay map[string]any) map[string]any {
@@ -528,7 +560,7 @@ func (h *AuthHandler) findOAuthIdentityUser(ctx context.Context, identity servic
 		Where(
 			authidentity.ProviderTypeEQ(strings.TrimSpace(identity.ProviderType)),
 			authidentity.ProviderKeyEQ(strings.TrimSpace(identity.ProviderKey)),
-			authidentity.ProviderSubjectEQ(strings.TrimSpace(identity.ProviderSubject)),
+			service.AuthIdentitySubjectLookupPredicate(identity.ProviderType, identity.ProviderSubject),
 		).
 		Only(ctx)
 	if err != nil {
@@ -538,6 +570,86 @@ func (h *AuthHandler) findOAuthIdentityUser(ctx context.Context, identity servic
 		return nil, infraerrors.InternalServer("AUTH_IDENTITY_LOOKUP_FAILED", "failed to inspect auth identity ownership").WithCause(err)
 	}
 	return findActiveUserByID(ctx, client, record.UserID)
+}
+
+// derefOptionalString 读取 ent 里可空的 string 列。
+func derefOptionalString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
+}
+
+// pendingSessionProviderSubject 返回 pending 会话里的 (provider_type, hash, 明文)。
+// 新会话三列都写；历史在途会话可能只有明文。
+func pendingSessionProviderSubject(session *dbent.PendingAuthSession) (string, string, string) {
+	if session == nil {
+		return "", "", ""
+	}
+	return strings.TrimSpace(session.ProviderType),
+		derefOptionalString(session.ProviderSubjectHash),
+		service.PendingAuthSubjectPlaintext(derefOptionalString(session.ProviderSubject))
+}
+
+// pendingSessionIdentityPredicate 用 pending 会话的 hash（或过渡期明文）
+// 匹配 auth_identities，避免中间态明文参与比对。
+func pendingSessionIdentityPredicate(session *dbent.PendingAuthSession) predicate.AuthIdentity {
+	providerType, hashValue, plaintext := pendingSessionProviderSubject(session)
+	if hashValue != "" || plaintext != "" {
+		return service.AuthIdentitySubjectHashLookupPredicate(providerType, hashValue, plaintext)
+	}
+	// 既无 hash 也无明文的会话不匹配任何身份（fail-closed）。
+	return authidentity.ProviderSubjectHashEQ(service.HashAuthIdentitySubject(providerType, ""))
+}
+
+// pendingSessionSubjectHashPrefix 返回会话 subject 的 keyed hash + 展示前缀，
+// 兼容只有明文的历史会话。
+func pendingSessionSubjectHashPrefix(session *dbent.PendingAuthSession) (string, string) {
+	providerType, hashValue, plaintext := pendingSessionProviderSubject(session)
+	if hashValue == "" && plaintext != "" {
+		hashValue = service.HashAuthIdentitySubject(providerType, plaintext)
+	}
+	prefix := derefOptionalString(session.ProviderSubjectPrefix)
+	if prefix == "" && hashValue != "" {
+		prefix = service.AuthSubjectPrefixFromHash(hashValue)
+	}
+	return hashValue, prefix
+}
+
+// applyPendingSessionIdentitySubject 给新建 identity 写 keyed hash + 前缀；
+// 过渡期在会话仍带明文时继续双写明文，保证旧实例混跑期间可回退查询。
+func applyPendingSessionIdentitySubject(create *dbent.AuthIdentityCreate, session *dbent.PendingAuthSession) *dbent.AuthIdentityCreate {
+	providerType, _, plaintext := pendingSessionProviderSubject(session)
+	if plaintext != "" {
+		return service.ApplyAuthIdentitySubjectCreate(create, providerType, plaintext)
+	}
+	hashValue, prefix := pendingSessionSubjectHashPrefix(session)
+	return service.ApplyAuthIdentitySubjectOnlyHash(create, hashValue, prefix)
+}
+
+// pendingSessionSubjectFields 给未落库的合成 pending 会话准备明文 + keyed hash
+// + 展示前缀。合成会话不落库，保留明文供 ensurePending* 在内存里直接双写
+// identity/channel 的过渡期明文列。
+func pendingSessionSubjectFields(providerType, subject string) (*string, *string, *string) {
+	providerType = strings.TrimSpace(providerType)
+	subject = strings.TrimSpace(subject)
+	if subject == "" {
+		return nil, nil, nil
+	}
+	hashValue := service.HashAuthIdentitySubject(providerType, subject)
+	prefix := service.AuthSubjectPrefixFromHash(hashValue)
+	return &subject, &hashValue, &prefix
+}
+
+// applyPendingSessionIdentitySubjectUpdate 给已有 identity 改 subject 时同步
+// 刷新 keyed hash + 前缀；过渡期仍带明文时继续双写。
+func applyPendingSessionIdentitySubjectUpdate(update *dbent.AuthIdentityUpdateOne, session *dbent.PendingAuthSession) *dbent.AuthIdentityUpdateOne {
+	providerType, _, plaintext := pendingSessionProviderSubject(session)
+	if plaintext != "" {
+		return service.ApplyAuthIdentitySubjectUpdate(update, providerType, plaintext)
+	}
+	hashValue, prefix := pendingSessionSubjectHashPrefix(session)
+	return update.SetProviderSubjectHash(hashValue).SetProviderSubjectPrefix(prefix)
 }
 
 func (h *AuthHandler) BindLinuxDoOAuthLogin(c *gin.Context) { h.bindPendingOAuthLogin(c, "linuxdo") }
@@ -787,7 +899,7 @@ func ensurePendingOAuthRegistrationIdentityAvailable(ctx context.Context, client
 		Where(
 			authidentity.ProviderTypeEQ(strings.TrimSpace(session.ProviderType)),
 			authidentity.ProviderKeyEQ(strings.TrimSpace(session.ProviderKey)),
-			authidentity.ProviderSubjectEQ(strings.TrimSpace(session.ProviderSubject)),
+			pendingSessionIdentityPredicate(session),
 		).
 		Only(ctx)
 	if err != nil {
@@ -843,7 +955,7 @@ func ensurePendingOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, sessio
 		Where(
 			authidentity.ProviderTypeEQ(strings.TrimSpace(session.ProviderType)),
 			authidentity.ProviderKeyEQ(strings.TrimSpace(session.ProviderKey)),
-			authidentity.ProviderSubjectEQ(strings.TrimSpace(session.ProviderSubject)),
+			pendingSessionIdentityPredicate(session),
 		).
 		Only(ctx)
 	if err != nil && !dbent.IsNotFound(err) {
@@ -869,8 +981,8 @@ func ensurePendingOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, sessio
 		SetUserID(userID).
 		SetProviderType(strings.TrimSpace(session.ProviderType)).
 		SetProviderKey(strings.TrimSpace(session.ProviderKey)).
-		SetProviderSubject(strings.TrimSpace(session.ProviderSubject)).
 		SetMetadata(cloneOAuthMetadata(session.UpstreamIdentityClaims))
+	create = applyPendingSessionIdentitySubject(create, session)
 	if issuer := oauthIdentityIssuer(session); issuer != nil {
 		create = create.SetIssuer(strings.TrimSpace(*issuer))
 	}
@@ -881,18 +993,36 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 	client := tx.Client()
 	providerType := strings.TrimSpace(session.ProviderType)
 	providerKey := strings.TrimSpace(session.ProviderKey)
-	providerSubject := strings.TrimSpace(session.ProviderSubject)
 	providerKeys := wechatCompatibleProviderKeys(providerKey)
+	_, providerSubjectHash, _ := pendingSessionProviderSubject(session)
 	channel := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel"))
 	channelAppID := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_app_id"))
-	channelSubject := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_subject"))
+	// 新会话 claims 已清洗：channel_subject 明文不存在，只保留 hash/前缀；
+	// 历史在途会话仍带明文，读取时现算 hash 并按明文回退。
+	legacyChannelSubject := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_subject"))
+	if legacyChannelSubject == "" {
+		// 新会话的 claims 只带安装密钥封存的 channel subject。
+		if sealed := pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_subject_sealed"); sealed != "" {
+			legacyChannelSubject = service.PendingAuthSubjectPlaintext(sealed)
+		}
+	}
+	channelSubjectHash := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_subject_hash"))
+	channelSubjectPrefix := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_subject_prefix"))
+	channelSubjectIdentityHash := strings.TrimSpace(pendingSessionStringValue(session.UpstreamIdentityClaims, "channel_subject_identity_hash"))
+	if channelSubjectHash == "" && legacyChannelSubject != "" {
+		channelSubjectHash = service.HashAuthChannelSubject(providerType, legacyChannelSubject)
+		channelSubjectPrefix = service.AuthSubjectPrefixFromHash(channelSubjectHash)
+	}
+	if channelSubjectIdentityHash == "" && legacyChannelSubject != "" {
+		channelSubjectIdentityHash = service.HashAuthIdentitySubject(providerType, legacyChannelSubject)
+	}
 	metadata := cloneOAuthMetadata(session.UpstreamIdentityClaims)
 
 	identityRecords, err := client.AuthIdentity.Query().
 		Where(
 			authidentity.ProviderTypeEQ(providerType),
 			authidentity.ProviderKeyIn(providerKeys...),
-			authidentity.ProviderSubjectEQ(providerSubject),
+			pendingSessionIdentityPredicate(session),
 		).
 		All(ctx)
 	if err != nil {
@@ -903,13 +1033,15 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 		return nil, err
 	}
 
+	// 历史数据里可能有「provider_subject 存的是 openid、unionid 在 metadata」的
+	// 老行：用 channel_subject 的 identity 域 hash 再查一次（不接受明文）。
 	var legacyOpenIDIdentity *dbent.AuthIdentity
-	if channelSubject != "" && channelSubject != providerSubject {
+	if channelSubjectIdentityHash != "" && channelSubjectIdentityHash != providerSubjectHash {
 		legacyOpenIDRecords, err := client.AuthIdentity.Query().
 			Where(
 				authidentity.ProviderTypeEQ(providerType),
 				authidentity.ProviderKeyIn(providerKeys...),
-				authidentity.ProviderSubjectEQ(channelSubject),
+				service.AuthIdentitySubjectHashLookupPredicate(providerType, channelSubjectIdentityHash, legacyChannelSubject),
 			).
 			All(ctx)
 		if err != nil {
@@ -940,9 +1072,9 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 		}
 	case legacyOpenIDIdentity != nil:
 		update := client.AuthIdentity.UpdateOneID(legacyOpenIDIdentity.ID).
-			SetProviderKey(providerKey).
-			SetProviderSubject(providerSubject).
-			SetMetadata(mergeOAuthMetadata(legacyOpenIDIdentity.Metadata, metadata))
+			SetProviderKey(providerKey)
+		update = applyPendingSessionIdentitySubjectUpdate(update, session)
+		update = update.SetMetadata(mergeOAuthMetadata(legacyOpenIDIdentity.Metadata, metadata))
 		if issuer := oauthIdentityIssuer(session); issuer != nil {
 			update = update.SetIssuer(strings.TrimSpace(*issuer))
 		}
@@ -955,8 +1087,8 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 			SetUserID(userID).
 			SetProviderType(providerType).
 			SetProviderKey(providerKey).
-			SetProviderSubject(providerSubject).
 			SetMetadata(metadata)
+		create = applyPendingSessionIdentitySubject(create, session)
 		if issuer := oauthIdentityIssuer(session); issuer != nil {
 			create = create.SetIssuer(strings.TrimSpace(*issuer))
 		}
@@ -966,7 +1098,7 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 		}
 	}
 
-	if channel == "" || channelAppID == "" || channelSubject == "" {
+	if channel == "" || channelAppID == "" || (channelSubjectHash == "" && legacyChannelSubject == "") {
 		return identity, nil
 	}
 
@@ -976,7 +1108,7 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 			authidentitychannel.ProviderKeyIn(providerKeys...),
 			authidentitychannel.ChannelEQ(channel),
 			authidentitychannel.ChannelAppIDEQ(channelAppID),
-			authidentitychannel.ChannelSubjectEQ(channelSubject),
+			service.AuthChannelSubjectHashLookupPredicate(providerType, channelSubjectHash, legacyChannelSubject),
 		).
 		WithIdentity().
 		All(ctx)
@@ -990,15 +1122,19 @@ func ensurePendingWeChatOAuthIdentityForUser(ctx context.Context, tx *dbent.Tx, 
 
 	channelMetadata := mergeOAuthMetadata(channelRecordMetadata(channelRecord), metadata)
 	if channelRecord == nil {
-		if _, err := client.AuthIdentityChannel.Create().
+		channelCreate := client.AuthIdentityChannel.Create().
 			SetIdentityID(identity.ID).
 			SetProviderType(providerType).
 			SetProviderKey(providerKey).
 			SetChannel(channel).
 			SetChannelAppID(channelAppID).
-			SetChannelSubject(channelSubject).
-			SetMetadata(channelMetadata).
-			Save(ctx); err != nil {
+			SetMetadata(channelMetadata)
+		if legacyChannelSubject != "" {
+			channelCreate = service.ApplyAuthChannelSubjectCreate(channelCreate, providerType, legacyChannelSubject)
+		} else {
+			channelCreate = service.ApplyAuthChannelSubjectOnlyHash(channelCreate, channelSubjectHash, channelSubjectPrefix)
+		}
+		if _, err := channelCreate.Save(ctx); err != nil {
 			return nil, err
 		}
 		return identity, nil
@@ -1232,7 +1368,7 @@ func applyPendingOAuthBindingTx(
 		metadata["avatar_url"] = adoptedAvatarURL
 	}
 
-	updateIdentity := tx.Client().AuthIdentity.UpdateOneID(identity.ID).SetMetadata(metadata)
+	updateIdentity := tx.Client().AuthIdentity.UpdateOneID(identity.ID).SetMetadata(service.SanitizeAuthIdentityMetadata(metadata))
 	if issuer := oauthIdentityIssuer(session); issuer != nil {
 		updateIdentity = updateIdentity.SetIssuer(strings.TrimSpace(*issuer))
 	}
@@ -1301,18 +1437,45 @@ func consumePendingOAuthBrowserSessionTx(
 		return service.ErrPendingAuthBrowserMismatch
 	}
 
-	if _, err := tx.Client().PendingAuthSession.UpdateOneID(storedSession.ID).
+	sanitizedFlowState := sanitizePendingOAuthLocalFlowStateOnConsume(storedSession.LocalFlowState)
+	affected, err := tx.Client().PendingAuthSession.Update().
+		Where(
+			pendingauthsession.IDEQ(storedSession.ID),
+			pendingauthsession.ConsumedAtIsNil(),
+		).
 		SetConsumedAt(now).
+		SetLocalFlowState(sanitizedFlowState).
 		SetCompletionCodeHash("").
 		ClearCompletionCodeExpiresAt().
-		Save(ctx); err != nil {
+		Save(ctx)
+	if err != nil {
 		return err
+	}
+	if affected == 0 {
+		return service.ErrPendingAuthSessionConsumed
 	}
 
 	return nil
 }
 
-func applyPendingOAuthAdoptionAndConsumeSession(
+func sanitizePendingOAuthLocalFlowStateOnConsume(localFlowState map[string]any) map[string]any {
+	sanitized := cloneOAuthMetadata(localFlowState)
+	if len(sanitized) == 0 {
+		return sanitized
+	}
+	completion, ok := sanitized[oauthCompletionResponseKey].(map[string]any)
+	if !ok {
+		return sanitized
+	}
+	cleaned := cloneOAuthMetadata(completion)
+	for _, key := range []string{"access_token", "refresh_token", "expires_in", "token_type"} {
+		delete(cleaned, key)
+	}
+	sanitized[oauthCompletionResponseKey] = cleaned
+	return sanitized
+}
+
+func applyPendingOAuthBindingAndConsumeSession(
 	ctx context.Context,
 	client *dbent.Client,
 	authService *service.AuthService,
@@ -1320,6 +1483,8 @@ func applyPendingOAuthAdoptionAndConsumeSession(
 	session *dbent.PendingAuthSession,
 	decision *dbent.IdentityAdoptionDecision,
 	userID int64,
+	forceBind bool,
+	applyFirstBindDefaults bool,
 ) error {
 	if client == nil {
 		return infraerrors.ServiceUnavailable("PENDING_AUTH_NOT_READY", "pending auth service is not ready")
@@ -1335,13 +1500,28 @@ func applyPendingOAuthAdoptionAndConsumeSession(
 	defer func() { _ = tx.Rollback() }()
 
 	txCtx := dbent.NewTxContext(ctx, tx)
-	if err := applyPendingOAuthAdoption(txCtx, client, authService, userService, session, decision, &userID); err != nil {
-		return err
-	}
+	// 先在事务内用 WHERE consumed_at IS NULL 原子占坑消费，再执行绑定与首次赠额，
+	// 防止并发完成请求双重落库或重复触发首次绑定默认配置。
 	if err := consumePendingOAuthBrowserSessionTx(txCtx, tx, session); err != nil {
 		return err
 	}
+	if err := applyPendingOAuthBindingTx(txCtx, tx, authService, userService, session, decision, &userID, forceBind, applyFirstBindDefaults); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+func applyPendingOAuthAdoptionAndConsumeSession(
+	ctx context.Context,
+	client *dbent.Client,
+	authService *service.AuthService,
+	userService *service.UserService,
+	session *dbent.PendingAuthSession,
+	decision *dbent.IdentityAdoptionDecision,
+	userID int64,
+) error {
+	applyFirstBindDefaults := session != nil && strings.EqualFold(strings.TrimSpace(session.Intent), oauthIntentBindCurrentUser)
+	return applyPendingOAuthBindingAndConsumeSession(ctx, client, authService, userService, session, decision, userID, false, applyFirstBindDefaults)
 }
 
 func applyPendingOAuthAdoption(
@@ -1401,15 +1581,18 @@ func pendingOAuthIdentityExistsForUser(
 
 	providerType := strings.TrimSpace(session.ProviderType)
 	providerKey := strings.TrimSpace(session.ProviderKey)
-	providerSubject := strings.TrimSpace(session.ProviderSubject)
-	if providerType == "" || providerSubject == "" {
+	providerSubjectHash, providerSubjectPlaintext := func() (string, string) {
+		_, hashValue, plaintext := pendingSessionProviderSubject(session)
+		return hashValue, plaintext
+	}()
+	if providerType == "" || (providerSubjectHash == "" && providerSubjectPlaintext == "") {
 		return false, nil
 	}
 
 	query := client.AuthIdentity.Query().
 		Where(
 			authidentity.ProviderTypeEQ(providerType),
-			authidentity.ProviderSubjectEQ(providerSubject),
+			service.AuthIdentitySubjectHashLookupPredicate(providerType, providerSubjectHash, providerSubjectPlaintext),
 			authidentity.UserIDEQ(userID),
 		)
 	if strings.EqualFold(providerType, "wechat") {
@@ -1445,7 +1628,7 @@ func (h *AuthHandler) shouldSkipPendingOAuthAdoptionPrompt(
 }
 
 func readPendingOAuthBrowserSession(c *gin.Context, h *AuthHandler) (*service.AuthPendingIdentityService, *dbent.PendingAuthSession, func(), error) {
-	secureCookie := isRequestHTTPS(c)
+	secureCookie := h.isRequestHTTPS(c)
 	clearCookies := func() {
 		clearOAuthPendingSessionCookie(c, secureCookie)
 		clearOAuthPendingBrowserCookie(c, secureCookie)
@@ -1498,36 +1681,73 @@ func (h *AuthHandler) consumePendingOAuthSessionOnLogout(c *gin.Context) {
 	_, _ = svc.ConsumeBrowserSession(c.Request.Context(), sessionToken, browserSessionKey)
 }
 
-func clearOAuthLogoutCookies(c *gin.Context) {
-	secureCookie := isRequestHTTPS(c)
+func clearOAuthLogoutCookies(c *gin.Context, secureCookie bool) {
+	present := presentRequestCookieNames(c)
+	if len(present) == 0 {
+		return
+	}
+	hasCookie := func(name string) bool {
+		_, ok := present[name]
+		return ok
+	}
 
-	clearOAuthPendingSessionCookie(c, secureCookie)
-	clearOAuthPendingBrowserCookie(c, secureCookie)
-	clearOAuthBindAccessTokenCookie(c, secureCookie)
+	if hasCookie(oauthPendingSessionCookieName) {
+		clearOAuthPendingSessionCookie(c, secureCookie)
+	}
+	if hasCookie(oauthPendingBrowserCookieName) {
+		clearOAuthPendingBrowserCookie(c, secureCookie)
+	}
+	if hasCookie(oauthBindAccessTokenCookieName) {
+		clearOAuthBindAccessTokenCookie(c, secureCookie)
+	}
 
-	clearCookie(c, linuxDoOAuthStateCookieName, secureCookie)
-	clearCookie(c, linuxDoOAuthVerifierCookie, secureCookie)
-	clearCookie(c, linuxDoOAuthRedirectCookie, secureCookie)
-	clearCookie(c, linuxDoOAuthIntentCookieName, secureCookie)
-	clearCookie(c, linuxDoOAuthBindUserCookieName, secureCookie)
+	for _, name := range []string{
+		linuxDoOAuthStateCookieName,
+		linuxDoOAuthVerifierCookie,
+		linuxDoOAuthRedirectCookie,
+		linuxDoOAuthIntentCookieName,
+		linuxDoOAuthBindUserCookieName,
+	} {
+		if hasCookie(name) {
+			clearCookie(c, name, secureCookie)
+		}
+	}
 
-	oidcClearCookie(c, oidcOAuthStateCookieName, secureCookie)
-	oidcClearCookie(c, oidcOAuthVerifierCookie, secureCookie)
-	oidcClearCookie(c, oidcOAuthRedirectCookie, secureCookie)
-	oidcClearCookie(c, oidcOAuthNonceCookie, secureCookie)
-	oidcClearCookie(c, oidcOAuthIntentCookieName, secureCookie)
-	oidcClearCookie(c, oidcOAuthBindUserCookieName, secureCookie)
+	for _, name := range []string{
+		oidcOAuthStateCookieName,
+		oidcOAuthVerifierCookie,
+		oidcOAuthRedirectCookie,
+		oidcOAuthNonceCookie,
+		oidcOAuthIntentCookieName,
+		oidcOAuthBindUserCookieName,
+	} {
+		if hasCookie(name) {
+			oidcClearCookie(c, name, secureCookie)
+		}
+	}
 
-	wechatClearCookie(c, wechatOAuthStateCookieName, secureCookie)
-	wechatClearCookie(c, wechatOAuthRedirectCookieName, secureCookie)
-	wechatClearCookie(c, wechatOAuthIntentCookieName, secureCookie)
-	wechatClearCookie(c, wechatOAuthModeCookieName, secureCookie)
-	wechatClearCookie(c, wechatOAuthBindUserCookieName, secureCookie)
+	for _, name := range []string{
+		wechatOAuthStateCookieName,
+		wechatOAuthRedirectCookieName,
+		wechatOAuthIntentCookieName,
+		wechatOAuthModeCookieName,
+		wechatOAuthBindUserCookieName,
+	} {
+		if hasCookie(name) {
+			wechatClearCookie(c, name, secureCookie)
+		}
+	}
 
-	wechatPaymentClearCookie(c, wechatPaymentOAuthStateName, secureCookie)
-	wechatPaymentClearCookie(c, wechatPaymentOAuthRedirect, secureCookie)
-	wechatPaymentClearCookie(c, wechatPaymentOAuthContextName, secureCookie)
-	wechatPaymentClearCookie(c, wechatPaymentOAuthScope, secureCookie)
+	for _, name := range []string{
+		wechatPaymentOAuthStateName,
+		wechatPaymentOAuthRedirect,
+		wechatPaymentOAuthContextName,
+		wechatPaymentOAuthScope,
+	} {
+		if hasCookie(name) {
+			wechatPaymentClearCookie(c, name, secureCookie)
+		}
+	}
 }
 
 func buildPendingOAuthSessionStatusPayload(session *dbent.PendingAuthSession) gin.H {
@@ -1611,13 +1831,66 @@ func (h *AuthHandler) transitionPendingOAuthAccountToChoiceState(
 	return session, nil
 }
 
-func writeOAuthTokenPairResponse(c *gin.Context, tokenPair *service.TokenPair) {
-	c.JSON(http.StatusOK, gin.H{
-		"access_token":  tokenPair.AccessToken,
-		"refresh_token": tokenPair.RefreshToken,
-		"expires_in":    tokenPair.ExpiresIn,
-		"token_type":    "Bearer",
-	})
+func pendingSessionInt64Value(values map[string]any, key string) (int64, bool) {
+	if len(values) == 0 {
+		return 0, false
+	}
+	raw, ok := values[key]
+	if !ok || raw == nil {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	case float64:
+		return int64(v), true
+	case json.Number:
+		if parsed, err := v.Int64(); err == nil {
+			return parsed, true
+		}
+	case string:
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			return parsed, true
+		}
+	}
+	return 0, false
+}
+
+func pendingOAuthRequiresBindAfter2FA(session *dbent.PendingAuthSession) bool {
+	if session == nil || len(session.LocalFlowState) == 0 {
+		return false
+	}
+	v, ok := session.LocalFlowState[oauthPendingBindAfter2FAStateKey].(bool)
+	return ok && v
+}
+
+func (h *AuthHandler) checkBindLoginRateLimit(c *gin.Context, email string) bool {
+	if h == nil || h.bindLoginLimiter == nil {
+		return true
+	}
+	clientIP := ip.GetClientIP(c)
+	normalizedEmail := strings.ToLower(strings.TrimSpace(email))
+	emailDigest := sha256.Sum256([]byte(normalizedEmail))
+	key := "oauth-bind-login:ip-email:" + clientIP + ":" + hex.EncodeToString(emailDigest[:8])
+	allowed, retryAfter, err := h.bindLoginLimiter(c.Request.Context(), key, 10, time.Minute)
+	if err != nil {
+		response.ErrorFrom(c, infraerrors.ServiceUnavailable("RATE_LIMIT_UNAVAILABLE", "rate limit service unavailable"))
+		return false
+	}
+	if !allowed {
+		if retryAfter > 0 {
+			sec := int(retryAfter.Seconds())
+			if sec < 1 {
+				sec = 1
+			}
+			c.Header("Retry-After", strconv.Itoa(sec))
+		}
+		response.ErrorFrom(c, infraerrors.TooManyRequests("RATE_LIMIT_EXCEEDED", "Too many requests. Please try again later."))
+		return false
+	}
+	return true
 }
 
 func (h *AuthHandler) bindPendingOAuthLogin(c *gin.Context, provider string) {
@@ -1634,6 +1907,18 @@ func (h *AuthHandler) bindPendingOAuthLogin(c *gin.Context, provider string) {
 	}
 	if strings.TrimSpace(provider) != "" && !strings.EqualFold(strings.TrimSpace(session.ProviderType), provider) {
 		response.BadRequest(c, "Pending oauth session provider mismatch")
+		return
+	}
+	markAuthAuditProvider(c, pendingOAuthAuditProvider(provider, session.ProviderType))
+	markAuthAuditEmail(c, req.Email)
+
+	if !h.checkBindLoginRateLimit(c, req.Email) {
+		return
+	}
+
+	proof := captchaProof(req.TurnstileToken, req.TencentCaptchaTicket, req.TencentCaptchaRandstr)
+	if err := h.authService.VerifyCaptcha(c.Request.Context(), proof, ip.GetClientIP(c)); err != nil {
+		response.ErrorFrom(c, err)
 		return
 	}
 
@@ -1656,46 +1941,70 @@ func (h *AuthHandler) bindPendingOAuthLogin(c *gin.Context, provider string) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	if h.totpService != nil && h.settingSvc.IsTotpEnabled(c.Request.Context()) && user.TotpEnabled {
-		tempToken, err := h.totpService.CreatePendingOAuthBindLoginSession(
+	// 绑定已有账户登录同样必须与密码登录同口径（TOTP / Passkey / 双因子），
+	// 缺失依赖或策略读取失败一律 fail-closed（503），不能静默跳过二次验证。
+	if h.totpService == nil || h.settingSvc == nil {
+		response.ErrorFrom(c, service.ErrTwoFactorPolicyUnavailable)
+		return
+	}
+	factors, err := h.totpService.LoginRequiredFactors(c.Request.Context(), user)
+	if err != nil {
+		response.ErrorFrom(c, service.ErrTwoFactorPolicyUnavailable)
+		return
+	}
+	if len(factors) > 0 {
+		tempToken, err := h.totpService.CreateLoginSessionForFactors(
 			c.Request.Context(),
 			user.ID,
 			user.Email,
-			session.SessionToken,
-			session.BrowserSessionKey,
+			factors,
+			nil,
+			&service.PendingOAuthBindLoginSession{
+				PendingSessionToken: session.SessionToken,
+				BrowserSessionKey:   session.BrowserSessionKey,
+			},
 		)
 		if err != nil {
 			response.InternalError(c, "Failed to create 2FA session")
 			return
 		}
-		response.Success(c, TotpLoginResponse{
-			Requires2FA:     true,
-			TempToken:       tempToken,
-			UserEmailMasked: service.MaskEmail(user.Email),
-		})
+		if factors[0] == service.FactorPasskey && h.passkeys == nil {
+			_ = h.totpService.DeleteLoginSession(c.Request.Context(), tempToken)
+			response.ErrorFrom(c, service.ErrTwoFactorPasskeyUnavailable)
+			return
+		}
+		if subsiteTenant := h.pendingOAuthSubsiteTenant(c.Request.Context(), session); subsiteTenant != nil && subsiteTenant.IsActive() {
+			h.attachTotpLoginSubsiteHandoff(c.Request.Context(), tempToken, subsiteTenant, session.RedirectTo, session.ProviderType)
+		}
+		// 审计：OAuth 绑定登录被 2FA 拦下（挑战下发，未签发会话）。
+		markAuthAuditChallenge(c, user.ID, user.Email)
+		h.respondLoginFactorChallenge(c, tempToken, user, user.Email, factors, nil, factors)
 		return
 	}
-	if err := applyPendingOAuthBinding(c.Request.Context(), h.entClient(), h.authService, h.userService, session, decision, &user.ID, true, true); err != nil {
+	if err := applyPendingOAuthBindingAndConsumeSession(c.Request.Context(), h.entClient(), h.authService, h.userService, session, decision, user.ID, true, true); err != nil {
+		if errors.Is(err, service.ErrPendingAuthSessionConsumed) ||
+			errors.Is(err, service.ErrPendingAuthSessionExpired) ||
+			errors.Is(err, service.ErrPendingAuthSessionNotFound) {
+			clearCookies()
+		}
 		respondPendingOAuthBindingApplyError(c, err)
 		return
 	}
+	_ = pendingSvc
 
+	markAuthAuditSuccess(c, user.ID, user.Email)
 	h.authService.RecordSuccessfulLogin(c.Request.Context(), user.ID)
 	// bindPendingOAuthLogin = 绑定已有账户登录，不动 users.username（用户已有自己的名字）
 	h.maybeSyncDingTalkAfterLogin(c.Request.Context(), session, user.ID)
 	tokenPair, err := h.authService.GenerateTokenPair(c.Request.Context(), user, "")
 	if err != nil {
-		response.InternalError(c, "Failed to generate token pair")
-		return
-	}
-	if _, err := pendingSvc.ConsumeBrowserSession(c.Request.Context(), session.SessionToken, session.BrowserSessionKey); err != nil {
 		clearCookies()
-		response.ErrorFrom(c, err)
+		response.InternalError(c, "Failed to generate token pair")
 		return
 	}
 
 	clearCookies()
-	writeOAuthTokenPairResponse(c, tokenPair)
+	h.writeOAuthTokenPairWithSubsiteHandoff(c, session, user, strings.TrimSpace(session.ProviderType), tokenPair)
 }
 
 func respondPendingOAuthBindingApplyError(c *gin.Context, err error) {
@@ -1726,6 +2035,7 @@ func (h *AuthHandler) createPendingOAuthAccount(c *gin.Context, provider string)
 		response.BadRequest(c, "Pending oauth session provider mismatch")
 		return
 	}
+	markAuthAuditProvider(c, pendingOAuthAuditProvider(provider, session.ProviderType))
 
 	client := h.entClient()
 	if client == nil {
@@ -1734,6 +2044,7 @@ func (h *AuthHandler) createPendingOAuthAccount(c *gin.Context, provider string)
 	}
 
 	email := strings.TrimSpace(strings.ToLower(req.Email))
+	markAuthAuditEmail(c, email)
 	existingUser, err := findUserByNormalizedEmail(c.Request.Context(), client, email)
 	if err != nil {
 		switch {
@@ -1766,8 +2077,9 @@ func (h *AuthHandler) createPendingOAuthAccount(c *gin.Context, provider string)
 		return
 	}
 
+	regCtx := h.applyPendingOAuthSubsiteContext(c.Request.Context(), session)
 	tokenPair, user, err := h.authService.RegisterOAuthEmailAccount(
-		c.Request.Context(),
+		regCtx,
 		email,
 		req.Password,
 		strings.TrimSpace(req.VerifyCode),
@@ -1821,7 +2133,7 @@ func (h *AuthHandler) createPendingOAuthAccount(c *gin.Context, provider string)
 		return
 	}
 
-	tx, err := client.Tx(c.Request.Context())
+	tx, err := client.Tx(regCtx)
 	if err != nil {
 		if rollbackCreatedUser(err) {
 			return
@@ -1830,7 +2142,7 @@ func (h *AuthHandler) createPendingOAuthAccount(c *gin.Context, provider string)
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	txCtx := dbent.NewTxContext(c.Request.Context(), tx)
+	txCtx := dbent.NewTxContext(regCtx, tx)
 
 	if err := applyPendingOAuthBinding(txCtx, client, h.authService, h.userService, session, decision, &user.ID, true, false); err != nil {
 		_ = tx.Rollback()
@@ -1886,17 +2198,18 @@ func (h *AuthHandler) createPendingOAuthAccount(c *gin.Context, provider string)
 	}
 
 	h.authService.ApplyOAuthSignupPromoCode(c.Request.Context(), user.ID, pendingOAuthPromoCode(session))
+	markAuthAuditSuccess(c, user.ID, user.Email)
 	h.authService.RecordSuccessfulLogin(c.Request.Context(), user.ID)
 	// createPendingOAuthAccount = 注册新账户，需要把钉钉昵称同步到 users.username 作为初始值
 	h.maybeSyncDingTalkAfterRegistration(c.Request.Context(), session, user.ID)
 	clearCookies()
-	writeOAuthTokenPairResponse(c, tokenPair)
+	h.writeOAuthTokenPairWithSubsiteHandoff(c, session, user, strings.TrimSpace(session.ProviderType), tokenPair)
 }
 
 // ExchangePendingOAuthCompletion redeems a pending OAuth browser session into a frontend-safe payload.
 // POST /api/v1/auth/oauth/pending/exchange
 func (h *AuthHandler) ExchangePendingOAuthCompletion(c *gin.Context) {
-	secureCookie := isRequestHTTPS(c)
+	secureCookie := h.isRequestHTTPS(c)
 	clearCookies := func() {
 		clearOAuthPendingSessionCookie(c, secureCookie)
 		clearOAuthPendingBrowserCookie(c, secureCookie)
@@ -1933,6 +2246,9 @@ func (h *AuthHandler) ExchangePendingOAuthCompletion(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	// 审计：pending 兑换无法从路径判断渠道，用 session 里的真实 provider 回填。
+	markAuthAuditProvider(c, pendingOAuthAuditProvider("", session.ProviderType))
+	markAuthAuditEmail(c, session.ResolvedEmail)
 
 	payload, ok := readCompletionResponse(session.LocalFlowState)
 	if !ok {
@@ -1967,6 +2283,89 @@ func (h *AuthHandler) ExchangePendingOAuthCompletion(c *gin.Context) {
 			response.ErrorFrom(c, err)
 			return
 		}
+		// 身份已绑定就直接签会话的路径同样不能绕过登录二次验证
+		// （GitHub / Google / LinuxDo / 钉钉 / 微信 / OIDC 等第三方登录共用此兑换接口），
+		// 统一走 LoginRequiredFactors（覆盖 TOTP / Passkey / 双因子），缺失依赖或读取失败 fail-closed。
+		if h.totpService == nil || h.settingSvc == nil {
+			clearCookies()
+			response.ErrorFrom(c, infraerrors.ServiceUnavailable("TWO_FACTOR_UNAVAILABLE", "two-factor verification is unavailable"))
+			return
+		}
+		factors, factorErr := h.totpService.LoginRequiredFactors(c.Request.Context(), loginUser)
+		if factorErr != nil {
+			clearCookies()
+			response.ErrorFrom(c, infraerrors.ServiceUnavailable("TWO_FACTOR_UNAVAILABLE", "two-factor verification is unavailable"))
+			return
+		}
+		if len(factors) > 0 {
+			var pendingBind *service.PendingOAuthBindLoginSession
+			if pendingOAuthRequiresBindAfter2FA(session) {
+				pendingBind = &service.PendingOAuthBindLoginSession{
+					PendingSessionToken: session.SessionToken,
+					BrowserSessionKey:   session.BrowserSessionKey,
+				}
+			}
+			tempToken, err := h.totpService.CreateLoginSessionForFactors(
+				c.Request.Context(),
+				loginUser.ID,
+				loginUser.Email,
+				factors,
+				nil,
+				pendingBind,
+			)
+			if err != nil {
+				clearCookies()
+				response.ErrorFrom(c, infraerrors.InternalServer("TWO_FACTOR_SESSION_FAILED", "failed to create two-factor session"))
+				return
+			}
+			if subsiteTenant := h.pendingOAuthSubsiteTenant(c.Request.Context(), session); subsiteTenant != nil && subsiteTenant.IsActive() {
+				h.attachTotpLoginSubsiteHandoff(c.Request.Context(), tempToken, subsiteTenant, session.RedirectTo, session.ProviderType)
+			}
+			next := factors[0]
+			if next == service.FactorPasskey {
+				if h.passkeys == nil {
+					_ = h.totpService.DeleteLoginSession(c.Request.Context(), tempToken)
+					clearCookies()
+					response.ErrorFrom(c, service.ErrTwoFactorPasskeyUnavailable)
+					return
+				}
+				assertion, passkeySessionToken, pkErr := h.passkeys.BeginLoginForUser(
+					c.Request.Context(), loginUser.ID, service.PasskeySessionKindLogin2FA)
+				if pkErr != nil {
+					_ = h.totpService.DeleteLoginSession(c.Request.Context(), tempToken)
+					clearCookies()
+					response.ErrorFrom(c, pkErr)
+					return
+				}
+				payload["passkey_session_token"] = passkeySessionToken
+				payload["passkey_options"] = assertion
+			}
+			// 仅对已绑定的身份立即消费 pending 会话；未绑定身份（pending_bind_after_2fa）
+			// 保持 pending 会话未消费，留待全部 2FA 因子通过后由 finalizePendingOAuthBindOn2FAComplete 原子落库并消费。
+			if pendingBind == nil {
+				if _, err := svc.ConsumeBrowserSession(c.Request.Context(), sessionToken, browserSessionKey); err != nil {
+					_ = h.totpService.DeleteLoginSession(c.Request.Context(), tempToken)
+					clearCookies()
+					response.ErrorFrom(c, err)
+					return
+				}
+			}
+			payload["requires_2fa"] = true
+			payload["temp_token"] = tempToken
+			payload["user_email_masked"] = service.MaskEmail(loginUser.Email)
+			payload["required_factors"] = service.FactorStrings(factors)
+			payload["passed_factors"] = []string{}
+			payload["next_factor"] = next.String()
+			servermiddleware.SetAuditExtra(c, map[string]any{
+				"two_factor_required_factors": strings.Join(service.FactorStrings(factors), ","),
+				"two_factor_next_factor":      next.String(),
+			})
+			// 审计：2FA 挑战下发（第三方登录不能绕过二次验证）。
+			markAuthAuditChallenge(c, loginUser.ID, loginUser.Email)
+			clearCookies()
+			response.Success(c, payload)
+			return
+		}
 	}
 	skipAdoptionPrompt, err := h.shouldSkipPendingOAuthAdoptionPrompt(c.Request.Context(), session, payload)
 	if err != nil {
@@ -1987,14 +2386,17 @@ func (h *AuthHandler) ExchangePendingOAuthCompletion(c *gin.Context) {
 			}
 			_ = decision
 		}
+		markAuthAuditPending(c, "invitation_required")
 		response.Success(c, payload)
 		return
 	}
 	if pendingSessionRequiresEmailCompletion(payload) {
+		markAuthAuditPending(c, "email_completion")
 		response.Success(c, payload)
 		return
 	}
 	if pendingSessionRequiresBindLogin(payload) {
+		markAuthAuditPending(c, "bind_login_required")
 		response.Success(c, payload)
 		return
 	}
@@ -2010,12 +2412,55 @@ func (h *AuthHandler) ExchangePendingOAuthCompletion(c *gin.Context) {
 	//   2. intent == bind_current_user —— 已登录用户主动发起绑定（绑定目标来自登录态 cookie）。
 	// 其余状态一律只返回 payload，不绑定、不消费 session。
 	if !canIssueTokenPair && !strings.EqualFold(strings.TrimSpace(session.Intent), oauthIntentBindCurrentUser) {
+		markAuthAuditPending(c, "choice_required")
 		response.Success(c, payload)
 		return
+	}
+	// 主动绑定（bind_current_user）在最终落库绑定前必须复核目标用户的登录态是否已被吊销
+	// （含 revoke-all-sessions / 改密 / 停用 / 后台模式），防止在途绑定流程逃逸吊销。
+	if strings.EqualFold(strings.TrimSpace(session.Intent), oauthIntentBindCurrentUser) {
+		if session.TargetUserID == nil || *session.TargetUserID <= 0 || h.userService == nil || h.authService == nil {
+			clearCookies()
+			response.ErrorFrom(c, infraerrors.Unauthorized("UNAUTHORIZED", "authentication required"))
+			return
+		}
+		bindUser, bindErr := h.userService.GetByID(c.Request.Context(), *session.TargetUserID)
+		if bindErr != nil {
+			clearCookies()
+			response.ErrorFrom(c, bindErr)
+			return
+		}
+		if err := ensureLoginUserActive(bindUser); err != nil {
+			clearCookies()
+			response.ErrorFrom(c, err)
+			return
+		}
+		if err := h.ensureBackendModeAllowsUser(c.Request.Context(), bindUser); err != nil {
+			clearCookies()
+			response.ErrorFrom(c, err)
+			return
+		}
+		if recordedVersion, hasVer := pendingSessionInt64Value(session.LocalFlowState, oauthBindTokenVersionStateKey); hasVer && recordedVersion != bindUser.TokenVersion {
+			_, _ = svc.ConsumeBrowserSession(c.Request.Context(), sessionToken, browserSessionKey)
+			clearCookies()
+			response.ErrorFrom(c, infraerrors.Unauthorized("TOKEN_REVOKED", "Token has been revoked"))
+			return
+		}
+		bindIssuedAt := session.CreatedAt
+		if recordedIAT, hasIAT := pendingSessionInt64Value(session.LocalFlowState, oauthBindTokenIssuedAtStateKey); hasIAT && recordedIAT > 0 {
+			bindIssuedAt = time.Unix(recordedIAT, 0).UTC()
+		}
+		if h.authService.IsAccessTokenRevoked(c.Request.Context(), bindUser.ID, bindIssuedAt) {
+			_, _ = svc.ConsumeBrowserSession(c.Request.Context(), sessionToken, browserSessionKey)
+			clearCookies()
+			response.ErrorFrom(c, infraerrors.Unauthorized("TOKEN_REVOKED", "Token has been revoked"))
+			return
+		}
 	}
 	if !adoptionDecision.hasDecision() {
 		adoptionRequired, _ := payload["adoption_required"].(bool)
 		if adoptionRequired {
+			markAuthAuditPending(c, "adoption_required")
 			response.Success(c, payload)
 			return
 		}
@@ -2036,15 +2481,44 @@ func (h *AuthHandler) ExchangePendingOAuthCompletion(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	if err := applyPendingOAuthAdoption(c.Request.Context(), h.entClient(), h.authService, h.userService, session, decision, session.TargetUserID); err != nil {
-		response.ErrorFrom(c, infraerrors.InternalServer("PENDING_AUTH_ADOPTION_APPLY_FAILED", "failed to apply oauth profile adoption").WithCause(err))
-		return
+	targetUserID := int64(0)
+	if session.TargetUserID != nil && *session.TargetUserID > 0 {
+		targetUserID = *session.TargetUserID
 	}
-
-	if _, err := svc.ConsumeBrowserSession(c.Request.Context(), sessionToken, browserSessionKey); err != nil {
-		clearCookies()
-		response.ErrorFrom(c, err)
-		return
+	forceBind := pendingOAuthRequiresBindAfter2FA(session)
+	applyFirstBindDefaults := strings.EqualFold(strings.TrimSpace(session.Intent), oauthIntentBindCurrentUser) || forceBind
+	if targetUserID > 0 {
+		if err := applyPendingOAuthBindingAndConsumeSession(
+			c.Request.Context(),
+			h.entClient(),
+			h.authService,
+			h.userService,
+			session,
+			decision,
+			targetUserID,
+			forceBind,
+			applyFirstBindDefaults,
+		); err != nil {
+			if errors.Is(err, service.ErrPendingAuthSessionConsumed) ||
+				errors.Is(err, service.ErrPendingAuthSessionExpired) ||
+				errors.Is(err, service.ErrPendingAuthSessionNotFound) {
+				clearCookies()
+				response.ErrorFrom(c, err)
+				return
+			}
+			response.ErrorFrom(c, infraerrors.InternalServer("PENDING_AUTH_ADOPTION_APPLY_FAILED", "failed to apply oauth profile adoption").WithCause(err))
+			return
+		}
+	} else {
+		if err := applyPendingOAuthAdoption(c.Request.Context(), h.entClient(), h.authService, h.userService, session, decision, session.TargetUserID); err != nil {
+			response.ErrorFrom(c, infraerrors.InternalServer("PENDING_AUTH_ADOPTION_APPLY_FAILED", "failed to apply oauth profile adoption").WithCause(err))
+			return
+		}
+		if _, err := svc.ConsumeBrowserSession(c.Request.Context(), sessionToken, browserSessionKey); err != nil {
+			clearCookies()
+			response.ErrorFrom(c, err)
+			return
+		}
 	}
 
 	if canIssueTokenPair {
@@ -2059,6 +2533,10 @@ func (h *AuthHandler) ExchangePendingOAuthCompletion(c *gin.Context) {
 		payload["refresh_token"] = tokenPair.RefreshToken
 		payload["expires_in"] = tokenPair.ExpiresIn
 		payload["token_type"] = "Bearer"
+		markAuthAuditSuccess(c, loginUser.ID, loginUser.Email)
+		h.attachSubsiteHandoffToPayload(c.Request.Context(), session, loginUser.ID, session.RedirectTo, session.ProviderType, payload)
+	} else {
+		markAuthAuditPending(c, "binding_applied")
 	}
 
 	clearCookies()

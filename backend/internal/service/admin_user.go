@@ -122,6 +122,12 @@ func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInpu
 	if err := validateUserSchedulingLimits(&input.Concurrency, &input.RPMLimit); err != nil {
 		return nil, err
 	}
+	// 建号不允许直接写余额：余额变更必须走 UpdateUserBalance（step-up + 余额流水），
+	// 否则一个可绕过 step-up 的建号接口就能凭空增加可用余额且不留任何流水。
+	// 显式 0 仍允许（用于覆盖系统默认初始余额），不产生金额。
+	if input.Balance != nil && *input.Balance != 0 {
+		return nil, infraerrors.BadRequest("INVALID_INPUT", "建号不写余额，请用余额调整接口")
+	}
 	balance := 0.0
 	if input.Balance != nil {
 		balance = *input.Balance
@@ -135,7 +141,10 @@ func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInpu
 		return nil, err
 	}
 
-	username := strings.TrimSpace(input.Username)
+	username, err := sanitizeUsernameInput(input.Username, "")
+	if err != nil {
+		return nil, err
+	}
 	if username != "" {
 		if err := ValidateUsername(username); err != nil {
 			return nil, err
@@ -253,8 +262,11 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	}
 
 	if input.Username != nil {
-		// 与用户侧同口径：管理员也不能写入标记字符或超长用户名。
-		username := strings.TrimSpace(*input.Username)
+		// 与用户侧同口径：管理员也不能写入标记字符或超长用户名，入库前先统一清洗。
+		username, err := sanitizeUsernameInput(*input.Username, user.Username)
+		if err != nil {
+			return nil, err
+		}
 		if username != "" {
 			if err := ValidateUsername(username); err != nil {
 				return nil, err
@@ -423,10 +435,9 @@ func (s *adminServiceImpl) DeleteUser(ctx context.Context, id int64) error {
 	}
 
 	if s.authCacheInvalidator != nil {
-		for _, key := range apiKeys {
-			if keyValue := strings.TrimSpace(key.Key); keyValue != "" {
-				s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, keyValue)
-			}
+		// 这里拿到的行已经没有明文，必须按 KeyHash 失效；随后再按用户兜底批量清。
+		for i := range apiKeys {
+			s.authCacheInvalidator.InvalidateAuthCacheForAPIKey(ctx, &apiKeys[i])
 		}
 		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, id)
 	}
@@ -579,6 +590,17 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 		return nil, err
 	}
 
+	// 管理员「加余额」视同充值：同一事务里先抵扣历史欠款，只有剩余部分进可用余额。
+	// set/subtract 不是充值，不触发抵扣。
+	var debtApplied float64
+	if operation == "add" && balance > 0 {
+		applied, clawbackErr := payDownUserDebt(txCtx, s.entClient, userID, balance, DebtClawbackSourceAdminAdjust, notes)
+		if clawbackErr != nil {
+			return nil, fmt.Errorf("collect user debt: %w", clawbackErr)
+		}
+		debtApplied = applied
+	}
+
 	// 余额调整必须走原子接口：先读后整行写回会把并发的计费扣款覆盖掉。
 	var (
 		change    BalanceChange
@@ -588,7 +610,12 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 	case "set":
 		change, adjustErr = s.userRepo.SetBalance(txCtx, userID, balance)
 	case "add":
-		change, adjustErr = s.userRepo.AdjustBalance(txCtx, userID, balance)
+		if credited := balance - debtApplied; credited == 0 {
+			// 全额抵扣欠款，余额不变；AdjustBalance(0) 在负余额用户上会误报，直接跳过。
+			change = BalanceChange{Old: user.Balance, New: user.Balance}
+		} else {
+			change, adjustErr = s.userRepo.AdjustBalance(txCtx, userID, credited)
+		}
 	case "subtract":
 		change, adjustErr = s.userRepo.AdjustBalance(txCtx, userID, -balance)
 	}
@@ -901,14 +928,17 @@ LIMIT $3`, userID, params.Offset(), params.Limit())
 		usedBy := userID
 		usedAt := createdAt
 		codes = append(codes, RedeemCode{
-			ID:        -id,
-			Code:      fmt.Sprintf("AFF-%d", id),
-			Type:      RedeemTypeAffiliateBalance,
-			Value:     amount,
-			Status:    StatusUsed,
-			UsedBy:    &usedBy,
-			UsedAt:    &usedAt,
-			CreatedAt: createdAt,
+			ID:   -id,
+			Code: fmt.Sprintf("AFF-%d", id),
+			// 合成展示行：AFF-<id> 不是卡密凭据，只是让「余额历史」有一列可读
+			// 标识，因此不参与掩码（掩码会把 AFF-123 变成 AFF-**** 反而更糊）。
+			SyntheticCode: true,
+			Type:          RedeemTypeAffiliateBalance,
+			Value:         amount,
+			Status:        StatusUsed,
+			UsedBy:        &usedBy,
+			UsedAt:        &usedAt,
+			CreatedAt:     createdAt,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -1021,7 +1051,7 @@ func (s *adminServiceImpl) BindUserAuthIdentity(ctx context.Context, userID int6
 		Where(
 			authidentity.ProviderTypeEQ(providerType),
 			authidentity.ProviderKeyIn(compatibleProviderKeys...),
-			authidentity.ProviderSubjectEQ(providerSubject),
+			AuthIdentitySubjectLookupPredicate(providerType, providerSubject),
 		).
 		All(ctx)
 	if err != nil {
@@ -1037,8 +1067,8 @@ func (s *adminServiceImpl) BindUserAuthIdentity(ctx context.Context, userID int6
 			SetUserID(userID).
 			SetProviderType(providerType).
 			SetProviderKey(canonicalProviderKey).
-			SetProviderSubject(providerSubject).
 			SetVerifiedAt(verifiedAt)
+		create = ApplyAuthIdentitySubjectCreate(create, providerType, providerSubject)
 		if issuer != nil {
 			create = create.SetIssuer(*issuer)
 		}
@@ -1073,7 +1103,7 @@ func (s *adminServiceImpl) BindUserAuthIdentity(ctx context.Context, userID int6
 				authidentitychannel.ProviderKeyIn(compatibleProviderKeys...),
 				authidentitychannel.ChannelEQ(channelInput.Channel),
 				authidentitychannel.ChannelAppIDEQ(channelInput.ChannelAppID),
-				authidentitychannel.ChannelSubjectEQ(channelInput.ChannelSubject),
+				AuthChannelSubjectLookupPredicate(providerType, channelInput.ChannelSubject),
 			).
 			WithIdentity().
 			All(ctx)
@@ -1090,8 +1120,8 @@ func (s *adminServiceImpl) BindUserAuthIdentity(ctx context.Context, userID int6
 				SetProviderType(providerType).
 				SetProviderKey(canonicalProviderKey).
 				SetChannel(channelInput.Channel).
-				SetChannelAppID(channelInput.ChannelAppID).
-				SetChannelSubject(channelInput.ChannelSubject)
+				SetChannelAppID(channelInput.ChannelAppID)
+			create = ApplyAuthChannelSubjectCreate(create, providerType, channelInput.ChannelSubject)
 			if channelInput.Metadata != nil {
 				create = create.SetMetadata(cloneAdminAuthIdentityMetadata(channelInput.Metadata))
 			}
@@ -1256,25 +1286,45 @@ func buildAdminBoundAuthIdentity(identity *dbent.AuthIdentity, channel *dbent.Au
 		return nil
 	}
 	result := &AdminBoundAuthIdentity{
-		UserID:          identity.UserID,
-		ProviderType:    strings.TrimSpace(identity.ProviderType),
-		ProviderKey:     strings.TrimSpace(identity.ProviderKey),
-		ProviderSubject: strings.TrimSpace(identity.ProviderSubject),
-		VerifiedAt:      identity.VerifiedAt,
-		Issuer:          identity.Issuer,
-		Metadata:        cloneAdminAuthIdentityMetadata(identity.Metadata),
-		CreatedAt:       identity.CreatedAt,
-		UpdatedAt:       identity.UpdatedAt,
+		UserID:                identity.UserID,
+		ProviderType:          strings.TrimSpace(identity.ProviderType),
+		ProviderKey:           strings.TrimSpace(identity.ProviderKey),
+		ProviderSubjectPrefix: strings.TrimSpace(derefString(identity.ProviderSubjectPrefix)),
+		VerifiedAt:            identity.VerifiedAt,
+		Issuer:                identity.Issuer,
+		Metadata:              cloneAdminAuthIdentityMetadata(identity.Metadata),
+		CreatedAt:             identity.CreatedAt,
+		UpdatedAt:             identity.UpdatedAt,
+	}
+	// 只回显掩码：优先用落库前缀；过渡期未回填的行用明文现算前缀后再脱敏，
+	// 完整 subject 永不出现在管理端响应里。
+	if result.ProviderSubjectPrefix != "" {
+		result.ProviderSubjectMasked = MaskAuthSubjectPrefix(result.ProviderSubjectPrefix)
+	} else if plaintext := AuthSubjectPlaintext(identity.ProviderSubject); plaintext != "" {
+		hashValue := HashAuthIdentitySubject(strings.TrimSpace(identity.ProviderType), plaintext)
+		result.ProviderSubjectPrefix = AuthSubjectPrefixFromHash(hashValue)
+		result.ProviderSubjectMasked = MaskAuthSubjectHash(hashValue)
+	} else {
+		result.ProviderSubjectMasked = MaskAuthSubjectPrefix("")
 	}
 	if channel != nil {
-		result.Channel = &AdminBoundAuthIdentityChannel{
-			Channel:        strings.TrimSpace(channel.Channel),
-			ChannelAppID:   strings.TrimSpace(channel.ChannelAppID),
-			ChannelSubject: strings.TrimSpace(channel.ChannelSubject),
-			Metadata:       cloneAdminAuthIdentityMetadata(channel.Metadata),
-			CreatedAt:      channel.CreatedAt,
-			UpdatedAt:      channel.UpdatedAt,
+		channelResult := &AdminBoundAuthIdentityChannel{
+			Channel:      strings.TrimSpace(channel.Channel),
+			ChannelAppID: strings.TrimSpace(channel.ChannelAppID),
+			Metadata:     cloneAdminAuthIdentityMetadata(channel.Metadata),
+			CreatedAt:    channel.CreatedAt,
+			UpdatedAt:    channel.UpdatedAt,
 		}
+		// channel_subject 同样已 keyed 哈希化：只回显前缀 + 掩码，完整值不出管理端。
+		channelResult.ChannelSubjectPrefix = strings.TrimSpace(derefString(channel.ChannelSubjectPrefix))
+		if channelResult.ChannelSubjectPrefix == "" {
+			if plaintext := AuthSubjectPlaintext(channel.ChannelSubject); plaintext != "" {
+				channelResult.ChannelSubjectPrefix = AuthSubjectPrefixFromHash(
+					HashAuthChannelSubject(strings.TrimSpace(channel.ProviderType), plaintext))
+			}
+		}
+		channelResult.ChannelSubjectMasked = MaskAuthSubjectPrefix(channelResult.ChannelSubjectPrefix)
+		result.Channel = channelResult
 	}
 	return result
 }
@@ -1286,7 +1336,8 @@ func cloneAdminAuthIdentityMetadata(input map[string]any) map[string]any {
 	if len(input) == 0 {
 		return map[string]any{}
 	}
-	data, err := json.Marshal(input)
+	// 管理端 DTO / 写库都只保留安全 metadata：subject 派生字段一律不落库、不回显。
+	data, err := json.Marshal(SanitizeAuthIdentityMetadata(input))
 	if err != nil {
 		out := make(map[string]any, len(input))
 		for key, value := range input {
@@ -1357,6 +1408,9 @@ func (s *adminServiceImpl) GenerateRedeemCodes(ctx context.Context, input *Gener
 			Status:    StatusUnused,
 			ExpiresAt: input.ExpiresAt,
 		}
+		// 哈希在这里就补齐，而不是留给仓储：生成回执要带 code_prefix，且
+		// 「库里只落哈希」这条不变量应当由服务层显式保证（仓储再兜一层）。
+		code.EnsureCodeHash()
 		// 订阅类型专用字段
 		if input.Type == RedeemTypeSubscription {
 			code.GroupID = input.GroupID

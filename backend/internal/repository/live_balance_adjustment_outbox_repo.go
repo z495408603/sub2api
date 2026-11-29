@@ -15,6 +15,8 @@ import (
 
 const liveBalanceOutboxClaimLockKey int64 = 0x535542324f555442
 
+const liveBalanceOutboxClaimPlannerSQL = `SET LOCAL enable_sort = off; SET LOCAL jit = off`
+
 type liveBalanceAdjustmentOutboxRepository struct {
 	db *sql.DB
 }
@@ -55,67 +57,20 @@ func (r *liveBalanceAdjustmentOutboxRepository) Claim(
 		return []service.LiveBalanceAdjustmentEvent{}, nil
 	}
 
-	rows, err := tx.QueryContext(ctx, `
-	WITH active_users AS (
-		SELECT h.user_id, first_event.id AS first_id, first_event.available_at, first_event.predecessor_id
-		FROM live_balance_adjustment_heads AS h
-		CROSS JOIN LATERAL (
-			SELECT o.id, o.predecessor_id, o.available_at, o.claimed_at
-			FROM live_balance_adjustment_outbox AS o
-			WHERE o.user_id = h.user_id AND o.delivered_at IS NULL
-			ORDER BY o.id
-			LIMIT 1
-		) AS first_event
-		WHERE first_event.available_at <= NOW()
-			AND (first_event.claimed_at IS NULL OR first_event.claimed_at < NOW() - ($3 * INTERVAL '1 second'))
-			AND (first_event.predecessor_id = 0 OR NOT EXISTS (
-				SELECT 1 FROM live_balance_adjustment_outbox AS predecessor
-				WHERE predecessor.id = first_event.predecessor_id AND predecessor.delivered_at IS NULL
-			))
-		ORDER BY first_event.available_at, first_event.id
-		LIMIT 8
-	), user_pages AS (
-		SELECT active.user_id, page.id, page.predecessor_id, page.available_at, page.claimed_at,
-			row_number() OVER (PARTITION BY active.user_id ORDER BY page.id) AS seq,
-			lag(page.id) OVER (PARTITION BY active.user_id ORDER BY page.id) AS previous_id
-		FROM active_users AS active
-		CROSS JOIN LATERAL (
-			-- Bound each selected chain page so a single large backlog cannot
-			-- materialize unbounded rows while the outer batch remains capped.
-			SELECT o.id, o.predecessor_id, o.available_at, o.claimed_at
-			FROM live_balance_adjustment_outbox AS o
-			WHERE o.user_id = active.user_id AND o.delivered_at IS NULL
-			ORDER BY o.id
-			LIMIT $4
-		) AS page
-	), ready_pages AS (
-		SELECT page.id, page.seq,
-			BOOL_AND(
-				(page.seq = 1 OR page.predecessor_id = page.previous_id)
-				AND page.available_at <= NOW()
-				AND (page.claimed_at IS NULL OR page.claimed_at < NOW() - ($3 * INTERVAL '1 second'))
-			) OVER (PARTITION BY page.user_id ORDER BY page.id ROWS UNBOUNDED PRECEDING) AS ready
-		FROM user_pages AS page
-	), candidates AS (
-		SELECT page.id FROM ready_pages AS page
-		WHERE page.ready
-		-- Round-robin across selected users, always retaining each user's prefix.
-		ORDER BY page.seq, page.id
-		LIMIT $2
-	), claimed AS (
-		SELECT o.id
-		FROM live_balance_adjustment_outbox AS o
-		JOIN candidates AS c ON c.id = o.id
-		FOR UPDATE OF o SKIP LOCKED
-	)
-		UPDATE live_balance_adjustment_outbox AS o
-		SET claimed_at = NOW(),
-			claimed_by = $1,
-			updated_at = NOW()
-	FROM claimed AS c
-		WHERE o.id = c.id
-		RETURNING o.id, o.user_id, o.predecessor_id, o.delta::text, o.attempts, o.created_at
-	`, workerID, limit, leaseSeconds, service.LiveBalanceOutboxPerUserMaxBatchSize)
+	// ponytail: transaction-local planner hint, not an index hint. When ANALYZE
+	// sees no pending rows, the loose index scan and LATERAL probes can
+	// otherwise fall back to scanning the entire pending index. Discourage
+	// their extra Sort so idx_live_balance_adjustment_outbox_user_order
+	// (user_id, id) WHERE delivered_at IS NULL wins; unavoidable outer sorts
+	// still run. Keep JIT off: their disabled-sort cost can trigger expensive
+	// compilation on PostgreSQL 15-17.
+	if _, err := tx.ExecContext(ctx, liveBalanceOutboxClaimPlannerSQL); err != nil {
+		rollback()
+		return nil, fmt.Errorf("configure live balance adjustment claim planner: %w", err)
+	}
+
+	rows, err := tx.QueryContext(ctx, liveBalanceOutboxClaimSQL,
+		workerID, limit, leaseSeconds, service.LiveBalanceOutboxPerUserMaxBatchSize)
 	if err != nil {
 		rollback()
 		return nil, err
@@ -169,6 +124,95 @@ func (r *liveBalanceAdjustmentOutboxRepository) Claim(
 	return events, nil
 }
 
+const liveBalanceOutboxClaimSQL = `
+	WITH RECURSIVE pending_users (user_id) AS (
+		-- Loose index scan over idx_live_balance_adjustment_outbox_user_order
+		-- (user_id, id) WHERE delivered_at IS NULL. When no rows are pending
+		-- this ends after one empty index lookup instead of probing every row
+		-- in live_balance_adjustment_heads; a deep per-user backlog is skipped
+		-- in a single B-tree seek via user_id > p.user_id.
+		(
+			SELECT o.user_id
+			FROM live_balance_adjustment_outbox AS o
+			WHERE o.delivered_at IS NULL AND o.user_id > 0
+			ORDER BY o.user_id, o.id
+			LIMIT 1
+		)
+		UNION ALL
+		SELECT (
+			SELECT o.user_id
+			FROM live_balance_adjustment_outbox AS o
+			WHERE o.delivered_at IS NULL AND o.user_id > p.user_id
+			ORDER BY o.user_id, o.id
+			LIMIT 1
+		)
+		FROM pending_users AS p
+		WHERE p.user_id IS NOT NULL
+	), active_users AS (
+		SELECT p.user_id, first_event.id AS first_id, first_event.available_at, first_event.predecessor_id
+		FROM pending_users AS p
+		CROSS JOIN LATERAL (
+			SELECT o.id, o.predecessor_id, o.available_at, o.claimed_at
+			FROM live_balance_adjustment_outbox AS o
+			WHERE o.user_id = p.user_id AND o.delivered_at IS NULL
+			ORDER BY o.id
+			LIMIT 1
+		) AS first_event
+		WHERE p.user_id IS NOT NULL
+			AND first_event.available_at <= NOW()
+			AND (first_event.claimed_at IS NULL OR first_event.claimed_at < NOW() - ($3 * INTERVAL '1 second'))
+			-- Filter delivery after the primary-key lookup; a stale null_frac
+			-- must not turn this probe into another full pending-index scan.
+			AND (first_event.predecessor_id = 0 OR COALESCE((
+				SELECT predecessor.delivered_at IS NOT NULL
+				FROM live_balance_adjustment_outbox AS predecessor
+				WHERE predecessor.id = first_event.predecessor_id
+			), TRUE))
+		ORDER BY first_event.available_at, first_event.id
+		LIMIT 8
+	), user_pages AS (
+		SELECT active.user_id, page.id, page.predecessor_id, page.available_at, page.claimed_at,
+			row_number() OVER (PARTITION BY active.user_id ORDER BY page.id) AS seq,
+			lag(page.id) OVER (PARTITION BY active.user_id ORDER BY page.id) AS previous_id
+		FROM active_users AS active
+		CROSS JOIN LATERAL (
+			-- Bound each selected chain page so a single large backlog cannot
+			-- materialize unbounded rows while the outer batch remains capped.
+			SELECT o.id, o.predecessor_id, o.available_at, o.claimed_at
+			FROM live_balance_adjustment_outbox AS o
+			WHERE o.user_id = active.user_id AND o.delivered_at IS NULL
+			ORDER BY o.id
+			LIMIT $4
+		) AS page
+	), ready_pages AS (
+		SELECT page.id, page.seq,
+			BOOL_AND(
+				(page.seq = 1 OR page.predecessor_id = page.previous_id)
+				AND page.available_at <= NOW()
+				AND (page.claimed_at IS NULL OR page.claimed_at < NOW() - ($3 * INTERVAL '1 second'))
+			) OVER (PARTITION BY page.user_id ORDER BY page.id ROWS UNBOUNDED PRECEDING) AS ready
+		FROM user_pages AS page
+	), candidates AS (
+		SELECT page.id FROM ready_pages AS page
+		WHERE page.ready
+		-- Round-robin across selected users, always retaining each user's prefix.
+		ORDER BY page.seq, page.id
+		LIMIT $2
+	), claimed AS (
+		SELECT o.id
+		FROM live_balance_adjustment_outbox AS o
+		JOIN candidates AS c ON c.id = o.id
+		FOR UPDATE OF o SKIP LOCKED
+	)
+		UPDATE live_balance_adjustment_outbox AS o
+		SET claimed_at = NOW(),
+			claimed_by = $1,
+			updated_at = NOW()
+	FROM claimed AS c
+		WHERE o.id = c.id
+		RETURNING o.id, o.user_id, o.predecessor_id, o.delta::text, o.attempts, o.created_at
+	`
+
 func (r *liveBalanceAdjustmentOutboxRepository) MarkDelivered(ctx context.Context, id int64, workerID string) error {
 	if r == nil || r.db == nil {
 		return errors.New("live balance adjustment outbox database is unavailable")
@@ -214,8 +258,66 @@ func (r *liveBalanceAdjustmentOutboxRepository) MarkDeliveredBatch(ctx context.C
 	return nil
 }
 
-func (r *liveBalanceAdjustmentOutboxRepository) RetryClaimed(
+// AbandonClaimed marks a poison row as delivered without projecting it to Redis
+// and records why. The database balance stays authoritative; the next successful
+// repair (or the next event for that user) re-anchors the Redis projection, so
+// this only stops the row from blocking the user's chain forever.
+func (r *liveBalanceAdjustmentOutboxRepository) AbandonClaimed(
 	ctx context.Context,
+	id int64,
+	workerID string,
+	reason string,
+) error {
+	if r == nil || r.db == nil {
+		return errors.New("live balance adjustment outbox database is unavailable")
+	}
+	result, err := r.db.ExecContext(ctx, `
+		UPDATE live_balance_adjustment_outbox
+		SET delivered_at = NOW(),
+			claimed_at = NULL,
+			claimed_by = NULL,
+			last_error = $3,
+			updated_at = NOW()
+		WHERE id = $1 AND claimed_by = $2 AND delivered_at IS NULL
+	`, id, workerID, reason)
+	if err != nil {
+		return err
+	}
+	return requireLiveBalanceOutboxClaim(result, id, workerID, "abandon")
+}
+
+func (r *liveBalanceAdjustmentOutboxRepository) AbandonClaimedBatch(
+	ctx context.Context, ids []int64, workerID string, reason string,
+) error {
+	if r == nil || r.db == nil {
+		return errors.New("live balance adjustment outbox database is unavailable")
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	result, err := r.db.ExecContext(ctx, `
+		UPDATE live_balance_adjustment_outbox
+		SET delivered_at = NOW(),
+			claimed_at = NULL,
+			claimed_by = NULL,
+			last_error = $3,
+			updated_at = NOW()
+		WHERE id = ANY($1::bigint[]) AND claimed_by = $2 AND delivered_at IS NULL
+	`, pq.Array(ids), workerID, reason)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != int64(len(ids)) {
+		return fmt.Errorf("live balance adjustment batch claim changed during abandon: updated %d of %d", affected, len(ids))
+	}
+	return nil
+}
+
+func (r *liveBalanceAdjustmentOutboxRepository) RetryClaimed(ctx context.Context,
 	id int64,
 	workerID string,
 	availableAt time.Time,

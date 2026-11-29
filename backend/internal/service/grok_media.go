@@ -651,7 +651,7 @@ func (s *OpenAIGatewayService) StoreGrokVideoPendingBilling(
 		pending.VideoResolution = NormalizeVideoBillingResolutionOrDefault(pending.VideoResolution)
 	}
 	if pending.VideoDurationSeconds > 0 {
-		pending.VideoDurationSeconds = NormalizeVideoBillingDurationSecondsOrDefault(pending.VideoDurationSeconds)
+		pending.VideoDurationSeconds = NormalizeVideoBillingDurationSecondsForProvider(pending.Provider, pending.VideoDurationSeconds)
 	}
 	// Always stamp create-accept time when missing so deferred duration_ms is E2E.
 	if strings.TrimSpace(pending.CreatedAt) == "" {
@@ -880,7 +880,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		return s.ForwardSeedance(ctx, c, account, endpoint, requestID, body)
 	}
 	if endpoint.IsMiniMaxH3() {
-		return s.ForwardMiniMaxH3(ctx, c, account, endpoint, requestID, body)
+		return s.ForwardMiniMaxH3WithContentType(ctx, c, account, endpoint, requestID, body, contentType)
 	}
 
 	startTime := time.Now()
@@ -1886,7 +1886,7 @@ func writeGrokMediaErrorResponse(c *gin.Context, statusCode int, errType, messag
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    strings.TrimSpace(errType),
-			"message": strings.TrimSpace(message),
+			"message": ClientUpstreamErrorMessage(strings.TrimSpace(message)),
 		},
 	})
 }

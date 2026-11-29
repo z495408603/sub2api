@@ -5,6 +5,7 @@
 
 import { apiClient } from './client'
 import type {
+  TwoFactorPolicy,
   TotpStatus,
   TotpSetupRequest,
   TotpSetupResponse,
@@ -74,10 +75,17 @@ export async function disable(request: TotpDisableRequest): Promise<{ success: b
 }
 
 /**
- * Step-up verification response
+ * Step-up verification response.
+ *
+ * The grace window is 5 minutes (same TTL as the on-chain payment crypto
+ * grant). Every sensitive request that skips the TOTP prompt while the window
+ * is valid reports `X-StepUp-Remaining`; the UI shows it as a countdown.
  */
 export interface TotpStepUpResponse {
   verified: boolean
+  /** Absolute expiry of the grace window (Unix seconds). */
+  expires_at?: number
+  /** Remaining grace window in seconds. */
   expires_in: number
 }
 
@@ -91,6 +99,15 @@ export async function stepUp(code: string): Promise<TotpStepUpResponse> {
   return data
 }
 
+/**
+ * 读取当前账号的双因子策略：前端 step-up 弹窗据此决定展示哪些验证方式
+ * （已绑定的因子并列展示，step_up_mode=any 时验证任意一个就重试原请求）。
+ */
+export async function getTwoFactorPolicy(): Promise<TwoFactorPolicy> {
+  const { data } = await apiClient.get<TwoFactorPolicy>('/user/2fa/policy')
+  return data
+}
+
 export const totpAPI = {
   getStatus,
   getVerificationMethod,
@@ -98,7 +115,8 @@ export const totpAPI = {
   initiateSetup,
   enable,
   disable,
-  stepUp
+  stepUp,
+  getTwoFactorPolicy
 }
 
 export default totpAPI

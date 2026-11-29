@@ -93,6 +93,13 @@ func cloneGroupMessagesDispatchModelConfig(value OpenAIMessagesDispatchModelConf
 	return cloned
 }
 
+func duplicateGroupDailyResetMode(source *Group) string {
+	if source != nil && source.SubscriptionType == SubscriptionTypeSubscription {
+		return source.EffectiveDailyResetMode()
+	}
+	return DailyResetModeCalendar
+}
+
 func cloneGroupForDuplicate(source *Group, operationID string) *Group {
 	return &Group{
 		Name:                            duplicateGroupName(source.Name, 1),
@@ -110,6 +117,7 @@ func cloneGroupForDuplicate(source *Group, operationID string) *Group {
 		Status:                          duplicateGroupInactiveStatus,
 		DuplicateOperationID:            operationID,
 		SubscriptionType:                source.SubscriptionType,
+		DailyResetMode:                  duplicateGroupDailyResetMode(source),
 		DailyLimitUSD:                   cloneGroupValuePointer(source.DailyLimitUSD),
 		WeeklyLimitUSD:                  cloneGroupValuePointer(source.WeeklyLimitUSD),
 		MonthlyLimitUSD:                 cloneGroupValuePointer(source.MonthlyLimitUSD),
@@ -130,7 +138,11 @@ func cloneGroupForDuplicate(source *Group, operationID string) *Group {
 		VideoPrice1080P:                 cloneGroupValuePointer(source.VideoPrice1080P),
 		VideoModelPrices:                cloneGroupVideoModelPrices(source.VideoModelPrices),
 		WebSearchPricePerCall:           cloneGroupValuePointer(source.WebSearchPricePerCall),
+		ToolRateIndependent:             source.ToolRateIndependent,
+		ToolRateMultiplier:              source.ToolRateMultiplier,
 		SearchPricePer1k:                cloneGroupValuePointer(source.SearchPricePer1k),
+		FetchPricePer1k:                 cloneGroupValuePointer(source.FetchPricePer1k),
+		OCRPricePer1kPages:              cloneGroupValuePointer(source.OCRPricePer1kPages),
 		AudioRealtimePricePerMin:        cloneGroupValuePointer(source.AudioRealtimePricePerMin),
 		AudioTTSPricePerMillionChars:    cloneGroupValuePointer(source.AudioTTSPricePerMillionChars),
 		AudioSTTPricePerHour:            cloneGroupValuePointer(source.AudioSTTPricePerHour),
@@ -145,9 +157,12 @@ func cloneGroupForDuplicate(source *Group, operationID string) *Group {
 		AllowMessagesDispatch:           source.AllowMessagesDispatch,
 		CrossProtocolConversionEnabled:  source.CrossProtocolConversionEnabled,
 		ReturnRequestedModel:            source.ReturnRequestedModel,
+		SaveResponseMsgID:               source.Platform == PlatformAnthropic && source.SaveResponseMsgID,
 		AllowLive:                       source.AllowLive,
 		ForceOpenAIFast:                 source.ForceOpenAIFast,
 		FreeOpenAIFast:                  source.FreeOpenAIFast,
+		OpenAIFastMultiplier:            cloneGroupValuePointer(source.OpenAIFastMultiplier),
+		OpenAIUltrafastMultiplier:       cloneGroupValuePointer(source.OpenAIUltrafastMultiplier),
 		RequireOAuthOnly:                source.RequireOAuthOnly,
 		RequirePrivacySet:               source.RequirePrivacySet,
 		DefaultMappedModel:              source.DefaultMappedModel,

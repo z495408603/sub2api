@@ -151,14 +151,28 @@ func (s *GatewayService) forwardBedrock(
 	var firstTokenMs *int
 	var clientDisconnect bool
 	if reqStream {
+		var estimatedInputTokens int
+		var hasEstimatedInputTokens bool
+		var popRelease func()
+		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+			if !IsStreamInputUsageObserved(ctx, c) && len(body) > 0 {
+				estimatedInputTokens = estimateRequestInputTokens(body)
+				hasEstimatedInputTokens = true
+			}
+			body = nil
+			parsed.ReleaseBody()
+		})
 		streamResult, err := s.handleBedrockStreamingResponse(ctx, resp, c, account, startTime, reqModel)
+		popRelease()
 		// 没有终帧就结束的流：上游没报的部分按已产出内容和请求体估算（Bedrock 上游
 		// 请求体已去掉 model，估算用客户端原始请求体）。
-		outputTokens, inputTokens := applyIncompleteAnthropicStreamUsage(account, streamResult, body, reqModel, resp.Header.Get("x-request-id"), err)
+		outputTokens, inputTokens := applyIncompleteAnthropicStreamUsageWithEstimate(account, streamResult, body, estimatedInputTokens, hasEstimatedInputTokens, reqModel, resp.Header.Get("x-request-id"), err)
 		if err != nil {
-			// 估算出了东西才带结果返回；其余读错误保持原行为。
-			if outputTokens > 0 || inputTokens > 0 {
-				return partialStreamUsageResult(c, resp, streamResult, reqModel, mappedModel, startTime, err), err
+			// 估算出了东西或流式预扣补扣中止时带结果返回；其余读错误保持原行为。
+			if outputTokens > 0 || inputTokens > 0 || isBalanceHoldTopUpError(err) {
+				if partial := partialStreamUsageResult(c, resp, streamResult, reqModel, mappedModel, startTime, err); partial != nil {
+					return partial, err
+				}
 			}
 			return nil, err
 		}
@@ -181,6 +195,7 @@ func (s *GatewayService) forwardBedrock(
 
 	return &ForwardResult{
 		RequestID:        resp.Header.Get("x-amzn-requestid"),
+		ResponseMsgID:    observedUpstreamResponseMessageID(c),
 		UpstreamHeaders:  resp.Header,
 		Usage:            *usage,
 		Model:            reqModel,
@@ -189,6 +204,9 @@ func (s *GatewayService) forwardBedrock(
 		Duration:         time.Since(startTime),
 		FirstTokenMs:     firstTokenMs,
 		ClientDisconnect: clientDisconnect,
+		// Bedrock 目前不支持 Anthropic 服务端 web_search，字段恒为 0；
+		// 一并接线，避免上游以后支持时又变成一条只对某平台开着的计费口子。
+		SearchCount: usage.WebSearchRequests,
 	}, nil
 }
 
@@ -222,6 +240,7 @@ func (s *GatewayService) executeBedrockUpstream(
 		}
 
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, nil)
+		releaseUpstreamRequestPayload(upstreamReq, resp)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -238,7 +257,7 @@ func (s *GatewayService) executeBedrockUpstream(
 		// Any answer ends the "waiting for usage" state of this try.
 		upstream.markAnswered()
 
-		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
+		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamErrorForResponse(account, resp) {
 			if attempt < maxRetryAttempts {
 				elapsed := time.Since(retryStart)
 				if elapsed >= maxRetryElapsed {
@@ -302,7 +321,7 @@ func (s *GatewayService) handleBedrockUpstreamErrors(
 	_ = resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
-	if s.shouldRetryUpstreamError(account, resp.StatusCode) {
+	if s.shouldRetryUpstreamErrorForResponse(account, resp) {
 		if s.shouldFailoverUpstreamResponse(resp.StatusCode, resp.Header, respBody) {
 			logger.LegacyPrintf("service.gateway", "[Bedrock] Upstream error (retry exhausted, failover): Account=%d(%s) Status=%d Body=%s",
 				account.ID, account.Name, resp.StatusCode, truncateString(string(respBody), 1000))
@@ -415,6 +434,12 @@ func (s *GatewayService) handleBedrockNonStreamingResponse(
 	// 转换 Bedrock 特有的 amazon-bedrock-invocationMetrics 为标准 Anthropic usage 格式
 	// 并移除该字段避免透传给客户端
 	body = transformBedrockInvocationMetrics(body)
+
+	observer := upstreamResponseModelObserverFromContext(c)
+	if observer == nil {
+		observer = beginUpstreamResponseModelObservation(c)
+	}
+	observer.ObserveAnthropic(body)
 
 	usage := parseClaudeUsageFromResponseBody(body)
 

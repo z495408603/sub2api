@@ -38,6 +38,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
+	"golang.org/x/sync/singleflight"
 )
 
 // sseDataPrefix matches SSE data lines with optional whitespace after colon.
@@ -154,23 +155,25 @@ func normalizeGrokAccountTestMode(mode string) string {
 
 // AccountTestService handles account testing operations
 type AccountTestService struct {
-	accountRepo               AccountRepository
-	geminiTokenProvider       *GeminiTokenProvider
-	claudeTokenProvider       *ClaudeTokenProvider
-	grokTokenProvider         *GrokTokenProvider
-	antigravityGatewayService *AntigravityGatewayService
-	httpUpstream              HTTPUpstream
-	cfg                       *config.Config
-	settingService            *SettingService
-	tlsFPProfileService       *TLSFingerprintProfileService
-	modelMetadataRegistryMu   sync.Mutex
-	modelMetadataRegistry     map[string]modelsDevProvider
-	modelMetadataRegistryAt   time.Time
-	pluginManager             *PluginManager
-	openaiGatewayService      *OpenAIGatewayService
-	agentIdentityTaskMu       sync.Mutex
-	agentIdentityWS           agentIdentityWSConnectionInvalidator
-	codexQuotaOverdraft       *CodexQuotaOverdraftCoordinator
+	accountRepo                      AccountRepository
+	geminiTokenProvider              *GeminiTokenProvider
+	claudeTokenProvider              *ClaudeTokenProvider
+	grokTokenProvider                *GrokTokenProvider
+	antigravityGatewayService        *AntigravityGatewayService
+	httpUpstream                     HTTPUpstream
+	cfg                              *config.Config
+	settingService                   *SettingService
+	tlsFPProfileService              *TLSFingerprintProfileService
+	modelMetadataRegistryMu          sync.Mutex
+	modelMetadataRegistry            map[string]modelsDevProvider
+	modelMetadataRegistryAt          time.Time
+	modelMetadataRegistryLastAttempt time.Time
+	modelMetadataRegistryFetchOnce   singleflight.Group
+	pluginManager                    *PluginManager
+	openaiGatewayService             *OpenAIGatewayService
+	agentIdentityTaskMu              sync.Mutex
+	agentIdentityWS                  agentIdentityWSConnectionInvalidator
+	codexQuotaOverdraft              *CodexQuotaOverdraftCoordinator
 	// grokWSDialer is optional; realtime account tests use the default OpenAI-style
 	// WS dialer when nil (supports proxy + coder/websocket handshake).
 	grokWSDialer openAIWSClientDialer
@@ -270,6 +273,19 @@ func NewAccountTestService(
 	}
 }
 
+// accountTestPrivateTargetsAllowed 返回账号测试/模型同步的出站目标是否允许私网，
+// 与 validateUpstreamBaseURL 的私网策略同一口径：
+//   - allowlist 关闭（默认）：恒不允许，allow_private_hosts 不参与（只有测试开关能放开）；
+//   - allowlist 开启：由 security.url_allowlist.allow_private_hosts 决定。
+//
+// 模型同步据此决定要不要给出站请求挂「仅公网 + 禁重定向」：管理员显式放行私网的部署行为不变。
+func (s *AccountTestService) accountTestPrivateTargetsAllowed() bool {
+	if accountTestAllowPrivateTargets.Load() {
+		return true
+	}
+	return s != nil && s.cfg != nil && s.cfg.Security.URLAllowlist.Enabled && s.cfg.Security.URLAllowlist.AllowPrivateHosts
+}
+
 func (s *AccountTestService) validateUpstreamBaseURL(raw string) (string, error) {
 	if s.cfg == nil {
 		return "", errors.New("config is not available")
@@ -283,10 +299,10 @@ func (s *AccountTestService) validateUpstreamBaseURL(raw string) (string, error)
 		// 指到 127.0.0.1 / 172.17.0.1 然后点测试」——测试端点会把对方响应体
 		// 回显到 SSE 并落库到 error_message，构成反射型 SSRF + 端口预言机。
 		// 账号测试/计费探测的目标由账号凭证决定，必须无条件拒绝私网。
-		if !accountTestAllowPrivateTargets.Load() {
-			if blocked, err := isPrivateOrLoopbackHost(context.Background(), hostOfURL(normalized)); err == nil && blocked {
-				return "", errTestTargetNotAllowed
-			}
+		// 字面量私网、解析到私网、解析失败/超时/空结果一律拒绝（此前解析失败会放行，
+		// 等于把 DNS 故障当成通行证），错误文案固定、不带解析细节。
+		if !s.accountTestPrivateTargetsAllowed() && !outboundHostIsPublic(context.Background(), hostOfURL(normalized)) {
+			return "", errTestTargetNotAllowed
 		}
 		return normalized, nil
 	}
@@ -3110,6 +3126,10 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 		"n":               1,
 		"response_format": "b64_json",
 	}
+	// 受限账号只允许特定尺寸档位，测试连接按最低允许档位发送代表尺寸。
+	if size := account.OpenAIImageTestSize(); size != "" {
+		payload["size"] = size
+	}
 	payloadBytes, _ := json.Marshal(payload)
 
 	req, err := http.NewRequestWithContext(ctx, "POST", apiURL, bytes.NewReader(payloadBytes))
@@ -3206,7 +3226,9 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 		Endpoint: openAIImagesGenerationsEndpoint,
 		Model:    strings.TrimSpace(modelID),
 		Prompt:   prompt,
+		Size:     account.OpenAIImageTestSize(),
 	}
+	parsed.ExplicitSize = parsed.Size != ""
 	applyOpenAIImagesDefaults(parsed)
 
 	upstreamModel := account.GetMappedModel(parsed.Model)

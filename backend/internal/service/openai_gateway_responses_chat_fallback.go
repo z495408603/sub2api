@@ -88,7 +88,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		return nil, fmt.Errorf("convert responses to chat completions: %w", err)
 	}
 
-	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
+	reasoningEffort := extractOpenAIReasoningEffortFromBody(c, body, upstreamModel, billingModel, originalModel)
 	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 billingModel 算出之后。
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 	chatReq.Model = upstreamModel
@@ -113,7 +113,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	chatBody = clampOllamaCloudUpstreamMaxTokens(account, chatBody)
 	// Keep the final outbound tier for usage-time reconciliation. A policy
 	// filter that removes the field therefore leaves this nil.
-	serviceTier := extractOpenAIServiceTierFromBody(chatBody)
+	serviceTier := extractOpenAIServiceTierFromBody(c, chatBody)
 
 	logger.L().Debug("openai responses: forwarding via raw chat completions",
 		zap.Int64("account_id", account.ID),
@@ -129,14 +129,32 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	if err != nil {
 		return nil, err
 	}
+	clientCtx := openAIClientContext(ctx, c)
 	resp, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, chatBody, clientStream, apiKey, account.GetOpenAIUserAgent(), "")
 	if err != nil {
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			if errors.Is(err, errOpenAIRequestNotSent) {
+				return nil, clientErr
+			}
+			return newClientGoneOpenAIForwardResult(
+				c, account, body, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime,
+			), clientErr
+		}
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
-		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return nil, clientErr
+		}
+		respBody, upstreamMsg, readErr := s.readOpenAIUpstreamErrorWithError(resp)
+		if errors.Is(readErr, errOpenAIUpstreamWaitLimit) {
+			return s.openAIStreamSilenceHTTPError(c, resp, respBody, readErr, originalModel, billingModel, upstreamModel, clientStream, startTime)
+		}
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return nil, clientErr
+		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
@@ -147,6 +165,12 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	// billed for the input it really sent (see applyCompatIncompleteUsage).
 	stashCompatUpstreamRequestBody(c, account, body)
 	if clientStream {
+		ctx, releaseFallback := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+			body = nil
+			chatBody = nil
+		})
+		defer releaseFallback()
+		TriggerRequestBodyRelease(ctx, c, account)
 		return s.streamChatCompletionsAsResponses(c, resp, originalModel, customTools, functionTools, toolSearch, namespaceTools, localShellTools, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 	}
 	return s.bufferChatCompletionsAsResponses(c, resp, originalModel, customTools, functionTools, toolSearch, namespaceTools, localShellTools, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
@@ -172,12 +196,15 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	// request was dispatched and accepted, so its input is still billed from an estimate.
 	watch := newCompatClientWatch(c, resp.Body)
 	defer watch.Stop()
-	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, watch.wrapResponse(resp), func(c *gin.Context, status int, errType, message string) {
+	ccResp, usage, nonBillableUpstreamError, err := s.readCCUpstreamJSONResponse(c, watch.wrapResponse(resp), func(c *gin.Context, status int, errType, message string) {
 		if !watch.Gone() {
 			writeOpenAIResponsesFallbackError(c, status, errType, message)
 		}
 	})
-	if err != nil {
+	if err != nil && ccResp == nil {
+		if errors.Is(err, errOpenAIUpstreamWaitLimit) {
+			return openAIStreamSilenceResult(resp, usage, originalModel, billingModel, upstreamModel, false, startTime), err
+		}
 		if watch.Gone() && errors.Is(err, context.Canceled) {
 			base := &OpenAIForwardResult{
 				RequestID:                   requestID,
@@ -197,18 +224,21 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		}
 		return nil, err
 	}
-	responsesResp := apicompat.ChatCompletionsResponseToResponsesWithLocalShell(ccResp, originalModel, customTools, functionTools, toolSearch, namespaceTools, localShellTools)
-	s.cacheReasoningItemsFromOutput(responsesResp.Output)
+	if err == nil {
+		responsesResp := apicompat.ChatCompletionsResponseToResponsesWithLocalShell(ccResp, originalModel, customTools, functionTools, toolSearch, namespaceTools, localShellTools)
+		s.cacheReasoningItemsFromOutput(responsesResp.Output)
 
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		if s.responseHeaderFilter != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		}
+		c.JSON(http.StatusOK, responsesResp)
 	}
-	c.JSON(http.StatusOK, responsesResp)
 
 	return &OpenAIForwardResult{
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       usage,
+		NonBillableUpstreamError:    nonBillableUpstreamError,
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
@@ -217,7 +247,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		ServiceTier:                 resolvedOpenAIUpstreamServiceTier(c, serviceTier),
 		Stream:                      false,
 		Duration:                    time.Since(startTime),
-	}, nil
+	}, err
 }
 
 func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
@@ -290,12 +320,26 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		writeEvents(events)
 	})
 
+	var upstreamErr error
+	// A scan ended by the silence limit has already told the client and carries its
+	// own error; writing the upstream-error frame as well would send two errors.
+	// A mid-stream balance abort already delivered output and must never be waived
+	// as a non-billable upstream error.
+	if scan.NonBillableUpstreamError && !errors.Is(scan.Err, errOpenAIUpstreamWaitLimit) && !isBalanceHoldTopUpError(scan.Err) {
+		upstreamErr = writeCompatUpstreamStreamError(c, "responses", originalModel, scan.UpstreamError)
+	}
+
 	// The stream ended without [DONE] and the client is gone: nothing more will come.
-	if gone := clientDisconnected || watch.Gone(); scan.Err != nil || (gone && !scan.SawDone) {
+	if gone := clientDisconnected || watch.Gone(); upstreamErr != nil || scan.Err != nil || (gone && !scan.SawDone) {
+		nonBillable := scan.NonBillableUpstreamError
+		if isBalanceHoldTopUpError(scan.Err) {
+			nonBillable = false
+		}
 		result := &OpenAIForwardResult{
 			RequestID:                   requestID,
 			UpstreamHeaders:             resp.Header,
 			Usage:                       scan.Usage,
+			NonBillableUpstreamError:    nonBillable,
 			Model:                       originalModel,
 			BillingModel:                billingModel,
 			UpstreamModel:               upstreamModel,
@@ -307,14 +351,29 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			FirstTokenMs:                scan.FirstTokenMs,
 			ClientDisconnect:            gone,
 		}
+		if upstreamErr != nil {
+			return result, upstreamErr
+		}
 		cause := scan.Err
 		if cause == nil {
 			cause = errors.New("missing done sentinel")
 		}
+		replaceUpTo := 0
+		if !scan.SawFinalOutput {
+			replaceUpTo = result.Usage.OutputTokens
+		}
 		applyCompatIncompleteUsage(c, &result.Usage, compatIncompleteUsage{
 			Path: "responses_chat_stream", Model: originalModel, RequestID: requestID,
 			ClientGone: gone, Cause: cause, OutputEstimate: tally.EstimateTokens(),
+			ReplaceOutputUpTo: replaceUpTo,
 		})
+		if isBalanceHoldTopUpError(scan.Err) {
+			if c != nil && c.Writer != nil && !c.Writer.Written() {
+				status, errType, message := balanceHoldAbortClientError(scan.Err)
+				writeResponsesError(c, status, errType, message)
+			}
+			return result, scan.Err
+		}
 		if gone {
 			return result, nil
 		}
@@ -325,6 +384,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			RequestID:                   requestID,
 			UpstreamHeaders:             resp.Header,
 			Usage:                       scan.Usage,
+			NonBillableUpstreamError:    scan.NonBillableUpstreamError,
 			Model:                       originalModel,
 			BillingModel:                billingModel,
 			UpstreamModel:               upstreamModel,
@@ -357,6 +417,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		RequestID:                   requestID,
 		UpstreamHeaders:             resp.Header,
 		Usage:                       scan.Usage,
+		NonBillableUpstreamError:    scan.NonBillableUpstreamError,
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
@@ -382,8 +443,8 @@ func chatChunkStartsResponsesOutput(chunk *apicompat.ChatCompletionsChunk) bool 
 }
 
 // responsesReasoningCacheTTL 是 reasoning 缓存（按 reasoning item id）的过期时间。
-// Codex 会话可能跨多天恢复历史，取 7 天。
-const responsesReasoningCacheTTL = 7 * 24 * time.Hour
+// 与 repository 层 reasoningContentDefaultTTL 对齐为 48 小时，避免 reasoning_content:* 长期堆积占满 Redis 内存/Swap。
+const responsesReasoningCacheTTL = 48 * time.Hour
 
 // reasoningContentByID 按 reasoning item id 回查缓存的 reasoning 全文，供
 // Responses→CC 桥接在客户端不回传明文 summary（encrypted-only reasoning

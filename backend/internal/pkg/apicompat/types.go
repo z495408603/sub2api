@@ -7,6 +7,7 @@ package apicompat
 import (
 	"bytes"
 	"encoding/json"
+	"sync/atomic"
 )
 
 // ---------------------------------------------------------------------------
@@ -183,6 +184,15 @@ type AnthropicUsage struct {
 	PromptTokensDetails   *AnthropicPromptTokensDetails `json:"prompt_tokens_details,omitempty"`
 	PromptCacheHitTokens  *int                          `json:"prompt_cache_hit_tokens,omitempty"`
 	PromptCacheMissTokens *int                          `json:"prompt_cache_miss_tokens,omitempty"`
+	// ServerToolUse 承载 Anthropic 内置服务端工具的累计调用计数。目前只有
+	// web_search 参与按次计费（usage.server_tool_use.web_search_requests），
+	// 它是 token 计费之外的叠加项，不能替代 token 计量（issue #491）。
+	ServerToolUse *AnthropicServerToolUse `json:"server_tool_use,omitempty"`
+}
+
+// AnthropicServerToolUse 是 Anthropic usage 里的服务端内置工具计数块。
+type AnthropicServerToolUse struct {
+	WebSearchRequests *int `json:"web_search_requests,omitempty"`
 }
 
 // AnthropicCacheCreation retains the upstream TTL buckets. Pointers distinguish
@@ -240,10 +250,45 @@ func (u AnthropicUsage) HasCacheReadInputTokens() bool {
 	return u.cacheReadInputTokensPresent || u.CacheReadInputTokens != 0
 }
 
+// HasPositiveCacheTokens reports whether this usage event itself carries a
+// positive cache bucket (including OpenAI-style aliases used by
+// Anthropic-compatible providers).
+//
+// It separates a cumulative message_delta restatement from a placeholder zero:
+// a provider that reports the final split in message_delta also reports the
+// cached portion, so an explicit input_tokens=0 in the same event is
+// authoritative (upstream issue #8407: message_start only carried a pre-cache
+// estimate). A delta that merely re-serializes usage with a zero value for
+// input_tokens - while reporting no cache tokens at all - must not erase the
+// message_start input, which would drop the whole uncached-input bucket from
+// billing.
+func (u AnthropicUsage) HasPositiveCacheTokens() bool {
+	if u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0 || u.CachedTokens > 0 {
+		return true
+	}
+	if u.CacheCreation != nil {
+		if u.CacheCreation.Ephemeral5mInputTokens != nil && *u.CacheCreation.Ephemeral5mInputTokens > 0 {
+			return true
+		}
+		if u.CacheCreation.Ephemeral1hInputTokens != nil && *u.CacheCreation.Ephemeral1hInputTokens > 0 {
+			return true
+		}
+	}
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
+		return true
+	}
+	if u.PromptCacheHitTokens != nil && *u.PromptCacheHitTokens > 0 {
+		return true
+	}
+	return false
+}
+
 // Merge applies cumulative usage from a streaming event. Missing fields retain
 // their preceding values; explicit zeroes clear them rather than double billing.
+// An explicit input_tokens=0 only replaces the earlier input value when the same
+// event also carries a positive cache bucket (see HasPositiveCacheTokens).
 func (u *AnthropicUsage) Merge(src AnthropicUsage) {
-	if src.HasInputTokens() {
+	if src.HasInputTokens() && (src.InputTokens != 0 || src.HasPositiveCacheTokens()) {
 		u.InputTokens, u.inputTokensPresent = src.InputTokens, true
 	}
 	if src.HasOutputTokens() {
@@ -280,6 +325,25 @@ func (u *AnthropicUsage) Merge(src AnthropicUsage) {
 			}
 		}
 	}
+	// server_tool_use.web_search_requests 是累计值：message_start 与
+	// message_delta 都可能带，取最大而不是累加，避免把同一批检索计成两倍。
+	if src.ServerToolUse != nil && src.ServerToolUse.WebSearchRequests != nil {
+		incoming := max(*src.ServerToolUse.WebSearchRequests, 0)
+		current := 0
+		if u.ServerToolUse != nil && u.ServerToolUse.WebSearchRequests != nil {
+			current = max(*u.ServerToolUse.WebSearchRequests, 0)
+		}
+		merged := max(incoming, current)
+		u.ServerToolUse = &AnthropicServerToolUse{WebSearchRequests: &merged}
+	}
+}
+
+// WebSearchRequests 返回内置检索工具（web_search）的累计调用次数，缺省 0。
+func (u AnthropicUsage) WebSearchRequests() int {
+	if u.ServerToolUse == nil || u.ServerToolUse.WebSearchRequests == nil {
+		return 0
+	}
+	return max(*u.ServerToolUse.WebSearchRequests, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,6 +1204,35 @@ func (d ChatDelta) reasoningText() *string {
 // Shared constants
 // ---------------------------------------------------------------------------
 
-// minMaxOutputTokens is the floor for max_output_tokens in a Responses request.
-// Very small values may cause upstream API errors, so we enforce a minimum.
-const minMaxOutputTokens = 128
+// DefaultMinMaxOutputTokens is the built-in floor for max_output_tokens in a
+// Responses / Chat Completions request. Very small values may cause upstream API
+// errors, so conversions never emit less than this (upstream 0.2.17 made the
+// floor configurable through gateway.min_output_tokens).
+const DefaultMinMaxOutputTokens = 128
+
+// MinAllowedOutputTokens is the hard lower bound for a configured floor.
+const MinAllowedOutputTokens = 16
+
+// minMaxOutputTokens keeps the historical unexported name for tests.
+const minMaxOutputTokens = DefaultMinMaxOutputTokens
+
+// minOutputTokens is the process-wide floor. It is set once at bootstrap from
+// gateway.min_output_tokens; reads on the conversion hot path stay lock-free.
+var minOutputTokens atomic.Int64
+
+func init() {
+	minOutputTokens.Store(DefaultMinMaxOutputTokens)
+}
+
+// SetMinOutputTokens configures the floor. Values below MinAllowedOutputTokens
+// are clamped instead of rejected: a bad config must not turn into tiny upstream
+// max_output_tokens and 400s on every request.
+func SetMinOutputTokens(n int) {
+	if n < MinAllowedOutputTokens {
+		n = MinAllowedOutputTokens
+	}
+	minOutputTokens.Store(int64(n))
+}
+
+// MinOutputTokens returns the current floor.
+func MinOutputTokens() int { return int(minOutputTokens.Load()) }

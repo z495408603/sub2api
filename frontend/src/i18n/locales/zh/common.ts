@@ -33,6 +33,7 @@ export default {
     update: '更新',
     confirm: '确认',
     reset: '重置',
+    query: '查询',
     search: '搜索',
     filter: '筛选',
     export: '导出',
@@ -192,6 +193,8 @@ export default {
     affiliateInviteRecords: '邀请记录',
     affiliateRebateRecords: '返利记录',
     affiliateTransferRecords: '提取记录',
+    subsiteAdmin: '分站后台',
+    subsiteManagement: '分站管理',
     profile: '个人资料',
     users: '用户管理',
     groups: '分组管理',
@@ -205,7 +208,7 @@ export default {
     redeemCodes: '兑换码',
     cryptoDeposits: '链上直充',
     cryptoDeposit: 'USDT 充值',
-    ops: '运维监控',
+    ops: '实时运维',
     promoCodes: '优惠码',
     settings: '系统设置',
     myAccount: '我的账户',
@@ -226,8 +229,8 @@ export default {
     paymentPlans: '订阅套餐',
     channelManagement: '渠道管理',
     channelPricing: '渠道定价',
-    channelMonitor: '渠道监控',
-    upstreamMonitor: '上游监控',
+    channelMonitor: '监控配置',
+    upstreamMonitor: '上游资产与站点',
     channelStatus: '渠道状态',
     riskControl: '风控中心',
     securityAudit: '安全审计',
@@ -246,6 +249,11 @@ export default {
     passkeySigningIn: '正在等待 Passkey...',
     passkeyCancelled: '已取消 Passkey 登录。',
     passkeyFailed: 'Passkey 登录失败，请重试。',
+    passkeyLoginTitle: '验证 Passkey',
+    passkeyLoginHint: '该账号已绑定 Passkey，请完成设备验证以继续登录。',
+    passkeyVerify: '验证 Passkey',
+    passkeyVerifying: '正在等待 Passkey 验证...',
+    passkeyUnsupported: '当前浏览器或设备不支持 Passkey，请使用支持 WebAuthn 的浏览器，或联系管理员完成双因子登录。',
     createAccount: '创建账户',
     signUpToStart: '注册以开始使用 {siteName}',
     signUp: '注册',
@@ -268,9 +276,12 @@ export default {
     passwordRequired: '请输入密码',
     passwordMinLength: '密码至少需要 6 个字符',
     loginFailed: '登录失败，请检查您的凭据后重试。',
+    loginChallengeBackHint: '没有绑定验证器？点这里返回，检查邮箱和密码。',
     errors: {
+      INVALID_CREDENTIALS: '邮箱或密码不正确，请重试。',
       USER_NOT_ACTIVE: '账号已被禁用',
       EMAIL_FORMAT_INVALID: '邮箱格式不正确，请检查长度或特殊字符。',
+      EMAIL_BLOCKED: '该邮箱不允许注册，请更换其他邮箱。',
     },
     registrationFailed: '注册失败，请重试。',
     emailDomainRegistrationLimit:
@@ -299,6 +310,7 @@ export default {
     sendCode: '发送验证码',
     clickToResend: '点击重新发送验证码',
     resendCode: '重新发送验证码',
+    didntReceiveCode: '没收到？',
     sendCodeDesc: '我们将发送验证码到',
     codeSentSuccess: '验证码已发送！请查收您的邮箱。',
     verifying: '验证中...',
@@ -468,16 +480,60 @@ export default {
     invalidResetLink: '无效的重置链接',
     invalidResetLinkHint: '此密码重置链接无效或已过期。请重新请求一个新链接。',
     requestNewResetLink: '请求新的重置链接',
-    invalidOrExpiredToken: '密码重置链接无效或已过期。请重新请求一个新链接。'
+    invalidOrExpiredToken: '密码重置链接无效或已过期。请重新请求一个新链接。',
+    subsiteCallback: {
+      pageTitle: '分站登录',
+      processingTitle: '正在登录...',
+      processingHint: '正在验证登录会话，请稍候。',
+      errorTitle: '登录失败',
+      invalidTicketHint: '登录凭据已失效，请重新登录。',
+      missingTicket: '未检测到登录凭据，请重新登录。',
+      missingSession: '未获取到有效会话，请重试。',
+      exchangeFailed: '登录凭据无效或已过期，请重试。'
+    }
   },
 
   // Step-up（敏感操作二次验证）
   stepUp: {
     title: '需要二次验证',
     hint: '请输入身份验证器应用中的 6 位验证码以继续此敏感操作。',
+    verify: '验证',
     verifyFailed: '验证失败，请重试',
-    notEnabled: '此操作需要开启二次验证，请先在个人资料中启用 TOTP。',
-    adminApiKeyForbidden: '管理 API Key 无法执行此操作，请使用已通过二次验证的管理员会话。'
+    rateLimited: '尝试次数过多，请 {seconds} 秒后再试',
+    attemptsRemaining: '验证码不正确，还可尝试 {count} 次',
+    notEnabled: '此操作需要开启二次验证，请先在个人资料中启用 TOTP 或注册 Passkey。',
+    required: '此操作需要二次验证，请输入验证码后重试。',
+    unavailable: '二次验证服务暂时不可用，操作未执行，请稍后重试。',
+    adminApiKeyForbidden: '该接口禁止机器凭据访问。请使用已通过 TOTP 二次验证的管理员会话。',
+    cancelled: '已取消二次验证，操作未执行。',
+    silentReadBlocked: '该数据需二次验证后查看。',
+    skipNotice: '已跳过 2FA 验证 · 剩余免授权 {time}',
+    passkeyHint: '该账号已绑定 Passkey，请完成设备验证以继续此敏感操作。',
+    passkeyVerify: '验证 Passkey',
+    passkeyVerifying: '正在等待 Passkey 验证...',
+    passkeyUnsupported: '当前浏览器或设备不支持 Passkey，无法完成本次二次验证。',
+    passkeyCancelled: '已取消 Passkey 验证，操作未执行。',
+    anyOneFactorHint: '该账号同时绑定了 TOTP 与 Passkey：任选其一验证即可。',
+    usePasskey: '用 Passkey 验证',
+    useTotp: '用 TOTP 验证',
+  },
+
+  // 建议开启 2FA（可关闭提示，非强制）
+  twoFactorSuggestion: {
+    title: '建议开启两步验证（2FA）',
+    body: '开启后，查看/修改密钥等敏感操作会额外校验动态验证码，密钥泄露风险更低。这是建议，不影响当前使用。',
+    enable: '去开启',
+    dismiss: '不再提示'
+  },
+
+  // 页面版本探测：标签页开着不刷新时，提示并强制刷新（见 composables/useAppUpdate.ts）
+  appUpdate: {
+    available: '发现新版本，刷新后才能继续正常使用',
+    refresh: '立即刷新',
+    dialogTitle: '页面已更新，请先刷新',
+    dialogDescription: '你打开的是旧版本页面，继续操作可能失败或看不到最新功能。刷新只需要一秒。',
+    dialogHint: '刷新后仍看到这条？请强制刷新：Ctrl+F5，Mac 用 Cmd+Shift+R。',
+    dialogAction: '刷新页面'
   },
 
   // Dashboard

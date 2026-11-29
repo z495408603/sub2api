@@ -55,7 +55,7 @@
     >
       <template #model-cell="{ row }">
         <span
-          class="inline-flex max-w-[100px] items-center gap-1 truncate font-medium"
+          class="inline-flex max-w-[150px] @lg:max-w-[180px] items-center gap-1 truncate font-medium"
           :class="enableBreakdown ? 'text-primary' : 'text-highlighted'"
           :title="row.original.model"
         >
@@ -75,8 +75,8 @@
         />
       </template>
     </DistributionPanel>
-    <div v-else-if="activeView === 'model_distribution'" class="flex h-48 items-center justify-center text-sm text-muted">
-      {{ t('admin.dashboard.noDataAvailable') }}
+    <div v-else-if="activeView === 'model_distribution'" class="flex h-48 items-center justify-center text-sm text-muted" :role="modelStatsError ? 'alert' : undefined">
+      {{ t(modelStatsError ? 'admin.dashboard.failedToLoad' : 'admin.dashboard.noDataAvailable') }}
     </div>
 
     <div v-else-if="rankingLoading" class="flex h-48 items-center justify-center">
@@ -142,6 +142,7 @@ const props = withDefaults(defineProps<{
   rankingTotalRequests?: number
   rankingTotalTokens?: number
   loading?: boolean
+  modelStatsError?: boolean
   animationDuration?: number
   metric?: DistributionMetric
   showSourceToggle?: boolean
@@ -332,7 +333,7 @@ const rankingDisplayItems = computed<RankingDisplayItem[]>(() => {
 })
 
 const doughnutOptions = computed(() => ({
-  ...(props.animationDuration === undefined ? {} : { animation: { duration: props.animationDuration } }),
+  animation: props.animationDuration === undefined ? false : { duration: props.animationDuration },
   responsive: true,
   maintainAspectRatio: false,
   cutout: '62%',
@@ -358,7 +359,7 @@ const doughnutOptions = computed(() => ({
 }))
 
 const rankingDoughnutOptions = computed(() => ({
-  ...(props.animationDuration === undefined ? {} : { animation: { duration: props.animationDuration } }),
+  animation: props.animationDuration === undefined ? false : { duration: props.animationDuration },
   responsive: true,
   maintainAspectRatio: false,
   cutout: '62%',

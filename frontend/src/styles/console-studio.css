@@ -1,8 +1,7 @@
 /*
   Console colour tokens (--signal-*), used by legacy page classes and ~35 components.
-  By day they point at Nuxt UI's tokens, so the admin's Appearance settings (neutral,
-  primary, radius) reach every page; the sakura pinks stay for the small marks and the
-  painting. At night they keep the plum-charcoal palette as literals.
+  By day they follow Nuxt UI's semantic tokens so Appearance settings reach every page;
+  at night they align with the Obsidian Graphite + Studio Blue palette.
 */
 :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay, body:has(.console-signal) > .select-dropdown-portal, body:has(.console-signal) > .account-popover) {
   --signal-bg: var(--app-page-bg);
@@ -11,13 +10,13 @@
   --signal-raised: var(--ui-bg-muted);
   --signal-sidebar: var(--app-sidebar-bg);
   --signal-line: var(--ui-border);
-  --signal-text: var(--ui-text-highlighted);
+  --signal-text: var(--ui-text);
   --signal-muted: var(--ui-text-muted);
   --signal-accent: var(--ui-primary);
-  --signal-sakura: #f2b6c6;
-  --signal-amber: #906727;
-  --signal-hover: color-mix(in oklab, var(--ui-bg-elevated) 50%, var(--ui-bg));
-  --signal-accent-soft: var(--ui-bg-elevated);
+  --signal-sakura: #3c7be6;
+  --signal-amber: #995a19;
+  --signal-hover: color-mix(in oklab, var(--ui-bg-elevated) 55%, var(--ui-bg));
+  --signal-accent-soft: color-mix(in oklab, var(--ui-primary) 10%, transparent);
   --signal-on-accent: var(--ui-text-inverted);
   --signal-control-line: var(--ui-border-accented);
   --signal-highlight: transparent;
@@ -28,22 +27,22 @@
   --signal-popover-shadow: var(--app-shadow-popover);
   --signal-command: var(--ui-primary);
   --signal-command-text: var(--ui-text-inverted);
-  --signal-command-hover: color-mix(in oklab, var(--ui-primary) 75%, var(--ui-bg));
+  --signal-command-hover: color-mix(in oklab, var(--ui-primary) 85%, #000000);
   --signal-nav-text: var(--ui-text-muted);
   --signal-nav-muted: var(--ui-text-dimmed);
-  --signal-nav-hover: color-mix(in oklab, var(--ui-bg-elevated) 50%, var(--ui-bg));
+  --signal-nav-hover: color-mix(in oklab, var(--ui-bg-elevated) 60%, var(--ui-bg));
   --signal-nav-active: var(--ui-bg-elevated);
-  --signal-nav-active-text: var(--ui-primary);
+  --signal-nav-active-text: var(--ui-text-highlighted);
   --signal-nav-line: var(--ui-border);
   --signal-nav-strong: var(--ui-text-highlighted);
   --signal-nav-brand: var(--ui-text-highlighted);
   --signal-hero: var(--ui-bg-muted);
   --signal-hero-text: var(--ui-text-highlighted);
   --signal-hero-muted: var(--ui-text-muted);
-  --signal-hero-mark: #e58fa7;
+  --signal-hero-mark: var(--ui-primary);
   --signal-hero-line: var(--ui-border);
-  /* motion tokens (durations and easing for the few transitions left) */
-  --motion-out: cubic-bezier(0.16, 1, 0.3, 1);
+  /* motion tokens (durations and easing for crisp responsive feedback) */
+  --motion-out: cubic-bezier(0.23, 1, 0.32, 1);
   --motion-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
   --motion-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
   --motion-dur-fast: 140ms;
@@ -54,43 +53,43 @@
 }
 
 .dark :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay, body:has(.console-signal) > .select-dropdown-portal, body:has(.console-signal) > .account-popover) {
-  --signal-bg: #111012;
-  --signal-surface: #181719;
-  --signal-raised: #201e21;
-  --signal-sidebar: #0c0b0d;
-  --signal-line: #3d383f;
-  --signal-text: #fff4f8;
-  --signal-muted: #c9b6c2;
-  --signal-accent: #f2b6c6;
-  --signal-amber: #e5c58b;
-  --signal-hover: #282529;
-  --signal-accent-soft: #382a32;
-  --signal-on-accent: #211820;
-  --signal-control-line: #554d58;
-  --signal-highlight: #ffffff0a;
-  --signal-inset: #161517;
-  --signal-divider: #2b282d;
-  --signal-table-head: #111012;
+  --signal-bg: #15181f;
+  --signal-surface: #1c2029;
+  --signal-raised: #212631;
+  --signal-sidebar: #181c24;
+  --signal-line: #2b313e;
+  --signal-text: #c4cbd7;
+  --signal-muted: #9fa8ba;
+  --signal-accent: #61a3f5;
+  --signal-amber: #ddb565;
+  --signal-hover: #252b37;
+  --signal-accent-soft: rgb(97 163 245 / 0.13);
+  --signal-on-accent: #15181f;
+  --signal-control-line: #394151;
+  --signal-highlight: rgb(255 255 255 / 0.035);
+  --signal-inset: #181c24;
+  --signal-divider: #232833;
+  --signal-table-head: #191d25;
   --signal-shadow: var(--app-shadow-card);
   --signal-popover-shadow: var(--app-shadow-popover);
-  --signal-command: #f2b6c6;
-  --signal-command-text: #211820;
-  --signal-command-hover: #f7c9d6;
-  --signal-nav-text: #ddcbd5;
-  --signal-nav-muted: #a994a3;
-  --signal-nav-hover: #181719;
-  --signal-nav-active: #382a32;
-  --signal-nav-active-text: #ffe2eb;
-  --signal-nav-line: #28202b;
-  --signal-nav-strong: #fff4f8;
-  --signal-nav-brand: #ffe2eb;
-  --signal-hero: #201e21;
-  --signal-hero-text: #fff4f8;
-  --signal-hero-muted: #c9b6c2;
-  --signal-hero-mark: #f7c9d6;
-  --signal-hero-line: #49424c;
-  --signal-page-surface: rgba(24, 23, 25, 0.94);
-  --signal-sakura: #f2b6c6;
+  --signal-command: #61a3f5;
+  --signal-command-text: #15181f;
+  --signal-command-hover: #85b8f8;
+  --signal-nav-text: #b2bac8;
+  --signal-nav-muted: #96a0b2;
+  --signal-nav-hover: #242a36;
+  --signal-nav-active: #272d3a;
+  --signal-nav-active-text: #d9dfe9;
+  --signal-nav-line: #262c38;
+  --signal-nav-strong: #d9dfe9;
+  --signal-nav-brand: #d9dfe9;
+  --signal-hero: #202530;
+  --signal-hero-text: #d9dfe9;
+  --signal-hero-muted: #9fa8ba;
+  --signal-hero-mark: #61a3f5;
+  --signal-hero-line: #323948;
+  --signal-page-surface: #1c2029;
+  --signal-sakura: #61a3f5;
 }
 
 .console-signal {
@@ -172,7 +171,7 @@ body:has(.console-signal) > .select-dropdown-portal {
 }
 
 .console-signal.signal-admin .table-scroll-container :is(th, td) {
-  padding: 12px 14px;
+  padding: 11px 12px;
   font-size: 13px;
 }
 

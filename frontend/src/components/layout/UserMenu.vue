@@ -70,6 +70,7 @@ import { useI18n } from 'vue-i18n'
 import type { DropdownMenuItem } from '@nuxt/ui'
 import { useLocale } from '@nuxt/ui/composables/useLocale'
 import { useAppStore, useAuthStore, useOnboardingStore } from '@/stores'
+import { useSubsiteOwnerAccess } from '@/composables/useSubsiteOwnerAccess'
 import { THEME_MODE_OPTIONS, useSiteColorMode, type ThemeMode } from '@/composables/useSiteTheme'
 import { availableLocales, setLocale } from '@/i18n'
 import { PROJECT_GITHUB_URL } from '@/constants/project'
@@ -87,6 +88,7 @@ const appStore = useAppStore()
 const authStore = useAuthStore()
 const onboardingStore = useOnboardingStore()
 const colorMode = useSiteColorMode()
+const { ownsSubsite } = useSubsiteOwnerAccess()
 
 const user = computed(() => authStore.user)
 const displayName = computed(() => user.value?.username || user.value?.email?.split('@')[0] || '')
@@ -97,7 +99,8 @@ const userInitials = computed(() => {
 const avatar = computed(() => ({
   src: user.value?.avatar_url?.trim() || undefined,
   alt: displayName.value,
-  text: userInitials.value
+  text: userInitials.value,
+  class: 'bg-accented/75 ring-1 ring-inset ring-default'
 }))
 const availableBalance = computed(() => Number(user.value?.balance || 0))
 const frozenBalance = computed(() => Number(user.value?.frozen_balance || 0))
@@ -125,7 +128,10 @@ const items = computed<DropdownMenuItem[][]>(() => {
 
   const links: DropdownMenuItem[] = [
     { label: t('nav.profile'), icon: 'i-lucide-user', to: '/profile' },
-    { label: t('nav.apiKeys'), icon: 'i-lucide-key-round', to: '/keys' }
+    { label: t('nav.apiKeys'), icon: 'i-lucide-key-round', to: '/keys' },
+    ...(ownsSubsite.value && !authStore.isSimpleMode
+      ? [{ label: t('nav.subsiteAdmin'), icon: 'i-lucide-store', to: '/subsite-admin' }]
+      : [])
   ]
 
   const preferences: DropdownMenuItem[] = [
@@ -196,8 +202,8 @@ function formatMoney(value: number) {
    hit area instead of the desktop 32px. */
 @media (pointer: coarse) {
   .header-user-button {
-    min-width: 40px;
-    min-height: 40px;
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 </style>

@@ -46,6 +46,8 @@ const (
 	FieldPlatform = "platform"
 	// FieldSubscriptionType holds the string denoting the subscription_type field in the database.
 	FieldSubscriptionType = "subscription_type"
+	// FieldDailyResetMode holds the string denoting the daily_reset_mode field in the database.
+	FieldDailyResetMode = "daily_reset_mode"
 	// FieldDailyLimitUsd holds the string denoting the daily_limit_usd field in the database.
 	FieldDailyLimitUsd = "daily_limit_usd"
 	// FieldWeeklyLimitUsd holds the string denoting the weekly_limit_usd field in the database.
@@ -86,8 +88,16 @@ const (
 	FieldVideoModelPrices = "video_model_prices"
 	// FieldWebSearchPricePerCall holds the string denoting the web_search_price_per_call field in the database.
 	FieldWebSearchPricePerCall = "web_search_price_per_call"
+	// FieldToolRateIndependent holds the string denoting the tool_rate_independent field in the database.
+	FieldToolRateIndependent = "tool_rate_independent"
+	// FieldToolRateMultiplier holds the string denoting the tool_rate_multiplier field in the database.
+	FieldToolRateMultiplier = "tool_rate_multiplier"
 	// FieldSearchPricePer1k holds the string denoting the search_price_per_1k field in the database.
 	FieldSearchPricePer1k = "search_price_per_1k"
+	// FieldFetchPricePer1k holds the string denoting the fetch_price_per_1k field in the database.
+	FieldFetchPricePer1k = "fetch_price_per_1k"
+	// FieldOcrPricePer1kPages holds the string denoting the ocr_price_per_1k_pages field in the database.
+	FieldOcrPricePer1kPages = "ocr_price_per_1k_pages"
 	// FieldSearchProviderBaseURL holds the string denoting the search_provider_base_url field in the database.
 	FieldSearchProviderBaseURL = "search_provider_base_url"
 	// FieldSearchProviderAPIKey holds the string denoting the search_provider_api_key field in the database.
@@ -126,12 +136,18 @@ const (
 	FieldCrossProtocolConversionEnabled = "cross_protocol_conversion_enabled"
 	// FieldReturnRequestedModel holds the string denoting the return_requested_model field in the database.
 	FieldReturnRequestedModel = "return_requested_model"
+	// FieldSaveResponseMsgID holds the string denoting the save_response_msg_id field in the database.
+	FieldSaveResponseMsgID = "save_response_msg_id"
 	// FieldAllowLive holds the string denoting the allow_live field in the database.
 	FieldAllowLive = "allow_live"
 	// FieldForceOpenaiFast holds the string denoting the force_openai_fast field in the database.
 	FieldForceOpenaiFast = "force_openai_fast"
 	// FieldFreeOpenaiFast holds the string denoting the free_openai_fast field in the database.
 	FieldFreeOpenaiFast = "free_openai_fast"
+	// FieldOpenaiFastMultiplier holds the string denoting the openai_fast_multiplier field in the database.
+	FieldOpenaiFastMultiplier = "openai_fast_multiplier"
+	// FieldOpenaiUltrafastMultiplier holds the string denoting the openai_ultrafast_multiplier field in the database.
+	FieldOpenaiUltrafastMultiplier = "openai_ultrafast_multiplier"
 	// FieldRequireOauthOnly holds the string denoting the require_oauth_only field in the database.
 	FieldRequireOauthOnly = "require_oauth_only"
 	// FieldRequirePrivacySet holds the string denoting the require_privacy_set field in the database.
@@ -158,6 +174,10 @@ const (
 	FieldProfitMinMargin = "profit_min_margin"
 	// FieldProfitSafetyBuffer holds the string denoting the profit_safety_buffer field in the database.
 	FieldProfitSafetyBuffer = "profit_safety_buffer"
+	// FieldSubsiteDistributable holds the string denoting the subsite_distributable field in the database.
+	FieldSubsiteDistributable = "subsite_distributable"
+	// FieldSubsiteMinRateMultiplier holds the string denoting the subsite_min_rate_multiplier field in the database.
+	FieldSubsiteMinRateMultiplier = "subsite_min_rate_multiplier"
 	// EdgeAPIKeys holds the string denoting the api_keys edge name in mutations.
 	EdgeAPIKeys = "api_keys"
 	// EdgeRedeemCodes holds the string denoting the redeem_codes edge name in mutations.
@@ -248,6 +268,7 @@ var Columns = []string{
 	FieldDuplicateOperationID,
 	FieldPlatform,
 	FieldSubscriptionType,
+	FieldDailyResetMode,
 	FieldDailyLimitUsd,
 	FieldWeeklyLimitUsd,
 	FieldMonthlyLimitUsd,
@@ -268,7 +289,11 @@ var Columns = []string{
 	FieldVideoPrice1080p,
 	FieldVideoModelPrices,
 	FieldWebSearchPricePerCall,
+	FieldToolRateIndependent,
+	FieldToolRateMultiplier,
 	FieldSearchPricePer1k,
+	FieldFetchPricePer1k,
+	FieldOcrPricePer1kPages,
 	FieldSearchProviderBaseURL,
 	FieldSearchProviderAPIKey,
 	FieldGrokModerationRefusalPrice,
@@ -288,9 +313,12 @@ var Columns = []string{
 	FieldAllowMessagesDispatch,
 	FieldCrossProtocolConversionEnabled,
 	FieldReturnRequestedModel,
+	FieldSaveResponseMsgID,
 	FieldAllowLive,
 	FieldForceOpenaiFast,
 	FieldFreeOpenaiFast,
+	FieldOpenaiFastMultiplier,
+	FieldOpenaiUltrafastMultiplier,
 	FieldRequireOauthOnly,
 	FieldRequirePrivacySet,
 	FieldDefaultMappedModel,
@@ -304,6 +332,8 @@ var Columns = []string{
 	FieldProfitControlEnabled,
 	FieldProfitMinMargin,
 	FieldProfitSafetyBuffer,
+	FieldSubsiteDistributable,
+	FieldSubsiteMinRateMultiplier,
 }
 
 var (
@@ -371,6 +401,10 @@ var (
 	DefaultSubscriptionType string
 	// SubscriptionTypeValidator is a validator for the "subscription_type" field. It is called by the builders before save.
 	SubscriptionTypeValidator func(string) error
+	// DefaultDailyResetMode holds the default value on creation for the "daily_reset_mode" field.
+	DefaultDailyResetMode string
+	// DailyResetModeValidator is a validator for the "daily_reset_mode" field. It is called by the builders before save.
+	DailyResetModeValidator func(string) error
 	// DefaultDefaultValidityDays holds the default value on creation for the "default_validity_days" field.
 	DefaultDefaultValidityDays int
 	// DefaultAllowImageGeneration holds the default value on creation for the "allow_image_generation" field.
@@ -389,8 +423,16 @@ var (
 	DefaultVideoRateIndependent bool
 	// DefaultVideoRateMultiplier holds the default value on creation for the "video_rate_multiplier" field.
 	DefaultVideoRateMultiplier float64
+	// DefaultToolRateIndependent holds the default value on creation for the "tool_rate_independent" field.
+	DefaultToolRateIndependent bool
+	// DefaultToolRateMultiplier holds the default value on creation for the "tool_rate_multiplier" field.
+	DefaultToolRateMultiplier float64
 	// SearchPricePer1kValidator is a validator for the "search_price_per_1k" field. It is called by the builders before save.
 	SearchPricePer1kValidator func(float64) error
+	// FetchPricePer1kValidator is a validator for the "fetch_price_per_1k" field. It is called by the builders before save.
+	FetchPricePer1kValidator func(float64) error
+	// OcrPricePer1kPagesValidator is a validator for the "ocr_price_per_1k_pages" field. It is called by the builders before save.
+	OcrPricePer1kPagesValidator func(float64) error
 	// GrokModerationRefusalPriceValidator is a validator for the "grok_moderation_refusal_price" field. It is called by the builders before save.
 	GrokModerationRefusalPriceValidator func(float64) error
 	// AudioRealtimePricePerMinValidator is a validator for the "audio_realtime_price_per_min" field. It is called by the builders before save.
@@ -417,6 +459,8 @@ var (
 	DefaultCrossProtocolConversionEnabled bool
 	// DefaultReturnRequestedModel holds the default value on creation for the "return_requested_model" field.
 	DefaultReturnRequestedModel bool
+	// DefaultSaveResponseMsgID holds the default value on creation for the "save_response_msg_id" field.
+	DefaultSaveResponseMsgID bool
 	// DefaultAllowLive holds the default value on creation for the "allow_live" field.
 	DefaultAllowLive bool
 	// DefaultForceOpenaiFast holds the default value on creation for the "force_openai_fast" field.
@@ -455,6 +499,8 @@ var (
 	DefaultProfitMinMargin float64
 	// DefaultProfitSafetyBuffer holds the default value on creation for the "profit_safety_buffer" field.
 	DefaultProfitSafetyBuffer float64
+	// DefaultSubsiteDistributable holds the default value on creation for the "subsite_distributable" field.
+	DefaultSubsiteDistributable bool
 )
 
 // OrderOption defines the ordering options for the Group queries.
@@ -538,6 +584,11 @@ func ByPlatform(opts ...sql.OrderTermOption) OrderOption {
 // BySubscriptionType orders the results by the subscription_type field.
 func BySubscriptionType(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSubscriptionType, opts...).ToFunc()
+}
+
+// ByDailyResetMode orders the results by the daily_reset_mode field.
+func ByDailyResetMode(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDailyResetMode, opts...).ToFunc()
 }
 
 // ByDailyLimitUsd orders the results by the daily_limit_usd field.
@@ -635,9 +686,29 @@ func ByWebSearchPricePerCall(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldWebSearchPricePerCall, opts...).ToFunc()
 }
 
+// ByToolRateIndependent orders the results by the tool_rate_independent field.
+func ByToolRateIndependent(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldToolRateIndependent, opts...).ToFunc()
+}
+
+// ByToolRateMultiplier orders the results by the tool_rate_multiplier field.
+func ByToolRateMultiplier(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldToolRateMultiplier, opts...).ToFunc()
+}
+
 // BySearchPricePer1k orders the results by the search_price_per_1k field.
 func BySearchPricePer1k(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSearchPricePer1k, opts...).ToFunc()
+}
+
+// ByFetchPricePer1k orders the results by the fetch_price_per_1k field.
+func ByFetchPricePer1k(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldFetchPricePer1k, opts...).ToFunc()
+}
+
+// ByOcrPricePer1kPages orders the results by the ocr_price_per_1k_pages field.
+func ByOcrPricePer1kPages(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldOcrPricePer1kPages, opts...).ToFunc()
 }
 
 // BySearchProviderBaseURL orders the results by the search_provider_base_url field.
@@ -720,6 +791,11 @@ func ByReturnRequestedModel(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldReturnRequestedModel, opts...).ToFunc()
 }
 
+// BySaveResponseMsgID orders the results by the save_response_msg_id field.
+func BySaveResponseMsgID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSaveResponseMsgID, opts...).ToFunc()
+}
+
 // ByAllowLive orders the results by the allow_live field.
 func ByAllowLive(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldAllowLive, opts...).ToFunc()
@@ -733,6 +809,16 @@ func ByForceOpenaiFast(opts ...sql.OrderTermOption) OrderOption {
 // ByFreeOpenaiFast orders the results by the free_openai_fast field.
 func ByFreeOpenaiFast(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldFreeOpenaiFast, opts...).ToFunc()
+}
+
+// ByOpenaiFastMultiplier orders the results by the openai_fast_multiplier field.
+func ByOpenaiFastMultiplier(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldOpenaiFastMultiplier, opts...).ToFunc()
+}
+
+// ByOpenaiUltrafastMultiplier orders the results by the openai_ultrafast_multiplier field.
+func ByOpenaiUltrafastMultiplier(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldOpenaiUltrafastMultiplier, opts...).ToFunc()
 }
 
 // ByRequireOauthOnly orders the results by the require_oauth_only field.
@@ -778,6 +864,16 @@ func ByProfitMinMargin(opts ...sql.OrderTermOption) OrderOption {
 // ByProfitSafetyBuffer orders the results by the profit_safety_buffer field.
 func ByProfitSafetyBuffer(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldProfitSafetyBuffer, opts...).ToFunc()
+}
+
+// BySubsiteDistributable orders the results by the subsite_distributable field.
+func BySubsiteDistributable(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSubsiteDistributable, opts...).ToFunc()
+}
+
+// BySubsiteMinRateMultiplier orders the results by the subsite_min_rate_multiplier field.
+func BySubsiteMinRateMultiplier(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSubsiteMinRateMultiplier, opts...).ToFunc()
 }
 
 // ByAPIKeysCount orders the results by api_keys count.

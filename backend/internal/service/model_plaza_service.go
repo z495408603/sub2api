@@ -13,11 +13,12 @@ import (
 // 管理员给模型配过价时改显示配置价，见 configuredReferencePricing：
 // 分组价卡生效时 Custom=true；渠道定价生效时用渠道价，不打标记。
 type PlazaOfficialPricing struct {
-	InputPrice        *float64
-	OutputPrice       *float64
-	CacheWritePrice   *float64 // 5m 缓存写入（= LiteLLM cache_creation）
-	CacheWrite1hPrice *float64 // 1h 缓存写入，仅计费会区分 5m/1h 时给出
-	CacheReadPrice    *float64
+	InputPrice         *float64
+	OutputPrice        *float64
+	CacheWritePrice    *float64 // 5m 缓存写入（= LiteLLM cache_creation）
+	CacheWrite1hPrice  *float64 // 1h 缓存写入，仅计费会区分 5m/1h 时给出
+	CacheWrite12hPrice *float64 // OpenAI 12h 缓存写入，未配置时为空（沿用通用写入价）
+	CacheReadPrice     *float64
 	// Intervals 长上下文阶梯（多档时给出）。目录价不受分组开关影响；
 	// 配置价（分组价卡/渠道改价）取计费阶梯表，与实付逐档对应。
 	Intervals []PricingInterval
@@ -62,6 +63,14 @@ type PlazaGroup struct {
 	// = 档位价 × ImageRateMultiplier，不乘分组/用户专属倍率（与计费口径一致）。
 	ImageRateIndependent bool
 	ImageRateMultiplier  float64
+	// 视频按秒实付倍率：VideoRateIndependent 为 true 时，视频按秒计费模型的实付
+	// = 档位价 × VideoRateMultiplier，不乘分组/用户专属倍率（与计费口径一致）。
+	VideoRateIndependent bool
+	VideoRateMultiplier  float64
+	// 工具端点独立倍率：ToolRateIndependent 为 true 时，DeepSeek 工具端点的实付
+	// = 工具单价 × ToolRateMultiplier，不乘分组/用户专属倍率（与计费口径一致）。
+	ToolRateIndependent bool
+	ToolRateMultiplier  float64
 	// LongContextPricingEnabled 分组是否按上下文长度应用阶梯价；关闭时模型展示的是最低档。
 	LongContextPricingEnabled bool
 	Models                    []PlazaModel
@@ -145,6 +154,10 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 			IsExclusive:               g.IsExclusive,
 			ImageRateIndependent:      g.ImageRateIndependent,
 			ImageRateMultiplier:       g.ImageRateMultiplier,
+			VideoRateIndependent:      g.VideoRateIndependent,
+			VideoRateMultiplier:       g.VideoRateMultiplier,
+			ToolRateIndependent:       g.ToolRateIndependent,
+			ToolRateMultiplier:        g.ToolRateMultiplier,
 			LongContextPricingEnabled: g.LongContextPricingEnabled,
 		}
 		groupEnt[g.ID] = g
@@ -212,15 +225,17 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 		if len(pg.Models) == 0 {
 			continue
 		}
+		g := groupEnt[gid]
+		appendDeepSeekToolPlazaModels(pg, g)
 		sort.SliceStable(pg.Models, func(i, j int) bool {
 			if pg.Models[i].Name != pg.Models[j].Name {
 				return pg.Models[i].Name < pg.Models[j].Name
 			}
 			return pg.Models[i].Platform < pg.Models[j].Platform
 		})
-		g := groupEnt[gid]
 		for j := range pg.Models {
-			if pricingNeedsFallback(pg.Models[j].Pricing) {
+			isDeepSeekTool := g != nil && g.Platform == PlatformDeepseek && IsDeepSeekToolLabel(pg.Models[j].Name)
+			if !isDeepSeekTool && pricingNeedsFallback(pg.Models[j].Pricing) {
 				one := []SupportedModel{{
 					Name:     pg.Models[j].Name,
 					Platform: pg.Models[j].Platform,
@@ -230,8 +245,12 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 				pg.Models[j].Pricing = one[0].Pricing
 			}
 			sched := s.fillDisplayPricing(ctx, &pg.Models[j], g)
-			official := s.lookupOfficialPricing(ctx, pg.Models[j].Name, officialMemo)
-			pg.Models[j].OfficialPricing = configuredReferencePricing(official, sched)
+			if isDeepSeekTool {
+				pg.Models[j].OfficialPricing = nil
+			} else {
+				official := s.lookupOfficialPricing(ctx, pg.Models[j].Name, officialMemo)
+				pg.Models[j].OfficialPricing = configuredReferencePricing(official, sched)
+			}
 			pg.Models[j].Metadata = s.resolvePlazaMetadata(ctx, pg.Models[j].Platform, pg.Models[j].Name, metadataMemo)
 		}
 		out = append(out, *pg)
@@ -272,8 +291,20 @@ func (s *ModelPlazaService) resolvePlazaMetadata(ctx context.Context, platform, 
 
 // fillDisplayPricing 把模型的展示定价换成实收口径：
 // token 模型取计费阶梯表（单价与档位均由真实计费函数得出），
-// 图片/按次模型（或阶梯表不可用时）沿用渠道定价与分组图片档位价。
+// 按次/图片/视频按秒模型（或阶梯表不可用时）按与计费一致的解析链合成展示定价。
 func (s *ModelPlazaService) fillDisplayPricing(ctx context.Context, m *PlazaModel, g *Group) *ContextPricingSchedule {
+	if m != nil && g != nil && g.Platform == PlatformDeepseek && IsDeepSeekToolLabel(m.Name) {
+		if toolPricing := s.plazaDeepSeekToolDisplayPricing(ctx, m.Name, g); toolPricing != nil {
+			m.Pricing = toolPricing
+			return nil
+		}
+	}
+	if m != nil && strings.EqualFold(strings.TrimSpace(m.Name), MiniMaxH3PriceFamily) {
+		if h3 := plazaMiniMaxH3DisplayPricing(g); h3 != nil {
+			m.Pricing = h3
+			return nil
+		}
+	}
 	if s.billingService != nil && s.resolver != nil {
 		sched, err := s.billingService.ResolveContextPricingSchedule(ctx, s.resolver, ContextPricingScheduleInput{
 			Model:    m.Name,
@@ -281,6 +312,12 @@ func (s *ModelPlazaService) fillDisplayPricing(ctx context.Context, m *PlazaMode
 			Platform: m.Platform,
 		})
 		if err == nil && sched != nil && len(sched.Tiers) > 0 {
+			if !scheduleHasAnyTokenPrice(sched) {
+				if nonToken := s.plazaNonTokenDisplayPricing(ctx, m, g); nonToken != nil && isNonTokenBillingMode(nonToken.BillingMode) {
+					m.Pricing = withDefaultMaxReasoningEffortMultiplier(nonToken, m.Name)
+					return nil
+				}
+			}
 			m.Pricing = withDefaultMaxReasoningEffortMultiplier(plazaPricingFromSchedule(m.Pricing, sched), m.Name)
 			if len(sched.Tiers) > 1 {
 				m.LongContextBasis = sched.Basis
@@ -289,7 +326,351 @@ func (s *ModelPlazaService) fillDisplayPricing(ctx context.Context, m *PlazaMode
 			return sched
 		}
 	}
-	m.Pricing = withDefaultMaxReasoningEffortMultiplier(plazaImageDisplayPricing(m.Pricing, g), m.Name)
+	m.Pricing = withDefaultMaxReasoningEffortMultiplier(s.plazaNonTokenDisplayPricing(ctx, m, g), m.Name)
+	return nil
+}
+
+func scheduleHasAnyTokenPrice(sched *ContextPricingSchedule) bool {
+	if sched == nil {
+		return false
+	}
+	for _, t := range sched.Tiers {
+		if t.Input != nil || t.Output != nil || t.CacheWrite != nil ||
+			t.CacheWrite1h != nil || t.CacheWrite12h != nil || t.CacheRead != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonTokenBillingMode(mode BillingMode) bool {
+	return mode == BillingModePerRequest || mode == BillingModeImage || mode == BillingModeVideo
+}
+
+// plazaNonTokenDisplayPricing 为按次/图片/视频按秒模型合成展示定价，解析顺序与计费对齐：
+// MiniMax-H3 分组专表 / 分组价卡 > 分组媒体价表（图片/视频）> 渠道价卡 > 视频内置默认价。
+func (s *ModelPlazaService) plazaNonTokenDisplayPricing(ctx context.Context, m *PlazaModel, g *Group) *ChannelModelPricing {
+	if m == nil {
+		return nil
+	}
+	if g != nil && g.Platform == PlatformDeepseek && IsDeepSeekToolLabel(m.Name) {
+		if toolPricing := s.plazaDeepSeekToolDisplayPricing(ctx, m.Name, g); toolPricing != nil {
+			return toolPricing
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(m.Name), MiniMaxH3PriceFamily) {
+		if h3 := plazaMiniMaxH3DisplayPricing(g); h3 != nil {
+			return h3
+		}
+	}
+	if s.resolver != nil {
+		resolveCtx := ctx
+		if resolveCtx == nil {
+			resolveCtx = context.Background()
+		}
+		if m.Platform != "" {
+			resolveCtx = WithResolvedTargetPlatform(resolveCtx, m.Platform)
+		}
+		input := PricingInput{Model: m.Name, Group: g}
+		if g != nil {
+			gid := g.ID
+			input.GroupID = &gid
+		}
+		if resolved := s.resolver.Resolve(resolveCtx, input); resolved != nil && isNonTokenBillingMode(resolved.Mode) {
+			card := plazaPricingFromResolvedNonToken(resolved)
+			if resolved.Source == PricingSourceGroup {
+				return card
+			}
+			switch resolved.Mode {
+			case BillingModeImage:
+				return plazaImageDisplayPricing(card, g)
+			case BillingModeVideo:
+				return plazaVideoDisplayPricing(card, m.Name, g, s.billingService)
+			case BillingModePerRequest:
+				if CanonicalGrokImagineVideoPriceFamily(m.Name) != "" && hasConfiguredGroupVideoPrice(g, m.Name) {
+					if video := plazaGroupOnlyVideoDisplayPricing(m.Name, g, s.billingService); video != nil {
+						return video
+					}
+				}
+				return card
+			}
+		}
+	} else if groupCard := matchGroupModelPricing(g, m.Name); groupCard != nil && isNonTokenBillingMode(groupCard.BillingMode) {
+		return plazaPricingFromNonTokenCard(groupCard)
+	}
+
+	if m.Pricing != nil {
+		switch m.Pricing.BillingMode {
+		case BillingModeImage:
+			return plazaImageDisplayPricing(m.Pricing, g)
+		case BillingModeVideo:
+			return plazaVideoDisplayPricing(m.Pricing, m.Name, g, s.billingService)
+		case BillingModePerRequest:
+			if CanonicalGrokImagineVideoPriceFamily(m.Name) != "" && hasConfiguredGroupVideoPrice(g, m.Name) {
+				if video := plazaGroupOnlyVideoDisplayPricing(m.Name, g, s.billingService); video != nil {
+					return video
+				}
+			}
+			return plazaPricingFromNonTokenCard(m.Pricing)
+		}
+	}
+
+	if video := plazaGroupOnlyVideoDisplayPricing(m.Name, g, s.billingService); video != nil {
+		return video
+	}
+	return m.Pricing
+}
+
+func plazaPricingFromResolvedNonToken(resolved *ResolvedPricing) *ChannelModelPricing {
+	if resolved == nil {
+		return nil
+	}
+	out := &ChannelModelPricing{
+		BillingMode: resolved.Mode,
+	}
+	if resolved.channelPricing != nil {
+		out.PerRequestPrice = clonePricingFloat64(resolved.channelPricing.PerRequestPrice)
+		out.MaxReasoningEffortMultiplier = clonePricingFloat64(resolved.channelPricing.MaxReasoningEffortMultiplier)
+	} else if resolved.DefaultPerRequestPrice > 0 {
+		v := resolved.DefaultPerRequestPrice
+		out.PerRequestPrice = &v
+	}
+	if len(resolved.RequestTiers) > 0 {
+		out.Intervals = make([]PricingInterval, 0, len(resolved.RequestTiers))
+		for _, iv := range resolved.RequestTiers {
+			if iv.PerRequestPrice == nil {
+				continue
+			}
+			out.Intervals = append(out.Intervals, clonePricingInterval(iv))
+		}
+	}
+	return out
+}
+
+func plazaPricingFromNonTokenCard(card *ChannelModelPricing) *ChannelModelPricing {
+	if card == nil {
+		return nil
+	}
+	out := &ChannelModelPricing{
+		BillingMode:                  card.BillingMode,
+		PerRequestPrice:              clonePricingFloat64(card.PerRequestPrice),
+		MaxReasoningEffortMultiplier: clonePricingFloat64(card.MaxReasoningEffortMultiplier),
+	}
+	if len(card.Intervals) > 0 {
+		out.Intervals = make([]PricingInterval, 0, len(card.Intervals))
+		for _, iv := range card.Intervals {
+			if iv.PerRequestPrice == nil {
+				continue
+			}
+			out.Intervals = append(out.Intervals, clonePricingInterval(iv))
+		}
+	}
+	return out
+}
+
+func hasConfiguredGroupVideoPrice(g *Group, modelName string) bool {
+	if g == nil {
+		return false
+	}
+	return g.GetVideoPriceForModel(modelName, VideoBillingResolution480P) != nil ||
+		g.GetVideoPriceForModel(modelName, VideoBillingResolution720P) != nil ||
+		g.GetVideoPriceForModel(modelName, VideoBillingResolution1080P) != nil
+}
+
+// plazaVideoDisplayPricing 为视频按秒计费模型合成展示定价，使分辨率档位价与实收口径一致：
+// 每档（480p/720p/1080p）单价 = 分组视频价（按模型优先，次分组默认）> 渠道同档位价 > 渠道默认每秒价 > 内置默认价。
+// 分组未配任何视频价、或定价非视频模式时原样返回。返回克隆，不修改入参。
+func plazaVideoDisplayPricing(p *ChannelModelPricing, modelName string, g *Group, bs *BillingService) *ChannelModelPricing {
+	if p == nil || g == nil || p.BillingMode != BillingModeVideo {
+		return p
+	}
+	p480 := g.GetVideoPriceForModel(modelName, VideoBillingResolution480P)
+	p720 := g.GetVideoPriceForModel(modelName, VideoBillingResolution720P)
+	p1080 := g.GetVideoPriceForModel(modelName, VideoBillingResolution1080P)
+	if p480 == nil && p720 == nil && p1080 == nil {
+		return p
+	}
+	channelTierPrice := func(label string) *float64 {
+		for i := range p.Intervals {
+			if p.Intervals[i].PerRequestPrice == nil {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(p.Intervals[i].TierLabel), label) {
+				return p.Intervals[i].PerRequestPrice
+			}
+			if norm, ok := LookupVideoBillingResolution(p.Intervals[i].TierLabel); ok && norm == label {
+				return p.Intervals[i].PerRequestPrice
+			}
+		}
+		return p.PerRequestPrice
+	}
+	tiers := []struct {
+		label      string
+		groupPrice *float64
+	}{
+		{VideoBillingResolution480P, p480},
+		{VideoBillingResolution720P, p720},
+		{VideoBillingResolution1080P, p1080},
+	}
+	clone := p.Clone()
+	clone.Intervals = make([]PricingInterval, 0, len(tiers))
+	for i, t := range tiers {
+		price := t.groupPrice
+		if price == nil {
+			price = channelTierPrice(t.label)
+		}
+		if price == nil && bs != nil {
+			if def, ok := getDefaultGrokImagineVideoPrice(modelName, t.label); ok {
+				price = &def
+			}
+		}
+		if price == nil {
+			continue
+		}
+		v := *price
+		clone.Intervals = append(clone.Intervals, PricingInterval{
+			TierLabel:       t.label,
+			PerRequestPrice: &v,
+			SortOrder:       i,
+		})
+	}
+	return &clone
+}
+
+func plazaGroupOnlyVideoDisplayPricing(modelName string, g *Group, bs *BillingService) *ChannelModelPricing {
+	if strings.EqualFold(strings.TrimSpace(modelName), MiniMaxH3PriceFamily) {
+		return plazaMiniMaxH3DisplayPricing(g)
+	}
+	family := CanonicalGrokImagineVideoPriceFamily(modelName)
+	normalizedModelPrices := map[string]map[string]float64(nil)
+	if g != nil && len(g.VideoModelPrices) > 0 {
+		normalizedModelPrices = NormalizeVideoModelPrices(g.VideoModelPrices)
+	}
+	modelKey := family
+	if modelKey == "" {
+		modelKey = strings.ToLower(strings.TrimSpace(modelName))
+	}
+	hasExplicitModelVideoPrice := modelKey != "" && len(normalizedModelPrices[modelKey]) > 0
+	if family == "" && !hasExplicitModelVideoPrice {
+		return nil
+	}
+	lookup := func(res string) *float64 {
+		if price := LookupVideoModelPrice(normalizedModelPrices, modelName, res); price != nil {
+			return price
+		}
+		if g != nil {
+			return g.GetVideoPrice(res)
+		}
+		return nil
+	}
+	p480 := lookup(VideoBillingResolution480P)
+	p720 := lookup(VideoBillingResolution720P)
+	p1080 := lookup(VideoBillingResolution1080P)
+	if p480 == nil && p720 == nil && p1080 == nil && (family == "" || bs == nil) {
+		return nil
+	}
+	tiers := []struct {
+		label      string
+		groupPrice *float64
+		optional   bool
+	}{
+		{VideoBillingResolution480P, p480, family == ""},
+		{VideoBillingResolution720P, p720, family == ""},
+		{VideoBillingResolution1080P, p1080, family == "" || family == VideoPriceFamilyGrokImagineVideo},
+	}
+	intervals := make([]PricingInterval, 0, len(tiers))
+	for i, t := range tiers {
+		price := t.groupPrice
+		if price == nil && !t.optional && bs != nil {
+			if def, ok := getDefaultGrokImagineVideoPrice(modelName, t.label); ok {
+				price = &def
+			}
+		}
+		if price == nil {
+			continue
+		}
+		v := *price
+		intervals = append(intervals, PricingInterval{
+			TierLabel:       t.label,
+			PerRequestPrice: &v,
+			SortOrder:       i,
+		})
+	}
+	if len(intervals) == 0 {
+		return nil
+	}
+	return &ChannelModelPricing{
+		BillingMode: BillingModeVideo,
+		Intervals:   intervals,
+	}
+}
+
+func appendDeepSeekToolPlazaModels(pg *PlazaGroup, g *Group) {
+	if pg == nil || g == nil || g.Platform != PlatformDeepseek {
+		return
+	}
+	existing := make(map[string]struct{}, len(pg.Models))
+	for i := range pg.Models {
+		existing[strings.ToLower(strings.TrimSpace(pg.Models[i].Name))] = struct{}{}
+	}
+	for _, toolModel := range DeepSeekToolCatalogOrder {
+		if _, ok := existing[toolModel]; ok {
+			continue
+		}
+		pg.Models = append(pg.Models, PlazaModel{
+			Name:     toolModel,
+			Platform: PlatformDeepseek,
+		})
+	}
+}
+
+func (s *ModelPlazaService) plazaDeepSeekToolDisplayPricing(ctx context.Context, modelName string, g *Group) *ChannelModelPricing {
+	unitPrice, ok := ResolveDeepSeekToolUnitPrice(ctx, s.resolver, g, modelName)
+	if !ok {
+		return nil
+	}
+	p := unitPrice
+	return &ChannelModelPricing{
+		BillingMode:     BillingModePerRequest,
+		PerRequestPrice: &p,
+	}
+}
+
+func plazaMiniMaxH3DisplayPricing(g *Group) *ChannelModelPricing {
+	if g == nil || len(g.VideoModelPrices) == 0 {
+		return nil
+	}
+	tariff := NormalizeVideoModelPrices(g.VideoModelPrices)[MiniMaxH3PriceFamily]
+	if len(tariff) != 1 {
+		return nil
+	}
+	for key, price := range tariff {
+		if price < 0 || math.IsNaN(price) || math.IsInf(price, 0) {
+			return nil
+		}
+		v := price
+		if key == MiniMaxH3PerSecond {
+			return &ChannelModelPricing{
+				BillingMode:     BillingModeVideo,
+				PerRequestPrice: &v,
+			}
+		}
+		if key == MiniMaxH3PerRequest {
+			return &ChannelModelPricing{
+				BillingMode:     BillingModePerRequest,
+				PerRequestPrice: &v,
+			}
+		}
+		if sec, ok := miniMaxH3RequestSeconds(key); ok {
+			return &ChannelModelPricing{
+				BillingMode: BillingModePerRequest,
+				Intervals: []PricingInterval{{
+					TierLabel:       fmt.Sprintf("%ds", sec),
+					PerRequestPrice: &v,
+				}},
+			}
+		}
+	}
 	return nil
 }
 
@@ -324,12 +705,13 @@ func configuredReferencePricing(official *PlazaOfficialPricing, sched *ContextPr
 func referencePricingFromSchedule(sched *ContextPricingSchedule, custom bool) *PlazaOfficialPricing {
 	first := sched.Tiers[0]
 	ref := &PlazaOfficialPricing{
-		InputPrice:        first.Input,
-		OutputPrice:       first.Output,
-		CacheWritePrice:   first.CacheWrite,
-		CacheWrite1hPrice: first.CacheWrite1h,
-		CacheReadPrice:    first.CacheRead,
-		Custom:            custom,
+		InputPrice:         first.Input,
+		OutputPrice:        first.Output,
+		CacheWritePrice:    first.CacheWrite,
+		CacheWrite1hPrice:  first.CacheWrite1h,
+		CacheWrite12hPrice: first.CacheWrite12h,
+		CacheReadPrice:     first.CacheRead,
+		Custom:             custom,
 	}
 	if len(sched.Tiers) > 1 {
 		ref.Intervals = plazaIntervalsFromTiers(sched.Tiers)
@@ -392,6 +774,7 @@ func plazaPricingFromSchedule(raw *ChannelModelPricing, sched *ContextPricingSch
 	out.OutputPrice = first.Output
 	out.CacheWritePrice = first.CacheWrite
 	out.CacheWrite1hPrice = first.CacheWrite1h
+	out.CacheWrite12hPrice = first.CacheWrite12h
 	out.CacheReadPrice = first.CacheRead
 	if len(sched.Tiers) > 1 {
 		out.Intervals = plazaIntervalsFromTiers(sched.Tiers)
@@ -403,15 +786,16 @@ func plazaIntervalsFromTiers(tiers []ContextPricingTier) []PricingInterval {
 	intervals := make([]PricingInterval, 0, len(tiers))
 	for i, t := range tiers {
 		intervals = append(intervals, PricingInterval{
-			MinTokens:         t.MinTokens,
-			MaxTokens:         t.MaxTokens,
-			TierLabel:         t.Label,
-			InputPrice:        t.Input,
-			OutputPrice:       t.Output,
-			CacheWritePrice:   t.CacheWrite,
-			CacheWrite1hPrice: t.CacheWrite1h,
-			CacheReadPrice:    t.CacheRead,
-			SortOrder:         i,
+			MinTokens:          t.MinTokens,
+			MaxTokens:          t.MaxTokens,
+			TierLabel:          t.Label,
+			InputPrice:         t.Input,
+			OutputPrice:        t.Output,
+			CacheWritePrice:    t.CacheWrite,
+			CacheWrite1hPrice:  t.CacheWrite1h,
+			CacheWrite12hPrice: t.CacheWrite12h,
+			CacheReadPrice:     t.CacheRead,
+			SortOrder:          i,
 		})
 	}
 	return intervals
@@ -486,6 +870,11 @@ func (s *ModelPlazaService) lookupOfficialPricing(ctx context.Context, modelName
 		if mp.SupportsCacheBreakdown {
 			result.CacheWrite1hPrice = nonZeroPtr(mp.CacheCreation1hPrice)
 		}
+		// 12h 价只在管理员配置或 GPT-5.6/GPT-6 的 2.5 倍兜底时有值；
+		// nil 表示沿用通用写入价，不单独展示。
+		if mp.CacheCreation12hPricePerToken != nil && *mp.CacheCreation12hPricePerToken > 0 {
+			result.CacheWrite12hPrice = mp.CacheCreation12hPricePerToken
+		}
 		if s.resolver != nil {
 			sched, schedErr := s.billingService.ResolveContextPricingSchedule(ctx, s.resolver, ContextPricingScheduleInput{Model: modelName})
 			if schedErr == nil && sched != nil && len(sched.Tiers) > 1 {
@@ -493,7 +882,7 @@ func (s *ModelPlazaService) lookupOfficialPricing(ctx context.Context, modelName
 			}
 		}
 		if result.InputPrice == nil && result.OutputPrice == nil && result.CacheWritePrice == nil &&
-			result.CacheWrite1hPrice == nil && result.CacheReadPrice == nil && len(result.Intervals) == 0 {
+			result.CacheWrite1hPrice == nil && result.CacheWrite12hPrice == nil && result.CacheReadPrice == nil && len(result.Intervals) == 0 {
 			result = nil
 		}
 	}

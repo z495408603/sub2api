@@ -23,6 +23,55 @@ func resetViperWithJWTSecret(t *testing.T) {
 	t.Setenv("JWT_SECRET", strings.Repeat("x", 32))
 }
 
+func TestLoadDefaultMinOutputTokens(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 128, cfg.Gateway.MinOutputTokens)
+}
+
+func TestValidateMinOutputTokensMinimum(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	cfg.Gateway.MinOutputTokens = 15
+	require.EqualError(t, cfg.Validate(), "gateway.min_output_tokens must be at least 16 when set")
+}
+
+func TestValidateMinOutputTokensAllowsZero(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	cfg.Gateway.MinOutputTokens = 0
+	require.NoError(t, cfg.Validate())
+}
+
+func TestLoadGeminiSameAccountRetries(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 4, cfg.Gateway.MaxSameAccountRetriesGemini)
+
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_MAX_SAME_ACCOUNT_RETRIES_GEMINI", "0")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.Zero(t, cfg.Gateway.MaxSameAccountRetriesGemini)
+}
+
+func TestValidateGeminiSameAccountRetriesRange(t *testing.T) {
+	for _, tc := range []struct {
+		value int
+		want  string
+	}{{-1, "gateway.max_same_account_retries_gemini must be between 0-10"}, {11, "gateway.max_same_account_retries_gemini must be between 0-10"}} {
+		resetViperWithJWTSecret(t)
+		cfg, err := Load()
+		require.NoError(t, err)
+		cfg.Gateway.MaxSameAccountRetriesGemini = tc.value
+		require.EqualError(t, cfg.Validate(), tc.want)
+	}
+}
+
 func TestLoadDefaultModelsListReadMaxBytes(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	cfg, err := Load()
@@ -50,6 +99,52 @@ func TestLoadDefaultsSchedulerRequestFreshnessDisabled(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.False(t, cfg.Gateway.Scheduling.RequestFreshnessEnabled)
+}
+
+// 合并结算开关默认关闭；积压保护阈值有保守默认值，但只有开关打开才会生效。
+func TestLoadBalanceMergeSettlementGuardDefaults(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.False(t, cfg.Billing.BalanceMergeSettlementEnabled)
+	require.Equal(t, 20000, cfg.Billing.BalanceMergeSettlementMaxBacklog)
+	require.Equal(t, 30, cfg.Billing.BalanceMergeSettlementMaxAgeSeconds)
+}
+
+func TestLoadBalanceMergeSettlementGuardEnvOverrides(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("BILLING_BALANCE_MERGE_SETTLEMENT_MAX_BACKLOG", "1234")
+	t.Setenv("BILLING_BALANCE_MERGE_SETTLEMENT_MAX_AGE_SECONDS", "0")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 1234, cfg.Billing.BalanceMergeSettlementMaxBacklog)
+	require.Equal(t, 0, cfg.Billing.BalanceMergeSettlementMaxAgeSeconds)
+}
+
+func TestLoadBalanceMergeSettlementGuardUpperBounds(t *testing.T) {
+	t.Run("accepts exact upper bounds", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("BILLING_BALANCE_MERGE_SETTLEMENT_MAX_BACKLOG", "1000000")
+		t.Setenv("BILLING_BALANCE_MERGE_SETTLEMENT_MAX_AGE_SECONDS", "86400")
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, 1_000_000, cfg.Billing.BalanceMergeSettlementMaxBacklog)
+		require.Equal(t, 86400, cfg.Billing.BalanceMergeSettlementMaxAgeSeconds)
+	})
+
+	t.Run("rejects backlog above upper bound", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("BILLING_BALANCE_MERGE_SETTLEMENT_MAX_BACKLOG", "1000001")
+		_, err := Load()
+		require.ErrorContains(t, err, "billing.balance_merge_settlement_max_backlog")
+	})
+
+	t.Run("rejects max age above upper bound", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("BILLING_BALANCE_MERGE_SETTLEMENT_MAX_AGE_SECONDS", "86401")
+		_, err := Load()
+		require.ErrorContains(t, err, "billing.balance_merge_settlement_max_age_seconds")
+	})
 }
 
 func TestLoadSchedulerRequestFreshnessCanBeEnabledForEmergencyCompatibility(t *testing.T) {
@@ -132,6 +227,73 @@ func TestLoadRedisUsernameFromEnvironment(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, "app-user", cfg.Redis.Username)
+}
+
+// 连接池默认值：生产里 go-redis 连接数只涨不缩、池耗尽时请求长时间排队，这些默认值是修法的一部分。
+func TestLoadRedisPoolDefaults(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+
+	require.Equal(t, 512, cfg.Redis.PoolSize)
+	require.Equal(t, 8, cfg.Redis.MinIdleConns)
+	require.Equal(t, 64, cfg.Redis.MaxIdleConns)
+	require.True(t, cfg.Redis.PoolFIFO)
+	require.Equal(t, 1000, cfg.Redis.PoolTimeoutMS)
+	require.Equal(t, 300, cfg.Redis.ConnMaxIdleTimeSeconds)
+	require.Equal(t, 1800, cfg.Redis.ConnMaxLifetimeSeconds)
+	require.Equal(t, 60, cfg.Redis.PoolStatsIntervalSeconds)
+	// 超时三件套保持原值。
+	require.Equal(t, 5, cfg.Redis.DialTimeoutSeconds)
+	require.Equal(t, 3, cfg.Redis.ReadTimeoutSeconds)
+	require.Equal(t, 3, cfg.Redis.WriteTimeoutSeconds)
+}
+
+func TestLoadRedisPoolSettingsFromEnvironment(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("REDIS_POOL_SIZE", "300")
+	t.Setenv("REDIS_MIN_IDLE_CONNS", "4")
+	t.Setenv("REDIS_MAX_IDLE_CONNS", "32")
+	t.Setenv("REDIS_POOL_FIFO", "false")
+	t.Setenv("REDIS_POOL_TIMEOUT_MS", "250")
+	t.Setenv("REDIS_CONN_MAX_IDLE_TIME_SECONDS", "120")
+	t.Setenv("REDIS_CONN_MAX_LIFETIME_SECONDS", "600")
+	t.Setenv("REDIS_POOL_STATS_INTERVAL_SECONDS", "15")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 300, cfg.Redis.PoolSize)
+	require.Equal(t, 4, cfg.Redis.MinIdleConns)
+	require.Equal(t, 32, cfg.Redis.MaxIdleConns)
+	require.False(t, cfg.Redis.PoolFIFO)
+	require.Equal(t, 250, cfg.Redis.PoolTimeoutMS)
+	require.Equal(t, 120, cfg.Redis.ConnMaxIdleTimeSeconds)
+	require.Equal(t, 600, cfg.Redis.ConnMaxLifetimeSeconds)
+	require.Equal(t, 15, cfg.Redis.PoolStatsIntervalSeconds)
+}
+
+// 生产环境变量是 REDIS_POOL_SIZE=4096 / REDIS_MIN_IDLE_CONNS=256：加上新增的默认值之后
+// 配置必须仍然通过校验（不能因为新键的交叉校验让新版本起不来），0 表示关闭的几项也要能通过。
+func TestValidateRedisPoolKeepsLegacyConfigsLoadable(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("REDIS_POOL_SIZE", "4096")
+	t.Setenv("REDIS_MIN_IDLE_CONNS", "256")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 4096, cfg.Redis.PoolSize)
+	require.Equal(t, 256, cfg.Redis.MinIdleConns)
+	require.Less(t, cfg.Redis.MaxIdleConns, cfg.Redis.MinIdleConns, "新默认的空闲上限小于旧的预热数：不能拒绝，由 buildRedisOptions 规整")
+
+	// 小连接池（旧版本里 pool_size=32、min_idle_conns=8 是合法配置）。
+	cfg.Redis.PoolSize = 32
+	cfg.Redis.MinIdleConns = 8
+	require.NoError(t, cfg.Validate())
+
+	cfg.Redis.MaxIdleConns = 0
+	cfg.Redis.ConnMaxIdleTimeSeconds = 0
+	cfg.Redis.ConnMaxLifetimeSeconds = 0
+	cfg.Redis.PoolStatsIntervalSeconds = 0
+	require.NoError(t, cfg.Validate())
 }
 
 func TestLoadHTTPIngressSafetyDefaults(t *testing.T) {
@@ -906,8 +1068,14 @@ func TestLoadDefaultJWTAccessTokenExpireMinutes(t *testing.T) {
 	if cfg.JWT.ExpireHour != 24 {
 		t.Fatalf("JWT.ExpireHour = %d, want 24", cfg.JWT.ExpireHour)
 	}
-	if cfg.JWT.AccessTokenExpireMinutes != 0 {
-		t.Fatalf("JWT.AccessTokenExpireMinutes = %d, want 0", cfg.JWT.AccessTokenExpireMinutes)
+	if cfg.JWT.AccessTokenExpireMinutes != 60 {
+		t.Fatalf("JWT.AccessTokenExpireMinutes = %d, want 60", cfg.JWT.AccessTokenExpireMinutes)
+	}
+	if cfg.Security.SessionBindingMode != SessionBindingModeLoose {
+		t.Fatalf("Security.SessionBindingMode = %q, want %q", cfg.Security.SessionBindingMode, SessionBindingModeLoose)
+	}
+	if !cfg.Security.OAuthCodeExchangeEnabled {
+		t.Fatal("Security.OAuthCodeExchangeEnabled = false, want true")
 	}
 }
 
@@ -1372,8 +1540,15 @@ func TestGetServerAddressFromConfigFile(t *testing.T) {
 }
 
 func TestValidateAbsoluteHTTPURL(t *testing.T) {
-	if err := ValidateAbsoluteHTTPURL("https://example.com/path"); err != nil {
-		t.Fatalf("ValidateAbsoluteHTTPURL valid url error: %v", err)
+	for _, good := range []string{
+		"https://example.com/path",
+		"https://example.com:8443/path",
+		"http://127.0.0.1:17777/path",
+		"http://[::1]:8080/path",
+	} {
+		if err := ValidateAbsoluteHTTPURL(good); err != nil {
+			t.Fatalf("ValidateAbsoluteHTTPURL(%q) valid url error: %v", good, err)
+		}
 	}
 	if err := ValidateAbsoluteHTTPURL(""); err == nil {
 		t.Fatalf("ValidateAbsoluteHTTPURL should reject empty url")
@@ -1564,20 +1739,41 @@ func TestDatabaseDSNWithTimezone_WithPassword(t *testing.T) {
 }
 
 func TestValidateAbsoluteHTTPURLMissingHost(t *testing.T) {
-	if err := ValidateAbsoluteHTTPURL("https://"); err == nil {
-		t.Fatalf("ValidateAbsoluteHTTPURL should reject missing host")
+	for _, bad := range []string{
+		"https://",
+		`https://example.com\@evil.com`,
+		"https://user:pass@example.com/v1",
+		"https://evil.example,example.com/v1",
+		"https://example.com\t/v1",
+		"https://example.com:0443/v1",
+		"https://example.com:0/v1",
+		"https://example.com:99999/v1",
+		"https://example.com:/v1",
+		"https://bad..example/v1",
+		"https://-bad.example/v1",
+		"https://[fe80::1%25eth0]:443/v1",
+		"https:opaque.example.com",
+	} {
+		if err := ValidateAbsoluteHTTPURL(bad); err == nil {
+			t.Fatalf("ValidateAbsoluteHTTPURL(%q) should fail", bad)
+		}
 	}
 }
 
 func TestValidateFrontendRedirectURLInvalidChars(t *testing.T) {
-	if err := ValidateFrontendRedirectURL("/auth/\ncallback"); err == nil {
-		t.Fatalf("ValidateFrontendRedirectURL should reject invalid chars")
-	}
-	if err := ValidateFrontendRedirectURL("http://"); err == nil {
-		t.Fatalf("ValidateFrontendRedirectURL should reject missing host")
-	}
-	if err := ValidateFrontendRedirectURL("mailto:user@example.com"); err == nil {
-		t.Fatalf("ValidateFrontendRedirectURL should reject mailto")
+	for _, bad := range []string{
+		"/auth/\ncallback",
+		"/\t/evil.com",
+		"/\x00/evil.com",
+		`/\evil.com`,
+		"http://",
+		"mailto:user@example.com",
+		"https://user:pass@example.com/auth/callback",
+		"https://evil.example,example.com/auth/callback",
+	} {
+		if err := ValidateFrontendRedirectURL(bad); err == nil {
+			t.Fatalf("ValidateFrontendRedirectURL(%q) should fail", bad)
+		}
 	}
 }
 
@@ -1757,6 +1953,26 @@ func TestValidateConfigErrors(t *testing.T) {
 			wantErr: "billing.minimum_balance_reserve",
 		},
 		{
+			name:    "billing balance merge settlement max backlog",
+			mutate:  func(c *Config) { c.Billing.BalanceMergeSettlementMaxBacklog = -1 },
+			wantErr: "billing.balance_merge_settlement_max_backlog",
+		},
+		{
+			name:    "billing balance merge settlement max backlog exceeds upper bound",
+			mutate:  func(c *Config) { c.Billing.BalanceMergeSettlementMaxBacklog = 1_000_001 },
+			wantErr: "billing.balance_merge_settlement_max_backlog",
+		},
+		{
+			name:    "billing balance merge settlement max age",
+			mutate:  func(c *Config) { c.Billing.BalanceMergeSettlementMaxAgeSeconds = -1 },
+			wantErr: "billing.balance_merge_settlement_max_age_seconds",
+		},
+		{
+			name:    "billing balance merge settlement max age exceeds upper bound",
+			mutate:  func(c *Config) { c.Billing.BalanceMergeSettlementMaxAgeSeconds = 86401 },
+			wantErr: "billing.balance_merge_settlement_max_age_seconds",
+		},
+		{
 			name:    "database max open conns",
 			mutate:  func(c *Config) { c.Database.MaxOpenConns = 0 },
 			wantErr: "database.max_open_conns",
@@ -1795,6 +2011,31 @@ func TestValidateConfigErrors(t *testing.T) {
 			name:    "redis idle exceeds pool",
 			mutate:  func(c *Config) { c.Redis.MinIdleConns = c.Redis.PoolSize + 1 },
 			wantErr: "redis.min_idle_conns cannot exceed",
+		},
+		{
+			name:    "redis max idle negative",
+			mutate:  func(c *Config) { c.Redis.MaxIdleConns = -1 },
+			wantErr: "redis.max_idle_conns",
+		},
+		{
+			name:    "redis pool timeout zero",
+			mutate:  func(c *Config) { c.Redis.PoolTimeoutMS = 0 },
+			wantErr: "redis.pool_timeout_ms",
+		},
+		{
+			name:    "redis conn max idle time negative",
+			mutate:  func(c *Config) { c.Redis.ConnMaxIdleTimeSeconds = -1 },
+			wantErr: "redis.conn_max_idle_time_seconds",
+		},
+		{
+			name:    "redis conn max lifetime negative",
+			mutate:  func(c *Config) { c.Redis.ConnMaxLifetimeSeconds = -1 },
+			wantErr: "redis.conn_max_lifetime_seconds",
+		},
+		{
+			name:    "redis pool stats interval negative",
+			mutate:  func(c *Config) { c.Redis.PoolStatsIntervalSeconds = -1 },
+			wantErr: "redis.pool_stats_interval_seconds",
 		},
 		{
 			name:    "dashboard cache disabled negative",
@@ -2680,5 +2921,94 @@ func TestLoad_DefaultGatewayImageStreamConfig(t *testing.T) {
 	}
 	if cfg.Gateway.ImageStreamDataIntervalTimeout <= cfg.Gateway.StreamDataIntervalTimeout {
 		t.Fatalf("image stream timeout = %d, want greater than ordinary stream timeout %d", cfg.Gateway.ImageStreamDataIntervalTimeout, cfg.Gateway.StreamDataIntervalTimeout)
+	}
+}
+
+func TestLoadDefaultUsageStatsCache(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.True(t, cfg.UsageStatsCache.Enabled)
+	require.Equal(t, 60*time.Second, cfg.UsageStatsCache.TTL)
+	// At most 8 user/API-key aggregates scan usage_logs at once per process; the surplus queues for 8 s.
+	require.Equal(t, 8, cfg.UsageStatsCache.MaxConcurrentLoads)
+	require.Equal(t, 8*time.Second, cfg.UsageStatsCache.LoadQueueTimeout)
+}
+
+func TestLoadUsageStatsCacheGateFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("USAGE_STATS_CACHE_MAX_CONCURRENT_LOADS", "0")
+	t.Setenv("USAGE_STATS_CACHE_LOAD_QUEUE_TIMEOUT", "2s")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 0, cfg.UsageStatsCache.MaxConcurrentLoads, "0 turns the cap off")
+	require.Equal(t, 2*time.Second, cfg.UsageStatsCache.LoadQueueTimeout)
+}
+
+func TestValidateUsageStatsCacheGateIsNonNegative(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+
+	cfg.UsageStatsCache.MaxConcurrentLoads = -1
+	require.EqualError(t, cfg.Validate(), "usage_stats_cache.max_concurrent_loads must be non-negative")
+	cfg.UsageStatsCache.MaxConcurrentLoads = 0
+	cfg.UsageStatsCache.LoadQueueTimeout = -time.Second
+	require.EqualError(t, cfg.Validate(), "usage_stats_cache.load_queue_timeout must be non-negative")
+	cfg.UsageStatsCache.LoadQueueTimeout = 0
+	require.NoError(t, cfg.Validate(), "a zero queue timeout (turn surplus away at once) is valid")
+}
+
+func TestBillingIncompleteInputCacheReadPercentDefaultsAndValidation(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 0, cfg.Billing.OpenAIIncompleteInputCacheReadPercent)
+	require.Equal(t, 0, cfg.Billing.AnthropicIncompleteInputCacheReadPercent)
+	require.Equal(t, 0, cfg.Billing.GeminiIncompleteInputCacheReadPercent)
+
+	resetViperWithJWTSecret(t)
+	t.Setenv("BILLING_OPENAI_INCOMPLETE_INPUT_CACHE_READ_PERCENT", "25")
+	t.Setenv("BILLING_ANTHROPIC_INCOMPLETE_INPUT_CACHE_READ_PERCENT", "50")
+	t.Setenv("BILLING_GEMINI_INCOMPLETE_INPUT_CACHE_READ_PERCENT", "95")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.Equal(t, 25, cfg.Billing.OpenAIIncompleteInputCacheReadPercent)
+	require.Equal(t, 50, cfg.Billing.AnthropicIncompleteInputCacheReadPercent)
+	require.Equal(t, 95, cfg.Billing.GeminiIncompleteInputCacheReadPercent)
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Config)
+		substr string
+	}{
+		{
+			name:   "anthropic negative",
+			mutate: func(c *Config) { c.Billing.AnthropicIncompleteInputCacheReadPercent = -1 },
+			substr: "billing.anthropic_incomplete_input_cache_read_percent",
+		},
+		{
+			name:   "anthropic over 100",
+			mutate: func(c *Config) { c.Billing.AnthropicIncompleteInputCacheReadPercent = 101 },
+			substr: "billing.anthropic_incomplete_input_cache_read_percent",
+		},
+		{
+			name:   "gemini negative",
+			mutate: func(c *Config) { c.Billing.GeminiIncompleteInputCacheReadPercent = -1 },
+			substr: "billing.gemini_incomplete_input_cache_read_percent",
+		},
+		{
+			name:   "gemini over 100",
+			mutate: func(c *Config) { c.Billing.GeminiIncompleteInputCacheReadPercent = 101 },
+			substr: "billing.gemini_incomplete_input_cache_read_percent",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			c, err := Load()
+			require.NoError(t, err)
+			tc.mutate(c)
+			require.ErrorContains(t, c.Validate(), tc.substr)
+		})
 	}
 }

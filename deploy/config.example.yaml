@@ -23,6 +23,11 @@ server:
   # Return Server-Timing for authenticated requests made by the Admin web UI
   # 为管理端 Web 页面发出的已认证请求返回 Server-Timing
   enable_server_timing: false
+
+  # On an internal gateway only, leave crypto, payments and payment callbacks
+  # on the existing backend. Route those endpoints and public settings/HTML
+  # to that backend at ingress before enabling this role.
+  delegate_payments: false
   # Frontend base URL used to generate external links in emails (e.g. password reset)
   # 用于生成邮件中的外部链接（例如：重置密码链接）的前端基础地址
   # Example: "https://example.com"
@@ -36,10 +41,12 @@ server:
   # Keep-alive idle timeout in seconds.
   # Keep-Alive 空闲连接超时（秒）。
   idle_timeout: 120
-  # Trusted proxies used when security.trust_forwarded_ip_for_api_key_acl is false.
+  # Trusted proxies. Also the only peers allowed to supply forwarded client-IP
+  # headers while security.trust_forwarded_ip_for_api_key_acl is enabled.
   # List only the exact proxy addresses that connect directly to Sub2API.
   # Set [] explicitly to disable forwarded-IP trust in high-security mode.
-  # security.trust_forwarded_ip_for_api_key_acl=false 时使用的可信代理。
+  # security.trust_forwarded_ip_for_api_key_acl=true 时，原始转发头也只在
+  # 直连对端属于本列表时才会被采信；列表为空则一律使用 TCP 对端地址。
   # 只填写直接连接 Sub2API 的精确代理地址；显式设置 [] 可在高安全模式下
   # 禁用转发 IP 信任。
   trusted_proxies:
@@ -50,6 +57,15 @@ server:
   # Applies to all requests, especially important for h2c first request memory protection
   # 适用于所有请求，对 h2c 第一请求的内存保护尤为重要
   max_request_body_size: 268435456
+  # Fallback TTL for the rendered index.html that embeds window.__APP_CONFIG__
+  # (seconds, 5-300, default 45). A settings write broadcasts an invalidation to
+  # every replica over Redis pub/sub; this TTL is the safety net for a lost
+  # broadcast, so keep it short. Two replicas injecting different feature flags
+  # for the same site is a production incident, not a cosmetic delay.
+  # 内嵌 window.__APP_CONFIG__ 的 index.html 渲染缓存兜底 TTL（秒，5-300，
+  # 默认 45）。设置写入会通过 Redis pub/sub 通知所有实例；广播丢失时靠这个 TTL
+  # 收敛，所以别调大。两台实例给同一个站点注入不同的功能开关是生产事故。
+  settings_injection_cache_ttl_seconds: 45
   # HTTP/2 Cleartext (h2c) configuration
   # HTTP/2 Cleartext (h2c) 配置
   h2c:
@@ -117,9 +133,12 @@ cors:
 # 安全配置
 # =============================================================================
 security:
-  # Legacy compatibility switch. When true, raw forwarded headers take over
-  # server.trusted_proxies. Set false to enforce the trusted proxy chain above.
-  # 旧版兼容开关。开启时原始转发头会接管 server.trusted_proxies；关闭后严格
+  # Legacy compatibility switch. When true, forwarded headers are only trusted
+  # when the TCP peer is listed in server.trusted_proxies; X-Forwarded-For is
+  # read right-to-left so client-supplied values cannot win. Set false to
+  # enforce the trusted proxy chain above for every request.
+  # 旧版兼容开关。开启时，只有直连对端在 server.trusted_proxies 内才采信原始
+  # 转发头，且 X-Forwarded-For 从右往左解析，客户端伪造值不会生效；关闭后严格
   # 使用上方配置的可信代理链。示例配置采用高安全模式。
   trust_forwarded_ip_for_api_key_acl: false
   # Optional client-IP headers for third-party CDNs, checked in list order before
@@ -133,6 +152,86 @@ security:
   # forwarded_client_ip_headers:
   #   - "True-Client-IP"
   #   - "X-CDN-Client-IP"
+  # Key rotation gate (security incident response). When enabled, a user whose
+  # active API keys were all created before key_rotation_cutoff AND lack an IP
+  # allowlist cannot redeem codes or top up until they rotate a key or configure
+  # an IP allowlist. Model calls, login, balance reads and key management stay
+  # reachable so the user can fix it. Set enabled=false to roll the gate back.
+  # 密钥轮换门禁（安全事件响应）。开启时，若用户名下所有启用中的 API Key 都创建于
+  # key_rotation_cutoff 之前且没有配置 IP 白名单，则在完成“更换 Key”或“设置 IP
+  # 白名单”之前禁止兑换码 / 充值 / USDT 充值；模型调用、登录、查余额、密钥管理不受影响。
+  # 关闭 enabled 即完全恢复原行为。
+  # Environment / 环境变量: SECURITY_KEY_ROTATION_GATE_ENABLED=false
+  key_rotation_gate_enabled: true
+  # Session binding fingerprint mode. The fingerprint binds a login session to
+  # the client network + User-Agent it was created on.
+  #   off    - disable binding entirely (emergency rollback switch)
+  #   loose  - compare browser family + OS family (no version numbers) and IPv4 /24 or
+  #            IPv6 /64 (default). When the two sides have different IP families
+  #            (IPv4 <-> IPv6) the IP is NOT compared, only the browser/OS family.
+  #   strict - compare full IP + full User-Agent (any change counts)
+  # Refresh tokens are always checked when the mode is not off; the admin
+  # setting session_binding_enabled additionally checks every access token.
+  # NOTE: this is a drift detector, not a theft barrier. The User-Agent is self-reported and the
+  # IP is ignored across IP families, so a stolen token used from the other IP family with a
+  # matching browser/OS family passes the comparison (such requests are counted in the
+  # access_ip_family_switch / refresh_ip_family_switch statistics). Stolen refresh tokens are
+  # detected by rotation replay detection (see jwt.refresh_token_reuse_leeway_seconds).
+  # 会话绑定指纹模式：off 关闭（回滚开关）；loose 比较「浏览器家族 + 系统家族」（不含版本号）
+  # 与 IPv4 /24、IPv6 /64（默认；两边 IP 家族不同，即 IPv4 <-> IPv6 时不比较 IP，只比浏览器/系统家族）；
+  # strict 完整 IP + 完整 UA。非 off 时 refresh 始终校验绑定；后台 session_binding_enabled 开关还控制
+  # 每次请求的 access token 校验。
+  # 注意：这是「漂移检测器」，不是防盗屏障。UA 是客户端自报的，跨 IP 家族又不比较 IP，所以偷到的令牌
+  # 换到另一个 IP 家族、UA 写成同样的浏览器/系统家族就能通过比较（这类请求单独计数：
+  # access_ip_family_switch / refresh_ip_family_switch）。令牌被盗靠 refresh 轮换的重放检测发现。
+  # Environment / 环境变量: SECURITY_SESSION_BINDING_MODE=strict
+  session_binding_mode: loose
+  # What a fingerprint mismatch does.
+  #   rebind - (default) a refresh is let through only when just the IP changed (browser family and
+  #            OS family unchanged) and the newly issued tokens are re-bound to the current
+  #            client, so WiFi/cellular switches and browser updates do not log the user out. A
+  #            changed browser/OS family still revokes the session. Only the first presentation of
+  #            the current token can rebind: an already rotated token that shows up again inside
+  #            the leeway window from a client whose fingerprint differs from the one that rotated
+  #            it is treated as a replay (session revoked). Every rebind logs a rate-limited WARN
+  #            (coarse labels only, no IP / full User-Agent) and is counted.
+  #            An access token used from a changed client is rejected with 401 (the web app then
+  #            refreshes), except across IP families (see session_binding_mode).
+  #   revoke - revoke the whole session family and force a new login (strict behaviour).
+  # Replayed refresh tokens are detected independently of this switch.
+  # 指纹不一致时的处置：rebind（默认）只在「浏览器家族 + 系统家族没变、只是 IP 变了」时放行刷新，
+  # 并把新发的令牌重新绑定到当前客户端——WiFi 与蜂窝切换、浏览器升级不会掉线；浏览器/系统家族变了仍撤销。
+  # 只有首次出示的当前令牌才能 rebind：已被轮换掉的旧令牌在宽限窗口内再次出现、而出示者的指纹与
+  # 消费它的那个客户端不一致，按重放处理（撤销会话）。每次 rebind 留一条限频 WARN（只有粗粒度标签，
+  # 不含 IP/完整 UA）并计数。access token 在变化后的客户端上返回 401（前端随即刷新），跨 IP 家族除外
+  # （见 session_binding_mode）。revoke 撤销整个会话家族并要求重新登录（严格）。
+  # refresh token 重放检测不受这个开关影响。
+  # Environment / 环境变量: SECURITY_SESSION_BINDING_ON_MISMATCH=revoke
+  session_binding_on_mismatch: rebind
+  # GitHub / Google OAuth callbacks redirect with a single-use 60-second code
+  # instead of putting access/refresh tokens in the URL fragment. The frontend
+  # exchanges it via POST /api/v1/auth/oauth/exchange. Set false to roll back
+  # to the legacy fragment flow for one release.
+  # GitHub / Google 回调改为只下发一次性 60 秒 code（前端 POST /api/v1/auth/oauth/exchange
+  # 兑换令牌），令牌不再进入 URL。设为 false 可回滚到旧的 fragment 方案（保留一个版本）。
+  # Environment / 环境变量: SECURITY_OAUTH_CODE_EXCHANGE_ENABLED=false
+  oauth_code_exchange_enabled: true
+  # RFC3339 instant. Active keys created before this time are treated as
+  # potentially leaked. Keep the offset (+08:00 below) explicit.
+  # 门槛时间（RFC3339）。早于此刻创建且仍在启用中的 Key 视为可能已泄露。
+  # Environment / 环境变量: SECURITY_KEY_ROTATION_CUTOFF=2026-11-21T00:00:00+08:00
+  key_rotation_cutoff: "2026-11-21T00:00:00+08:00"
+  # Third-party identity subject plaintext dual-write (transitional switch).
+  # When false (default), new auth identities / channels / pending sessions only
+  # persist the keyed HMAC-SHA256 blind index + display prefix; the legacy
+  # plaintext columns stay NULL. Reads keep hash-first + plaintext fallback, so
+  # rows written before the backfill still log in. Set true only while older
+  # binaries that still write plaintext are running, or to roll back.
+  # 第三方身份 subject 明文双写开关（过渡期）。默认 false：新写入只落 keyed
+  # 盲索引 + 展示前缀，明文列保持 NULL；读取仍保留 hash 优先 + 明文回退，
+  # 回填前的历史行照常登录。仅在旧实例混跑或需要回滚时临时设为 true。
+  # Environment / 环境变量: SECURITY_AUTH_SUBJECT_PLAINTEXT_DUAL_WRITE=true
+  auth_subject_plaintext_dual_write: false
   url_allowlist:
     # Enable URL allowlist validation (disable to skip all URL checks)
     # 启用 URL 白名单验证（禁用则跳过所有 URL 检查）
@@ -163,6 +262,15 @@ security:
     # Allow http:// URLs when allowlist is disabled (default: true; set to false to require https)
     # 白名单禁用时是否允许 http:// URL（默认: true，设为 false 则仅允许 https）
     allow_insecure_http: true
+    # Allow administrators to save private/loopback addresses as managed upstream
+    # channel site URLs (default: false). The server actively calls these
+    # addresses, so enabling this opens an internal request primitive; only set
+    # it when the upstream relay actually lives on the internal network.
+    # 允许管理员把"上游渠道站点地址/验证码节点"填成私网或环回地址（默认 false）。
+    # 服务端会主动请求这些地址，打开等于开放内网请求能力；仅当上游中转确实
+    # 部署在内网时才设为 true。
+    # Environment / 环境变量: SECURITY_URL_ALLOWLIST_UPSTREAM_CHANNEL_ALLOW_PRIVATE_HOSTS=true
+    upstream_channel_allow_private_hosts: false
   response_headers:
     # Enable configurable response header filtering (default: true)
     # 启用可配置的响应头过滤（默认启用，过滤上游敏感响应头）
@@ -221,6 +329,9 @@ gateway:
   # OpenAI/Codex upstream response header timeout (seconds, 0=disabled)
   # OpenAI/Codex 等待上游响应头超时时间（秒，0=禁用本地响应头超时）
   openai_response_header_timeout: 90
+  # Opt out of the fixed 10-minute account cooldown for persistent OpenAI transport failures (DNS/proxy/network).
+  # Env: GATEWAY_DISABLE_OPENAI_TRANSPORT_ERROR_COOLDOWN=true; default false retains protection.
+  disable_openai_transport_error_cooldown: false
   # Grok text Responses first-byte timeout (seconds, 0=disabled; default 120)
   # Grok 文本 Responses 首字节超时时间（秒，0=禁用；默认 120）
   grok_response_header_timeout: 120
@@ -472,6 +583,53 @@ gateway:
     failure_threshold: 2
     window_seconds: 60
     ttl_seconds: 600
+  # 账号错误率断路器：每个进程为每个账号维护一个滑动窗口（内存、无 Redis/DB 往返），
+  # 窗口内「对该账号发起的上游尝试」数 >= min_requests 且 失败率 严格大于 error_rate 时，
+  # 把账号写成临时不可调度 cooldown_seconds 秒（走 temp_unschedulable_until/reason，调度选号、粘连会话、
+  # 后台账号列表都认它），到期自动恢复（到期后进程会往 scheduler outbox 写一条账号变更事件，让调度快照把
+  # 账号放回桶里；进程在冷却期内重启会丢掉这个事件，退回到 gateway.scheduling.full_rebuild_interval_seconds）。
+  # 恢复后要重新攒够 min_requests 个新样本且仍超阈值才会再次熔断。
+  # 失败 = 连接/传输错误、上游响应超时、上游 5xx、429、401/402/403/407；
+  # 客户端断开、本地 ctx 取消/超时、本机资源耗尽、Grok 内容安全 403、Antigravity 容量不足 503 不计入失败。
+  # 同一个客户端请求在同一账号上无论重试几次只算一个样本（最后一次尝试的结果为准）。
+  # 环境变量：GATEWAY_ACCOUNT_CIRCUIT_BREAKER_ENABLED / _WINDOW_SECONDS / _ERROR_RATE / _MIN_REQUESTS / _COOLDOWN_SECONDS ...
+  # 注意：enabled 只接受 true/false（viper 不认 yes/no/on/off，写了会让配置加载失败）；
+  # error_rate 写成 95 会被按百分数解释成 0.95 并在日志里告警；min_requests 低于 5 会被提到 5。
+  account_circuit_breaker:
+    enabled: true
+    window_seconds: 300
+    error_rate: 0.95
+    min_requests: 20
+    cooldown_seconds: 60
+    # 可选：同一账号在窗口内连续再次熔断时，冷却时间按 2 倍递增（上限 max_cooldown_seconds）。默认关闭。
+    backoff_enabled: false
+    max_cooldown_seconds: 300
+    # 安全阀：同一平台参与统计的账号（含本账号、含 1 分钟内已被熔断的）不少于 valve_min_accounts，
+    # 并且没有任何一个健康账号（仍在接流量、样本数达标、自己不满足熔断条件、最近 2 个桶里至少有一次成功）时，
+    # 视为本机/网络问题而不是上游问题，不再继续熔断（并打 ERROR 日志）。
+    # 只要还有健康账号就照常熔断：6 个账号坏了 4 个，4 个都会被摘掉。
+    valve_min_accounts: 3
+    # 快速熔断：最近 2 个桶（约 30–60 秒）里样本数 >= fast_trip_min_requests 且一次成功都没有，
+    # 不等失败率在 5 分钟窗口里越线直接熔断（长期健康的账号突然全坏时窗口会被旧的成功样本稀释）。0 = 关闭。
+    fast_trip_min_requests: 100
+  # 单个客户端请求的重试硬上限：不管是同账号重试还是换号，都共用这些预算。
+  # max_attempts：最多向上游发起的尝试次数（默认 30：填充调度要求候选账号都试过才把错误还给用户；
+  #   想要等同于改动之前几乎不设限的行为，设成 1024）；
+  # max_elapsed_seconds：从「第一次上游失败」起算的总耗时上限（默认 120；不含排队等并发槽位的时间，
+  #   也不含第一次尝试本身的耗时）；
+  # backoff_*：同账号重试的带抖动指数退避（base、2*base、4*base…，上限 max，睡眠可被 ctx 取消）；
+  # retry_after_enabled：false 时网关自己生成的 503/429 一律不带 Retry-After（状态码和响应体不变）；
+  # retry_after_*：「没有可用账号」的 503 在拿不到熔断剩余冷却时的 Retry-After 区间（秒，随机）；
+  #   拿得到时用「剩余冷却 + 1–5 秒随机」（最多 30 秒）。用户并发/队列已满的 429 固定 1–3 秒，
+  #   重试预算用尽后透传的上游 5xx 固定 5–10 秒，额度/余额/Key 限流类 429 不带 Retry-After。
+  retry_guard:
+    max_attempts: 30
+    max_elapsed_seconds: 120
+    backoff_base_ms: 100
+    backoff_max_ms: 1000
+    retry_after_enabled: true
+    retry_after_min_seconds: 5
+    retry_after_max_seconds: 15
   # Grok free-tier local soft gate (scheduler filter only; admin QueryQuota/import probe bypasses it).
   # Enabled by default because free detection requires an explicit subscription_tier/plan_type of "free".
   # Stats/query failures fail open so DB issues do not block all Grok traffic.
@@ -781,6 +939,31 @@ dashboard_cache:
   stats_refresh_timeout_seconds: 180
 
 # =============================================================================
+# Usage Stats Cache Configuration
+# 用量统计缓存配置（重启生效）
+# =============================================================================
+# Short-lived Redis cache in front of the usage_logs aggregates behind the usage page,
+# the key list and /v1/usage. Writes never invalidate it, so TTL is the maximum staleness.
+# 用量页、密钥列表、/v1/usage 背后的 usage_logs 聚合查询的 Redis 短缓存；写入不失效，统计最多滞后 TTL。
+usage_stats_cache:
+  enabled: true
+  # Cache TTL
+  # 缓存 TTL
+  ttl: 60s
+  # How many cache-miss aggregates of one user / API key one process may run on the database at once
+  # (0 = no cap). The surplus waits up to load_queue_timeout, then is answered 429 USAGE_STATS_BUSY
+  # (with Retry-After: 2) instead of piling more scans on a saturated database. Cache hits never wait.
+  # One user / API key can hold at most max(2, this/4) of the slots at once; its own surplus waits for its
+  # own earlier queries, never in front of other users.
+  # 单进程同时允许多少个「某用户 / 某 API Key」的未命中聚合查询跑在数据库上（0 = 不限）。
+  # 超出的排队最多 load_queue_timeout，仍拿不到名额就返回 429 USAGE_STATS_BUSY（带 Retry-After: 2）；命中缓存的请求不排队。
+  # 同一个用户 / API Key 同时最多占 max(2, 本值/4) 个名额，它自己多出来的查询只排它自己的队，不会挡在别人前面。
+  max_concurrent_loads: 8
+  # How long a cache miss waits for one of those slots (0 = turn the surplus away at once)
+  # 未命中请求等待名额的最长时间（0 = 超出的立即拒绝）
+  load_queue_timeout: 8s
+
+# =============================================================================
 # Dashboard Aggregation Configuration
 # 仪表盘预聚合配置（重启生效）
 # =============================================================================
@@ -800,8 +983,8 @@ dashboard_aggregation:
   # Backfill max range (days)
   # 回填最大跨度（天）
   backfill_max_days: 31
-  # Recompute recent N days on startup
-  # 启动时重算最近 N 天
+  # Recompute recent N days on startup; > 0 also runs an hourly self-heal of the last 3 hours (late usage rows)
+  # 启动时重算最近 N 天；大于 0 时同时开启每小时一次的「最近 3 小时」迟到行自愈
   recompute_days: 2
   # Write dimension-level rollups
   # 写入维度级汇总
@@ -945,12 +1128,39 @@ redis:
   # Database number (0-15)
   # 数据库编号（0-15）
   db: 0
-  # Connection pool size (max concurrent connections)
-  # 连接池大小（最大并发连接数）
-  pool_size: 1024
-  # Minimum number of idle connections (高并发场景建议 128+，保持足够热连接)
-  # 最小空闲连接数
-  min_idle_conns: 128
+  # Connection pool size (max concurrent connections per process).
+  # It is also the back-pressure valve: when Redis slows down and the pool is full, new commands wait at most
+  # pool_timeout_ms and then fail fast instead of piling more connections onto an already slow Redis.
+  # Keep total connections of all processes well below Redis `maxclients` (blue/green keeps two processes per host).
+  # 连接池大小（单进程最大并发连接数）。同时是背压阀：Redis 变慢、池子到顶后，新命令最多等 pool_timeout_ms 就快速失败，
+  # 而不是继续新建连接把已经很慢的 Redis 拖得更慢。所有进程的连接总数要远低于 Redis 的 maxclients（蓝绿发版每台机器会有两个进程）。
+  pool_size: 512
+  # Minimum number of idle (pre-warmed) connections. The pool keeps topping idle connections up to this number even without traffic, keep it small (<= 16).
+  # 最小空闲（预热）连接数。池会一直把空闲连接补足到这个数量，没有流量也一样，所以保持小值（建议 <= 16）。
+  min_idle_conns: 8
+  # Idle connection cap (0 = unlimited). A connection returned while the idle count is at the cap is closed
+  # immediately, so a pool inflated by a burst shrinks back quickly. Values below min_idle_conns are raised to it.
+  # 空闲连接上限（0 表示不限制）。归还连接时空闲数已达上限，该连接直接关闭，突发期撑大的连接池很快缩回来。
+  # 小于 min_idle_conns 时按 min_idle_conns 处理。
+  max_idle_conns: 64
+  # FIFO idle connection reuse. With the default LIFO reuse, connections at the bottom of the stack are never picked again,
+  # so conn_max_idle_time / conn_max_lifetime are never checked for them.
+  # 空闲连接先进先出。默认的 LIFO 下压在栈底的连接永远不会被再次取到，也就永远不会被 conn_max_idle_time / conn_max_lifetime 检查。
+  pool_fifo: true
+  # Max wait for a free connection when the pool is exhausted, in milliseconds. go-redis retries pool timeouts
+  # (3 retries by default), so one command waits at most about 4x this value.
+  # 池耗尽时等待空闲连接的最长时间（毫秒）。go-redis 会对池超时重试（默认 3 次），单条命令最坏约等 4 倍该值。
+  pool_timeout_ms: 1000
+  # Idle connections older than this are closed lazily when picked (0 = never). Keep it below the Redis `timeout` setting.
+  # 空闲超过该时间的连接在被取到时惰性关闭（0 表示不回收）。应小于 Redis 服务端的 timeout 配置。
+  conn_max_idle_time_seconds: 300
+  # Connections older than this are closed lazily when picked (0 = unlimited); expiry has a +-10% jitter.
+  # 存活超过该时间的连接在被取到时惰性关闭（0 表示不限制）；到期时间带 ±10% 抖动。
+  conn_max_lifetime_seconds: 1800
+  # Interval of the pool statistics log line (0 = off). Logged only when the numbers changed; WARN when the pool is
+  # over 80% full or pool timeouts happened in the interval.
+  # 连接池统计日志间隔（0 表示关闭）。数值有变化才记录；连接数超过池容量 80% 或本轮出现池超时时升级为 WARN。
+  pool_stats_interval_seconds: 60
   # Enable TLS/SSL connection
   # 是否启用 TLS/SSL 连接
   enable_tls: false
@@ -980,11 +1190,50 @@ jwt:
   # Token expiration time in hours (max 168)
   # 令牌过期时间（小时，最大 168）
   expire_hour: 24
-  # Access Token 过期时间（分钟）
+  # Access Token 过期时间（分钟，默认 60）
   # 优先级说明：
-  # - >0: 按分钟生效（优先于 expire_hour）
-  # - =0: 回退使用 expire_hour
-  access_token_expire_minutes: 0
+  # - >0: 按分钟生效（优先于 expire_hour），默认 60 分钟
+  # - =0: 回退使用 expire_hour（仅为显式回退旧行为保留）
+  access_token_expire_minutes: 60
+  # Refresh token validity in days, SLIDING: every rotation restarts the clock, so a user who
+  # shows up at least once within this window stays signed in; only someone idle for longer has
+  # to sign in again. Default 14.
+  # 每枚 Refresh Token 的滑动有效期（天，默认 14）：每次轮换从「现在」重新计时，
+  # 只要这段时间内用过一次就一直保持登录，闲置超过才需要重新登录。
+  # Environment / 环境变量: JWT_REFRESH_TOKEN_EXPIRE_DAYS=14
+  refresh_token_expire_days: 14
+  # Absolute lifetime of a login session counted from the first login (days, default 90). Rotation
+  # never extends it; at the cap the user signs in again. It cannot be shorter than
+  # refresh_token_expire_days: if it is, it is raised to match at startup and a warning is logged
+  # (startup does not fail, so an upgrade that only ever raised refresh_token_expire_days keeps
+  # working). Above 365 only logs a warning.
+  # 登录会话从首次登录起的绝对寿命上限（天，默认 90）：轮换不会延长它，到期必须重新登录。
+  # 不能短于 refresh_token_expire_days：短于时启动会自动抬高到相等并打一条警告（不会启动失败，
+  # 老部署只调大过 refresh_token_expire_days 也能照常升级）；超过 365 只打警告。
+  # Environment / 环境变量: JWT_SESSION_MAX_LIFETIME_DAYS=90
+  session_max_lifetime_days: 90
+  # Retry leeway for an already rotated refresh token, in seconds (default 30, 0 = off, max 120).
+  # If the response of a rotation is lost (mobile network, timeout) the client retries with the
+  # old token: inside this window the retry is accepted (a new token pair is issued, the session
+  # and the token issued by the first rotation stay valid, at most 3 reissues per old token,
+  # enforced atomically in Redis). The retry must come from the client that performed the
+  # rotation: same browser family, OS family, IP family and network (IPv4 /24, IPv6 /64), only
+  # version numbers are ignored. A different client or network presenting the rotated token
+  # (including a switch between IPv4 and IPv6: a retry after a lost response that moved from WiFi
+  # to cellular is treated as a replay and the user logs in again), a retry outside
+  # the window, or one over the reissue limit is treated as a replay and revokes the whole
+  # session family (theft detection). A longer window makes the replay detection easier to dodge,
+  # hence the low default and the cap. Requires the Redis refresh-token store (it uses atomic
+  # scripts) and NTP-synchronised instances (the window is measured from the instance clock).
+  # 已轮换 Refresh Token 的重试宽限（秒，默认 30，0 = 关闭，最大 120）：轮换的响应丢失（弱网/超时）后，
+  # 客户端用旧令牌重试，宽限内视为合法重试（再发一对新令牌；第一次轮换发的新令牌仍然有效；每个旧令牌最多
+  # 重发 3 次，在 Redis 里原子执行）。重试必须来自完成那次轮换的同一个客户端、同一个网络：浏览器家族、系统家族、
+  # IP 家族、网段（IPv4 /24、IPv6 /64）全部相同，只忽略版本号；别的客户端/网段出示已轮换的令牌（包括
+  # IPv4 <-> IPv6 切换：丢响应后从 WiFi 切到蜂窝再重试会被判重放，需要重新登录，这是有意的取舍）、
+  # 窗口外、或超过重发上限，一律按重放处理，撤销整个会话家族（防盗用）。窗口越长越容易被踩点，所以默认值低、
+  # 有上限。依赖 Redis 的 refresh token 存储（用到原子脚本）与实例间 NTP 校时（窗口按实例时钟计）。
+  # Environment / 环境变量: JWT_REFRESH_TOKEN_REUSE_LEEWAY_SECONDS=30
+  refresh_token_reuse_leeway_seconds: 30
 
 # =============================================================================
 # TOTP (2FA) Configuration
@@ -1179,10 +1428,38 @@ billing:
     # Number of requests to allow in half-open state
     # 半开状态允许通过的请求数
     half_open_requests: 3
-  # Conservative minimum balance required before forwarding balance-billed requests.
+  # Durable per-user merge settlement of balance charges (default off). When on,
+  # each completed charge is committed to billing_balance_settlements and a worker
+  # coalesces every pending charge of one user into a single users.balance update,
+  # which removes the row-lock queue under one user's concurrency. Roll back by
+  # setting it to false and restarting: queued charges keep draining.
+  # 余额扣费合并结算（默认关闭）：开启后每笔扣费先落持久化队列，由 worker 按用户合并成一次
+  # users.balance 更新，消除单用户高并发下的行锁排队；回滚把它改回 false 并重启，队列里的扣费照常结算。
+  balance_merge_settlement_enabled: false
+  # Backlog guard (only used while balance_merge_settlement_enabled is true). When the
+  # number of pending charges exceeds max_backlog, or the oldest pending charge has
+  # waited longer than max_age_seconds, new requests on this process are charged
+  # synchronously again (the same path as the switch being off) until both drop below
+  # half of their limits. Charges already queued keep being settled, none is lost or
+  # charged twice. 0 disables that trigger. Both are exposed on
+  # GET /api/v1/admin/ops/live-balance-outbox/health (balance_settlement).
+  # 积压保护（仅在上面的开关为 true 时生效）：待结算行数超过 max_backlog，或最老一笔等待超过
+  # max_age_seconds，本进程新请求退回逐请求同步扣费（与开关关闭时同一条路径），两项都回落到
+  # 阈值的一半以下才恢复入队；队列里已有的扣费继续结算，不丢、不重复。0 = 不按该维度退回。
+  # 当前积压与是否已退回见 GET /api/v1/admin/ops/live-balance-outbox/health 的 balance_settlement。
+  balance_merge_settlement_max_backlog: 20000
+  balance_merge_settlement_max_age_seconds: 30
   # Set to 0 to only require balance > 0.
   # 余额计费请求转发前要求的保守最小余额；设为 0 则仅要求余额 > 0。
   minimum_balance_reserve: 0.000001
+  # Share (0-100) of an estimated input priced as cache read when an OpenAI-family
+  # stream ends without a usage report (client disconnect / upstream EOF / mid-stream
+  # break). Default 0: never invent a cache discount — matches the upstream new-api
+  # abnormal-end fallback, which bills the whole prompt at the plain input price.
+  # Set 95 to restore the pre-#456 heuristic.
+  # 无 usage 的 OpenAI 流式异常结束按请求体估算输入时的缓存读占比。0 = 不臆造缓存
+  # 折扣（与上游 new-api 异常结束回退一致，避免运营方承担差额）；95 = #456 旧口径。
+  openai_incomplete_input_cache_read_percent: 0
   # Cache TTL (seconds) for per-user × per-platform quota records
   # 用户 × 平台 quota 缓存 TTL（秒），默认 86400=1天，覆盖典型 daily 窗口
   user_platform_quota_cache_ttl_seconds: 86400
@@ -1352,3 +1629,67 @@ image_storage:
   presign_expiry_hours: 24
   # 当上游返回的是图片 url 时，下载该图片再转存的字节上限（默认 32MB）
   max_download_bytes: 33554432
+
+# =============================================================================
+# Built-in Database Backup (optional tuning)
+# 内置数据库备份（可选调优）
+# =============================================================================
+# Every value below defaults to "off", which keeps the original behaviour: a full
+# pg_dump --clean --if-exists, default gzip, no encryption, no size limit.
+# 以下全部默认关闭，保持原行为：整库 pg_dump --clean --if-exists、默认 gzip、不加密、不限大小。
+#
+# Each key can also be set from the environment (comma separated for lists):
+#   BACKUP_PG_DUMP_PATH, BACKUP_EXCLUDE_TABLE_DATA, BACKUP_AGE_RECIPIENTS,
+#   BACKUP_MAX_ARCHIVE_BYTES
+#
+# Critical snapshot: set exclude_table_data to keep every table's schema but skip
+# the rows of the listed (typically huge log) tables. The archive is then small
+# enough to take often. Such snapshots, and any encrypted archive, are rejected by
+# the in-app restore: restore them by hand into an empty database
+# (decrypt with `age -d -i <identity-file>`, then gunzip, then psql).
+# Before decrypting, check the object: `sha256sum <archive>` must equal the "sha256"
+# of its backup record (GET /api/v1/admin/backups). The record lives in the database,
+# not in the bucket, so a swapped object is caught; for a split archive, join the
+# parts in order first. Records of default whole-database backups carry no sha256.
+# 关键表快照：exclude_table_data 保留所有表结构但不导出所列大表（日志类）的数据，
+# 归档体积小、可高频执行。此类快照以及任何加密归档都不能用页面里的“恢复”，
+# 需手动恢复到空库（age -d -i <identity-file> 解密，再 gunzip，再 psql）。
+# 解密前先校验：`sha256sum <归档>` 必须与备份记录里的 "sha256" 一致（GET /api/v1/admin/backups）。
+# 记录存在数据库而不在桶里，所以桶里的对象被替换能被发现；分卷归档先按顺序拼接再校验。
+# 默认的整库备份记录不带 sha256。
+backup:
+  # pg_dump executable. Empty = "pg_dump" from PATH.
+  # pg_dump 可执行文件路径，留空则取 PATH 中的 pg_dump
+  pg_dump_path: ""
+  # Tables whose data is skipped, as "table" or "schema.table" (letters, digits and
+  # underscores only; no wildcards). Non-empty = critical snapshot mode: no
+  # --clean/--if-exists, --lock-wait-timeout=30s, fastest gzip, and pg_dump runs
+  # under `nice -n 19` when nice is available on Linux.
+  # 跳过数据的表，写 "表名" 或 "schema.表名"（仅字母/数字/下划线，不支持通配符）。
+  # 非空即关键表快照模式：不带 --clean/--if-exists、--lock-wait-timeout=30s、最快 gzip，
+  # Linux 上有 nice 时 pg_dump 以 nice -n 19 运行。
+  # Write each name as pg_dump sees it (an unquoted name is lower-cased). pg_dump does
+  # NOT complain about an entry that matches no table, and the children of a
+  # partitioned or inherited table are NOT covered by their parent: list every child.
+  # The entries in effect are logged at startup; max_archive_bytes below is the safety
+  # net for a wrong list.
+  # 名称按 pg_dump 的口径写（不加引号的名称会转小写）。pg_dump 对匹配不到任何表的条目不报错；
+  # 分区表 / 继承表的子表不会被父表的条目覆盖，需逐个列出。生效的条目会在启动时写进日志；
+  # 清单写错时由下面的 max_archive_bytes 兜底。
+  # Example / 示例: ["public.example_log_table", "public.example_event_table"]
+  exclude_table_data: []
+  # age X25519 public keys (age1...). When set, the archive is encrypted to them
+  # before it is written out and uploaded (file name gets the .age suffix), and
+  # there is no plaintext fallback. Keep the matching private key off this host.
+  # age X25519 公钥（age1...）。配置后归档在落盘/上传前先加密（文件名带 .age 后缀），
+  # 不会降级为明文。对应私钥不要放在本机。
+  # Example / 示例: ["age1<your-age-public-key>"]
+  age_recipients: []
+  # Abort and delete the archive once it exceeds this many bytes on disk (after
+  # compression and encryption). 0 = no limit for a whole-database backup; for a
+  # critical snapshot 0 means the built-in default of 10 GiB (10737418240), so a wrong
+  # exclude list cannot fill the disk. Set a larger value if the snapshot really is bigger.
+  # 归档（压缩、加密之后）落盘超过该字节数即中止并清理。整库备份 0 表示不限制；
+  # 关键表快照 0 表示使用内置默认上限 10 GiB（10737418240），避免排除清单写错时写满磁盘；
+  # 快照确实更大时请显式调大。
+  max_archive_bytes: 0

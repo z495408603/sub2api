@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 )
@@ -64,11 +66,18 @@ func (s *GatewayService) SelectAccountAlongKeyRoutes(
 	if s == nil || apiKey == nil {
 		return nil, apiKey, ErrNoAvailableAccounts
 	}
-	result, _, routed, err := selectWithUpstreamPreferences(ctx, s.cache, apiKey, excludedIDs, func(excluded map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, *APIKey, error) {
-		result, routed, err := s.selectAccountAlongKeyRoutesOnce(ctx, apiKey, sessionHash, requestedModel, excluded, metadataUserID, sub2apiUserID, requestPlatform...)
-		return result, OpenAIAccountScheduleDecision{}, routed, err
+	type routeSelection struct {
+		result *AccountSelectionResult
+		key    *APIKey
+	}
+	selected, err := withModelTransientFallback(ctx, func(ctx context.Context) (routeSelection, error) {
+		result, _, routed, err := selectWithUpstreamPreferences(ctx, s.cache, apiKey, excludedIDs, func(excluded map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, *APIKey, error) {
+			result, routed, err := s.selectAccountAlongKeyRoutesOnce(ctx, apiKey, sessionHash, requestedModel, excluded, metadataUserID, sub2apiUserID, requestPlatform...)
+			return result, OpenAIAccountScheduleDecision{}, routed, err
+		})
+		return routeSelection{result: result, key: routed}, err
 	})
-	return result, routed, err
+	return selected.result, selected.key, err
 }
 
 func (s *GatewayService) selectAccountAlongKeyRoutesOnce(ctx context.Context, apiKey *APIKey, sessionHash, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64, requestPlatform ...string) (*AccountSelectionResult, *APIKey, error) {
@@ -85,12 +94,13 @@ func (s *GatewayService) selectAccountAlongKeyRoutesOnce(ctx context.Context, ap
 		result, err := s.SelectAccountWithLoadAwareness(ctx, apiKey.GroupID, sessionHash, requestedModel, excludedIDs, metadataUserID, sub2apiUserID)
 		return result, apiKey, err
 	}
-	groupIDs = s.orderGroupsByQuality(ctx, groupIDs)
-	routes := newAPIKeyRouteIterator(ctx, apiKey, groupIDs, requestedModel, s.hydrateAPIKeyGroup, s.resolveAPIKeyRouteCandidate, s.ensureGroupModelsCatalog, s.ResolveChannelMappingAndRestrict, nil)
+	plan := planRouteGroups(ctx, s.routeGroupDeps(ctx, apiKey), apiKey, groupIDs, requestedModel, sessionHash)
+	routes := newAPIKeyRouteIterator(ctx, apiKey, plan.Order, requestedModel, s.hydrateAPIKeyGroup, s.resolveAPIKeyRouteCandidate, s.ensureGroupModelsCatalog, s.ResolveChannelMappingAndRestrict, nil)
 	var lastErr error
 	for candidate, ok := routes.next(); ok; candidate, ok = routes.next() {
 		routed := candidate.key
 		if !groupUsableForRequest(routed.Group, platform, requestedModel, candidate.catalog.platforms) {
+			routes.recordSkip(keyRouteSkipPlatformMismatch)
 			continue
 		}
 		routeCtx := ContextWithAPIKeyRoute(ctx, routed)
@@ -102,6 +112,7 @@ func (s *GatewayService) selectAccountAlongKeyRoutesOnce(ctx context.Context, ap
 		}
 		result, err := s.SelectAccountWithLoadAwareness(routeCtx, routed.GroupID, sessionHash, candidate.model, excludedIDs, metadataUserID, sub2apiUserID)
 		if err == nil {
+			plan.remember(ctx, candidate.sourceGroupID)
 			return result, routed, nil
 		}
 		lastErr = err
@@ -111,6 +122,18 @@ func (s *GatewayService) selectAccountAlongKeyRoutesOnce(ctx context.Context, ap
 	}
 	if lastErr == nil {
 		lastErr = routes.err
+	}
+	// 路由层把候选组全部过滤时此前返回裸 ErrNoAvailableAccounts，线上只能看到
+	// "No available accounts: no available accounts"。这里补上每个候选被过滤的
+	// 原因摘要；selection 层返回的裸 no-available 也一并带上。摘要只进错误文本
+	// （日志/ops）；用 %w 包装，lastErr 里的结构化计数（SelectionFailureCounts）
+	// 仍可被 errors.As 取到，分类不依赖文本末尾的括号。
+	if summary := routes.skipSummary(); summary != "" {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("%w (%s)", ErrNoAvailableAccounts, summary)
+		} else if errors.Is(lastErr, ErrNoAvailableAccounts) {
+			lastErr = fmt.Errorf("%w (%s)", lastErr, summary)
+		}
 	}
 	if lastErr == nil {
 		lastErr = ErrNoAvailableAccounts

@@ -77,17 +77,65 @@ func UserFromServiceAdmin(u *service.User) *AdminUser {
 	}
 }
 
+// API key 明文脱敏的固定展示规则：前 8 位 + **** + 后 4 位。
+// 规则只在这里实现一次，前端禁止再自行截断拼接（避免前后端掩码不一致）。
+const (
+	apiKeyVisiblePrefixLen = 8
+	apiKeyVisibleSuffixLen = 4
+	// 短于该长度的 key 不展示任何可识别片段。自定义 key 最短 16 位，
+	// 生成 key 固定 67 位，这条兜底只防历史/异常数据被整段回显。
+	apiKeyMaskMinLen = apiKeyVisiblePrefixLen + apiKeyVisibleSuffixLen
+)
+
+// APIKeyPrefix 返回可展示的 key 前缀（前 8 位）；数据异常过短时返回空串。
+func APIKeyPrefix(key string) string {
+	if len(key) <= apiKeyMaskMinLen {
+		return ""
+	}
+	return key[:apiKeyVisiblePrefixLen]
+}
+
+// MaskAPIKeyPrefixOnly 是「库里只剩哈希」时的展示形态：前 8 + ****。
+// 明文不再落库，末 4 位已不可恢复，所以新版行展示不到后 4 位。
+func MaskAPIKeyPrefixOnly(prefix string) string {
+	if prefix == "" {
+		return ""
+	}
+	return prefix + "****"
+}
+
+// MaskAPIKey 返回脱敏后的 key：前 8 + **** + 后 4；过短或空值不泄露任何字符。
+func MaskAPIKey(key string) string {
+	if key == "" {
+		return ""
+	}
+	if len(key) <= apiKeyMaskMinLen {
+		return "****"
+	}
+	return key[:apiKeyVisiblePrefixLen] + "****" + key[len(key)-apiKeyVisibleSuffixLen:]
+}
+
 func APIKeyFromService(k *service.APIKey) *APIKey {
 	if k == nil {
 		return nil
 	}
+	prefix := k.DisplayPrefix()
+	masked := MaskAPIKey(k.Key)
+	if masked == "" {
+		// 库里不再有明文：只能用落库的 key_prefix 展示（前 8 位 + ****）。
+		masked = MaskAPIKeyPrefixOnly(prefix)
+	}
 	out := &APIKey{
 		ID:                           k.ID,
 		UserID:                       k.UserID,
-		Key:                          k.Key,
+		KeyPrefix:                    prefix,
+		KeyMasked:                    masked,
 		Name:                         k.Name,
 		GroupID:                      k.GroupID,
 		GroupIDs:                     k.RouteGroupIDs,
+		RouteMode:                    k.RouteMode(),
+		RouteGroupCount:              k.RouteGroupCount(),
+		IsSmartRouting:               k.IsSmartRouting(),
 		Status:                       k.Status,
 		IPWhitelist:                  k.IPWhitelist,
 		IPBlacklist:                  k.IPBlacklist,
@@ -105,6 +153,8 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		AnthropicCacheTTLMode:        service.NormalizeAnthropicCacheTTLMode(k.AnthropicCacheTTLMode),
 		DeepSeekToolInjectionEnabled: k.IsDeepSeekToolInjectionEnabled(),
 		AutoBlockDatacenterIPs:       k.AutoBlockDatacenterIPs,
+		NeedsRotation:                k.NeedsRotation,
+		RotationReasons:              k.RotationReasons,
 		ConcurrencyLimit:             k.ConcurrencyLimit,
 		Usage5h:                      k.EffectiveUsage5h(),
 		Usage1d:                      k.EffectiveUsage1d(),
@@ -114,6 +164,10 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		Window7dStart:                k.Window7dStart,
 		User:                         UserFromServiceShallow(k.User),
 		Group:                        GroupFromServiceShallow(k.Group),
+	}
+	if k.KeyRotatedAt != nil {
+		rotatedAt := k.KeyRotatedAt.UTC()
+		out.KeyRotatedAt = &rotatedAt
 	}
 	if k.Window5hStart != nil && !service.IsWindowExpired(k.Window5hStart, service.RateLimitWindow5h) {
 		t := k.Window5hStart.Add(service.RateLimitWindow5h)
@@ -140,6 +194,18 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		}
 	}
 	return out
+}
+
+// APIKeySecretFromService 只用于创建/轮换密钥的当次响应：这是明文 key
+// 唯一一次离开服务端的机会，其它调用点必须用 APIKeyFromService。
+func APIKeySecretFromService(k *service.APIKey) *APIKeySecret {
+	if k == nil {
+		return nil
+	}
+	return &APIKeySecret{
+		APIKey: *APIKeyFromService(k),
+		Key:    k.Key,
+	}
 }
 
 func GroupFromServiceShallow(g *service.Group) *Group {
@@ -189,28 +255,36 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 		return nil
 	}
 	out := &AdminGroup{
-		Group:                       groupFromServiceBase(g),
-		ReturnRequestedModel:        g.ReturnRequestedModel,
-		SearchProviderBaseURL:       g.SearchProviderBaseURL,
-		SearchProviderAPIKeySet:     g.SearchProviderAPIKey != nil && *g.SearchProviderAPIKey != "",
-		ForceOpenAIFast:             g.ForceOpenAIFast,
-		FreeOpenAIFast:              g.FreeOpenAIFast,
-		ProfitControlEnabled:        g.ProfitControlEnabled,
-		ProfitMinMargin:             g.ProfitMinMargin,
-		ProfitSafetyBuffer:          g.ProfitSafetyBuffer,
-		ModelPricing:                g.ModelPricing,
-		ModelRouting:                g.ModelRouting,
-		ModelRoutingEnabled:         g.ModelRoutingEnabled,
-		MCPXMLInject:                g.MCPXMLInject,
-		DefaultMappedModel:          g.DefaultMappedModel,
-		MessagesDispatchModelConfig: g.MessagesDispatchModelConfig,
-		ModelAllowlist:              g.ModelAllowlist,
-		CodexModelsManifestConfig:   g.CodexModelsManifestConfig,
-		SupportedModelScopes:        g.SupportedModelScopes,
-		AccountCount:                g.AccountCount,
-		ActiveAccountCount:          g.ActiveAccountCount,
-		RateLimitedAccountCount:     g.RateLimitedAccountCount,
-		SortOrder:                   g.SortOrder,
+		Group:                           groupFromServiceBase(g),
+		FallbackGroupID:                 g.FallbackGroupID,
+		FallbackGroupIDOnInvalidRequest: g.FallbackGroupIDOnInvalidRequest,
+		RequireOAuthOnly:                g.RequireOAuthOnly,
+		RequirePrivacySet:               g.RequirePrivacySet,
+		ReasoningEffortMappings:         g.ReasoningEffortMappings,
+		ReturnRequestedModel:            g.ReturnRequestedModel,
+		SaveResponseMsgID:               g.SaveResponseMsgID,
+		SearchProviderBaseURL:           g.SearchProviderBaseURL,
+		SearchProviderAPIKeySet:         g.SearchProviderAPIKey != nil && *g.SearchProviderAPIKey != "",
+		ForceOpenAIFast:                 g.ForceOpenAIFast,
+		FreeOpenAIFast:                  g.FreeOpenAIFast,
+		OpenAIFastMultiplier:            g.OpenAIFastMultiplier,
+		OpenAIUltrafastMultiplier:       g.OpenAIUltrafastMultiplier,
+		ProfitControlEnabled:            g.ProfitControlEnabled,
+		ProfitMinMargin:                 g.ProfitMinMargin,
+		ProfitSafetyBuffer:              g.ProfitSafetyBuffer,
+		ModelPricing:                    g.ModelPricing,
+		ModelRouting:                    g.ModelRouting,
+		ModelRoutingEnabled:             g.ModelRoutingEnabled,
+		MCPXMLInject:                    g.MCPXMLInject,
+		DefaultMappedModel:              g.DefaultMappedModel,
+		MessagesDispatchModelConfig:     g.MessagesDispatchModelConfig,
+		ModelAllowlist:                  g.ModelAllowlist,
+		CodexModelsManifestConfig:       g.CodexModelsManifestConfig,
+		SupportedModelScopes:            g.SupportedModelScopes,
+		AccountCount:                    g.AccountCount,
+		ActiveAccountCount:              g.ActiveAccountCount,
+		RateLimitedAccountCount:         g.RateLimitedAccountCount,
+		SortOrder:                       g.SortOrder,
 	}
 	if len(g.AccountGroups) > 0 {
 		out.AccountGroups = make([]AccountGroup, 0, len(g.AccountGroups))
@@ -224,57 +298,57 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 
 func groupFromServiceBase(g *service.Group) Group {
 	return Group{
-		ID:                              g.ID,
-		Name:                            g.Name,
-		Description:                     g.Description,
-		Platform:                        g.Platform,
-		RateMultiplier:                  g.RateMultiplier,
-		IsExclusive:                     g.IsExclusive,
-		Status:                          g.Status,
-		SubscriptionType:                g.SubscriptionType,
-		DailyLimitUSD:                   g.DailyLimitUSD,
-		WeeklyLimitUSD:                  g.WeeklyLimitUSD,
-		MonthlyLimitUSD:                 g.MonthlyLimitUSD,
-		LongContextPricingEnabled:       g.LongContextPricingEnabled,
-		AllowImageGeneration:            g.AllowImageGeneration,
-		AllowBatchImageGeneration:       g.AllowBatchImageGeneration,
-		ImageRateIndependent:            g.ImageRateIndependent,
-		ImageRateMultiplier:             g.ImageRateMultiplier,
-		BatchImageDiscountMultiplier:    g.BatchImageDiscountMultiplier,
-		BatchImageHoldMultiplier:        g.BatchImageHoldMultiplier,
-		VideoRateIndependent:            g.VideoRateIndependent,
-		VideoRateMultiplier:             g.VideoRateMultiplier,
-		PeakRateEnabled:                 g.PeakRateEnabled,
-		PeakStart:                       g.PeakStart,
-		PeakEnd:                         g.PeakEnd,
-		PeakRateMultiplier:              g.PeakRateMultiplier,
-		ImagePrice1K:                    g.ImagePrice1K,
-		ImagePrice2K:                    g.ImagePrice2K,
-		ImagePrice4K:                    g.ImagePrice4K,
-		VideoPrice480P:                  g.VideoPrice480P,
-		VideoPrice720P:                  g.VideoPrice720P,
-		VideoPrice1080P:                 g.VideoPrice1080P,
-		VideoModelPrices:                g.VideoModelPrices,
-		WebSearchPricePerCall:           g.WebSearchPricePerCall,
-		SearchPricePer1k:                g.SearchPricePer1k,
-		GrokModerationRefusalPrice:      g.GrokModerationRefusalPrice,
-		AudioRealtimePricePerMin:        g.AudioRealtimePricePerMin,
-		AudioTtsPricePerMillionChars:    g.AudioTTSPricePerMillionChars,
-		AudioSttPricePerHour:            g.AudioSTTPricePerHour,
-		ClaudeCodeOnly:                  g.ClaudeCodeOnly,
-		FallbackGroupID:                 g.FallbackGroupID,
-		FallbackGroupIDOnInvalidRequest: g.FallbackGroupIDOnInvalidRequest,
-		AllowMessagesDispatch:           g.AllowMessagesDispatch,
-		CrossProtocolConversionEnabled:  g.CrossProtocolConversionEnabled,
-		AllowLive:                       g.AllowLive,
-		RequireOAuthOnly:                g.RequireOAuthOnly,
-		RequirePrivacySet:               g.RequirePrivacySet,
-		RPMLimit:                        g.RPMLimit,
-		MaxReasoningEffort:              g.MaxReasoningEffort,
-		MaxReasoningEffortOverLimit:     g.MaxReasoningEffortOverLimit,
-		ReasoningEffortMappings:         g.ReasoningEffortMappings,
-		CreatedAt:                       g.CreatedAt,
-		UpdatedAt:                       g.UpdatedAt,
+		ID:                             g.ID,
+		Name:                           g.Name,
+		Description:                    g.Description,
+		Platform:                       g.Platform,
+		RateMultiplier:                 g.RateMultiplier,
+		IsExclusive:                    g.IsExclusive,
+		Status:                         g.Status,
+		SubscriptionType:               g.SubscriptionType,
+		DailyResetMode:                 g.EffectiveDailyResetMode(),
+		DailyLimitUSD:                  g.DailyLimitUSD,
+		WeeklyLimitUSD:                 g.WeeklyLimitUSD,
+		MonthlyLimitUSD:                g.MonthlyLimitUSD,
+		LongContextPricingEnabled:      g.LongContextPricingEnabled,
+		AllowImageGeneration:           g.AllowImageGeneration,
+		AllowBatchImageGeneration:      g.AllowBatchImageGeneration,
+		ImageRateIndependent:           g.ImageRateIndependent,
+		ImageRateMultiplier:            g.ImageRateMultiplier,
+		BatchImageDiscountMultiplier:   g.BatchImageDiscountMultiplier,
+		BatchImageHoldMultiplier:       g.BatchImageHoldMultiplier,
+		VideoRateIndependent:           g.VideoRateIndependent,
+		VideoRateMultiplier:            g.VideoRateMultiplier,
+		PeakRateEnabled:                g.PeakRateEnabled,
+		PeakStart:                      g.PeakStart,
+		PeakEnd:                        g.PeakEnd,
+		PeakRateMultiplier:             g.PeakRateMultiplier,
+		ImagePrice1K:                   g.ImagePrice1K,
+		ImagePrice2K:                   g.ImagePrice2K,
+		ImagePrice4K:                   g.ImagePrice4K,
+		VideoPrice480P:                 g.VideoPrice480P,
+		VideoPrice720P:                 g.VideoPrice720P,
+		VideoPrice1080P:                g.VideoPrice1080P,
+		VideoModelPrices:               g.VideoModelPrices,
+		WebSearchPricePerCall:          g.WebSearchPricePerCall,
+		ToolRateIndependent:            g.ToolRateIndependent,
+		ToolRateMultiplier:             g.ToolRateMultiplier,
+		SearchPricePer1k:               g.SearchPricePer1k,
+		FetchPricePer1k:                g.FetchPricePer1k,
+		OCRPricePer1kPages:             g.OCRPricePer1kPages,
+		GrokModerationRefusalPrice:     g.GrokModerationRefusalPrice,
+		AudioRealtimePricePerMin:       g.AudioRealtimePricePerMin,
+		AudioTtsPricePerMillionChars:   g.AudioTTSPricePerMillionChars,
+		AudioSttPricePerHour:           g.AudioSTTPricePerHour,
+		ClaudeCodeOnly:                 g.ClaudeCodeOnly,
+		AllowMessagesDispatch:          g.AllowMessagesDispatch,
+		CrossProtocolConversionEnabled: g.CrossProtocolConversionEnabled,
+		AllowLive:                      g.AllowLive,
+		RPMLimit:                       g.RPMLimit,
+		MaxReasoningEffort:             g.MaxReasoningEffort,
+		MaxReasoningEffortOverLimit:    g.MaxReasoningEffortOverLimit,
+		CreatedAt:                      g.CreatedAt,
+		UpdatedAt:                      g.UpdatedAt,
 	}
 }
 
@@ -382,8 +456,8 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		}
 	}
 
-	// 提取账号配额限制（apikey / bedrock 类型有效）
-	if a.IsAPIKeyOrBedrock() {
+	// 提取账号配额限制（apikey / bedrock / service_account 类型有效）
+	if a.SupportsAccountQuota() {
 		if limit := a.GetQuotaLimit(); limit > 0 {
 			out.QuotaLimit = &limit
 			used := a.GetQuotaUsed()
@@ -680,13 +754,45 @@ func RedeemCodeFromServiceAdmin(rc *service.RedeemCode) *AdminRedeemCode {
 	return &AdminRedeemCode{
 		RedeemCode: redeemCodeFromServiceBase(rc),
 		Notes:      rc.Notes,
+		SourceRef:  rc.SourceRef,
 	}
+}
+
+// SanitizeAdminRedeemCodes 是幂等重放路径的兜底：本版本之前的 journal 里可能
+// 存过完整明文 code（生成接口当时把明文写进了重放存储）。重放一律重新掩码，
+// 绝不因为「那是历史数据」就把明文转发出去。
+func SanitizeAdminRedeemCodes(codes []AdminRedeemCode) []AdminRedeemCode {
+	if len(codes) == 0 {
+		return codes
+	}
+	out := make([]AdminRedeemCode, 0, len(codes))
+	for i := range codes {
+		row := codes[i]
+		maskSource := row.CodePrefix
+		if maskSource == "" {
+			maskSource = row.Code
+		}
+		row.Code = service.MaskRedeemCodePrefix(maskSource)
+		out = append(out, row)
+	}
+	return out
+}
+
+// SanitizeAdminRedeemCode 是单条的同一兜底（create-and-redeem 重放用）。
+func SanitizeAdminRedeemCode(row *AdminRedeemCode) *AdminRedeemCode {
+	if row == nil {
+		return nil
+	}
+	sanitized := SanitizeAdminRedeemCodes([]AdminRedeemCode{*row})
+	return &sanitized[0]
 }
 
 func redeemCodeFromServiceBase(rc *service.RedeemCode) RedeemCode {
 	out := RedeemCode{
-		ID:           rc.ID,
-		Code:         rc.Code,
+		ID:   rc.ID,
+		Code: rc.DisplayCode(),
+		// 前缀只对「真实卡密」有意义；合成展示行（返利流水）没有凭据前缀。
+		CodePrefix:   displayPrefixForDTO(rc),
 		Type:         rc.Type,
 		Value:        rc.Value,
 		Status:       rc.Status,
@@ -704,12 +810,43 @@ func redeemCodeFromServiceBase(rc *service.RedeemCode) RedeemCode {
 	}
 
 	// For admin_balance/admin_concurrency types, include notes so users can see
-	// why they were charged or credited by admin
-	if (rc.Type == "admin_balance" || rc.Type == "admin_concurrency") && rc.Notes != "" {
+	// why they were charged or credited by admin. crypto_revoke rows use notes as
+	// the human-readable reversal reason in the user's own balance history.
+	if (rc.Type == service.RedeemTypeCryptoRevoke || rc.Type == "admin_balance" || rc.Type == "admin_concurrency") && rc.Notes != "" {
 		out.Notes = &rc.Notes
 	}
 
 	return out
+}
+
+// displayPrefixForDTO 只在真实卡密上返回前缀；合成展示行（SyntheticCode）的
+// code 是 AFF-<id> 这类非凭据标签，不需要也不应该再带一个「前缀」。
+func displayPrefixForDTO(rc *service.RedeemCode) string {
+	if rc == nil || rc.SyntheticCode {
+		return ""
+	}
+	return rc.DisplayPrefix()
+}
+
+// GeneratedRedeemCodeFromService 把「刚生成的卡密」转成一次性响应 DTO。
+//
+// 只允许 Generate handler 在首次执行（非幂等重放）时调用；它会把明文写进响应。
+func GeneratedRedeemCodeFromService(rc *service.RedeemCode) *GeneratedRedeemCode {
+	if rc == nil {
+		return nil
+	}
+	return &GeneratedRedeemCode{
+		ID:           rc.ID,
+		Code:         rc.Code,
+		CodePrefix:   rc.DisplayPrefix(),
+		Type:         rc.Type,
+		Value:        rc.Value,
+		Status:       rc.Status,
+		CreatedAt:    rc.CreatedAt,
+		ExpiresAt:    rc.ExpiresAt,
+		GroupID:      rc.GroupID,
+		ValidityDays: rc.ValidityDays,
+	}
 }
 
 // AccountSummaryFromService returns a minimal AccountSummary for usage log display.
@@ -736,11 +873,14 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 		ID:                        l.ID,
 		UserID:                    l.UserID,
 		APIKeyID:                  l.APIKeyID,
-		AccountID:                 l.AccountID,
 		RequestID:                 l.RequestID,
+		ResponseRequestID:         l.ResponseRequestID,
+		ClientRequestID:           l.ClientRequestID,
+		ResponseMsgID:             l.ResponseMsgID,
 		Model:                     requestedModel,
 		FailureStatusCode:         l.FailureStatusCode,
 		ServiceTier:               l.ServiceTier,
+		ServiceTierMultiplier:     l.ServiceTierMultiplier,
 		ReasoningEffort:           userFacingReasoningEffort(l),
 		InboundEndpoint:           l.InboundEndpoint,
 		GroupID:                   l.GroupID,
@@ -850,6 +990,7 @@ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
 	usageLog.UpstreamEndpoint = l.UpstreamEndpoint
 	return &AdminUsageLog{
 		UsageLog:                usageLog,
+		AccountID:               l.AccountID,
 		UpstreamModel:           l.UpstreamModel,
 		UpstreamReasoningEffort: adminUpstreamReasoningEffort(l),
 		UpstreamResponseModel:   l.UpstreamResponseModel,
@@ -905,16 +1046,20 @@ func UsageCleanupTaskFromService(task *service.UsageCleanupTask) *UsageCleanupTa
 		ID:     task.ID,
 		Status: task.Status,
 		Filters: UsageCleanupFilters{
-			StartTime:   task.Filters.StartTime,
-			EndTime:     task.Filters.EndTime,
-			UserID:      task.Filters.UserID,
-			APIKeyID:    task.Filters.APIKeyID,
-			AccountID:   task.Filters.AccountID,
-			GroupID:     task.Filters.GroupID,
-			Model:       task.Filters.Model,
-			RequestType: requestTypeStringPtr(task.Filters.RequestType),
-			Stream:      task.Filters.Stream,
-			BillingType: task.Filters.BillingType,
+			StartTime:             task.Filters.StartTime,
+			EndTime:               task.Filters.EndTime,
+			UserID:                task.Filters.UserID,
+			APIKeyID:              task.Filters.APIKeyID,
+			AccountID:             task.Filters.AccountID,
+			GroupID:               task.Filters.GroupID,
+			Model:                 task.Filters.Model,
+			RequestID:             task.Filters.RequestID,
+			RequestType:           requestTypeStringPtr(task.Filters.RequestType),
+			Stream:                task.Filters.Stream,
+			NativeCompactionV2:    task.Filters.NativeCompactionV2,
+			BillingType:           task.Filters.BillingType,
+			BillingMode:           task.Filters.BillingMode,
+			UpstreamModelMismatch: task.Filters.UpstreamModelMismatch,
 		},
 		CreatedBy:    task.CreatedBy,
 		DeletedRows:  task.DeletedRows,
@@ -925,6 +1070,19 @@ func UsageCleanupTaskFromService(task *service.UsageCleanupTask) *UsageCleanupTa
 		FinishedAt:   task.FinishedAt,
 		CreatedAt:    task.CreatedAt,
 		UpdatedAt:    task.UpdatedAt,
+	}
+}
+
+func UsageCleanupPreviewFromService(preview *service.UsageCleanupPreview) *UsageCleanupPreview {
+	if preview == nil {
+		return nil
+	}
+	return &UsageCleanupPreview{
+		MatchedRows:  preview.MatchedRows,
+		Truncated:    preview.Truncated,
+		MaxRangeDays: preview.MaxRangeDays,
+		StartTime:    preview.StartTime,
+		EndTime:      preview.EndTime,
 	}
 }
 
@@ -980,6 +1138,7 @@ func userSubscriptionFromServiceBase(sub *service.UserSubscription) UserSubscrip
 		ExpiresAt:          sub.ExpiresAt,
 		Status:             sub.Status,
 		DailyWindowStart:   sub.DailyWindowStart,
+		NextDailyResetAt:   sub.NextDailyResetAtAt(time.Now()),
 		WeeklyWindowStart:  sub.WeeklyWindowStart,
 		MonthlyWindowStart: sub.MonthlyWindowStart,
 		DailyUsageUSD:      sub.DailyUsageUSD,

@@ -12,6 +12,7 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/redeemcode"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 )
 
 func normalizeOAuthSignupSource(signupSource string) string {
@@ -122,26 +123,26 @@ func (s *AuthService) RegisterOAuthEmailAccount(
 		return nil, nil, ErrEmailReserved
 	}
 	if err := s.VerifyOAuthEmailCode(ctx, email, verifyCode); err != nil {
-		slog.Error("oauth email register: verify code failed", "email", email, "error", err.Error())
+		slog.Error("oauth email register: verify code failed", "email", logredact.MaskEmail(email), "error", err.Error())
 		return nil, nil, err
 	}
 
 	if _, err := s.validateOAuthRegistrationInvitation(ctx, invitationCode); err != nil {
-		slog.Error("oauth email register: invitation failed", "email", email, "error", err.Error())
+		slog.Error("oauth email register: invitation failed", "email", logredact.MaskEmail(email), "error", err.Error())
 		return nil, nil, err
 	}
 
 	// 含 +别名 / Gmail 点号 / FQDN 根点变体归一化：该路径同样发放注册赠额，不能被单个收件箱刷号。
 	existsEmail, err := s.existsByEmailOrAlias(ctx, email)
 	if err != nil {
-		slog.Error("oauth email register: ExistsByEmail failed", "email", email, "error", err.Error())
+		slog.Error("oauth email register: ExistsByEmail failed", "email", logredact.MaskEmail(email), "error", err.Error())
 		return nil, nil, ErrServiceUnavailable
 	}
 	if existsEmail {
 		return nil, nil, ErrEmailExists
 	}
 	if err := s.validateRegistrationEmailQuota(ctx, email); err != nil {
-		slog.Error("oauth email register: policy rejected", "email", email, "error", err.Error())
+		slog.Error("oauth email register: policy rejected", "email", logredact.MaskEmail(email), "error", err.Error())
 		return nil, nil, err
 	}
 
@@ -170,7 +171,7 @@ func (s *AuthService) RegisterOAuthEmailAccount(
 		case errors.Is(err, ErrEmailDomainRegistrationLimit):
 			return nil, nil, ErrEmailDomainRegistrationLimit
 		default:
-			slog.Error("oauth email register: userRepo.Create failed", "email", email, "signup_source", signupSource, "error", err.Error())
+			slog.Error("oauth email register: userRepo.Create failed", "email", logredact.MaskEmail(email), "signup_source", signupSource, "error", err.Error())
 			return nil, nil, ErrServiceUnavailable
 		}
 	}
@@ -298,7 +299,7 @@ func (s *AuthService) FinalizeOAuthEmailAccount(
 	s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
 	// snapshot user × platform quota（fail-open）
 	_ = s.snapshotPlatformQuotaDefaults(ctx, user.ID, &grantPlan)
-	s.bindOAuthAffiliate(ctx, user.ID, affiliateCode)
+	s.bindOAuthAffiliate(ctx, user, affiliateCode)
 	return nil
 }
 
@@ -361,8 +362,19 @@ func (s *AuthService) oauthEmailFlowClient(ctx context.Context) *dbent.Client {
 }
 
 func (s *AuthService) loadOAuthRegistrationInvitation(ctx context.Context, invitationCode string) (*RedeemCode, error) {
+	normalized := NormalizeRedeemCode(invitationCode)
 	if client := s.oauthEmailFlowClient(ctx); client != nil {
-		entity, err := client.RedeemCode.Query().Where(redeemcode.CodeEQ(invitationCode)).Only(ctx)
+		// 与 repository.GetByCode 同一契约：先按 sha256 命中（迁移 328 之后所有
+		// 新行），未命中再回退历史明文列（尚未回填的行）。事务内不能走 repo，
+		// 所以在这里显式实现两段查询。
+		entity, err := client.RedeemCode.Query().
+			Where(redeemcode.CodeHashEQ(HashRedeemCode(normalized))).
+			Only(ctx)
+		if dbent.IsNotFound(err) {
+			entity, err = client.RedeemCode.Query().
+				Where(redeemcode.CodeEQ(normalized)).
+				Only(ctx)
+		}
 		if err != nil {
 			if dbent.IsNotFound(err) {
 				return nil, ErrRedeemCodeNotFound
@@ -371,7 +383,8 @@ func (s *AuthService) loadOAuthRegistrationInvitation(ctx context.Context, invit
 		}
 		return &RedeemCode{
 			ID:           entity.ID,
-			Code:         entity.Code,
+			CodeHash:     entity.CodeHash,
+			CodePrefix:   entity.CodePrefix,
 			Type:         entity.Type,
 			Value:        entity.Value,
 			Status:       entity.Status,
@@ -415,8 +428,9 @@ func (s *AuthService) updateOAuthRegistrationInvitation(ctx context.Context, cod
 		return nil
 	}
 	if client := s.oauthEmailFlowClient(ctx); client != nil {
+		// 凭据本体不可变：这里绝不 SetCode 回写明文，否则回填过的行会重新长出
+		// 明文卡密。恢复邀请码只需要改状态/使用者/过期时间这些可变字段。
 		update := client.RedeemCode.UpdateOneID(code.ID).
-			SetCode(code.Code).
 			SetType(code.Type).
 			SetValue(code.Value).
 			SetStatus(code.Status).
@@ -474,6 +488,7 @@ func (s *AuthService) ValidatePasswordCredentials(ctx context.Context, email, pa
 	user, err := s.userRepo.GetByEmail(ctx, strings.TrimSpace(strings.ToLower(email)))
 	if err != nil {
 		if errors.Is(err, ErrUserNotFound) {
+			s.EqualizePasswordTiming(password)
 			return nil, ErrInvalidCredentials
 		}
 		return nil, ErrServiceUnavailable

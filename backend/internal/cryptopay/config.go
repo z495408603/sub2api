@@ -12,16 +12,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Wei-Shaw/sub2api/internal/cryptopay/mode"
-	"github.com/Wei-Shaw/sub2api/internal/cryptopay/nativeprice"
 	"maps"
+	"math"
+	"net/netip"
 	"net/url"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
+	"github.com/Wei-Shaw/sub2api/internal/cryptopay/mode"
+	"github.com/Wei-Shaw/sub2api/internal/cryptopay/nativeprice"
+	"github.com/Wei-Shaw/sub2api/internal/cryptopay/rpc"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
 
 // Setting keys live under the "crypto." namespace so fork users who never
@@ -63,6 +67,7 @@ func KnownChain(chain string) bool {
 // stalls every call or disables scanning must be rejected, not clamped.
 const (
 	maxRPCThrottleMs = 10_000
+	maxRPCRatePerSec = rpc.MaxRatePerSec
 	maxRPCBlocks     = 100_000
 	maxRPCAddresses  = 10_000
 )
@@ -85,8 +90,18 @@ type CryptoConfig struct {
 	// per endpoint and the scanner is bursty: one pass fires several batches per
 	// chain across several chains. Without pacing a burst gets 429 and, because
 	// the pool rotates on failure, the next endpoint is burned too. Zero
-	// disables pacing and keeps the previous behaviour.
+	// disables pacing and keeps the previous behaviour. Keep it small: a scan pass
+	// is hundreds of calls, and every call waits its turn.
 	RPCThrottleMs int `json:"rpc_throttle_ms,omitempty"`
+
+	// RPCRatePerSec is the ceiling, in calls per second, of the adaptive pacing
+	// every RPC endpoint gets. A healthy endpoint is never held below it; an HTTP
+	// 429 halves the rate (and honours Retry-After) and answers without one bring
+	// it back. 0 (unset) means the default, 40 calls/second, which a scan pass does
+	// not reach: raise it for a paid plan, and to take the ceiling out of the way
+	// enter the maximum, 1000 (429 handling still applies). Unlike rpc_throttle_ms
+	// this is not a fixed spacing, so it cannot stretch a scan pass the way that did.
+	RPCRatePerSec int `json:"rpc_rate_per_sec,omitempty"`
 
 	// Sweep settings.
 	SweepGlobalThreshold float64            `json:"sweep_global_threshold"`
@@ -96,12 +111,32 @@ type CryptoConfig struct {
 	HotWalletSolana      string             `json:"hot_wallet_solana"`
 
 	// Confirmations required before crediting, per chain.
+	//
+	// With instant credit on these become the FINAL depth: the balance lands on
+	// the first verified observation and these confirmations only promote the
+	// provisional credit to final (no second balance movement). With instant
+	// credit off they gate the credit exactly as before.
 	Confirmations map[string]int `json:"confirmations"`
+
+	// InstantCreditEnabled credits a deposit as soon as the first observation
+	// is verified on the canonical chain, i.e. at 0 confirmations. A reorg or a
+	// failed/replaced transaction then automatically revokes the credited
+	// amount. Pointer-typed on purpose: a config stored before this switch
+	// existed must default to ON, and a plain bool would read as OFF.
+	InstantCreditEnabled *bool `json:"instant_credit_enabled,omitempty"`
+	// InstantCreditMinAmount is the credited-amount floor (USD, the same unit
+	// as the balance credit) for the instant path. A transfer below it keeps
+	// the confirmation-gated path. 0 means every amount is eligible.
+	InstantCreditMinAmount float64 `json:"instant_credit_min_amount"`
 
 	// ScanRange caps the block span of one eth_getLogs call per chain.
 	// Providers enforce different limits (some public X Layer endpoints cap
 	// at 100 blocks); missing key = use the built-in default (2000).
 	ScanRange map[string]int `json:"scan_range"`
+
+	// ScanConcurrency overrides the log-batch and native-block worker count per
+	// chain. Missing or zero keeps the automatic public-node limit; 1..64 is explicit.
+	ScanConcurrency map[string]int `json:"scan_concurrency"`
 
 	// Crediting.
 	CreditMinAmount  float64 `json:"credit_min_amount"`
@@ -142,7 +177,36 @@ type CryptoConfig struct {
 	// ExplorerAPIURL overrides the account-API root per chain (no query
 	// string). The v2 endpoints receive chainid from the client.
 	ExplorerAPIURL map[string]string `json:"explorer_api_url"`
+
+	// SweepDestinationLock pins the sweep destination that was in force when
+	// the browser-held signer shards were created. Without it, an attacker who
+	// owns the host can rewrite hot_wallet_evm/hot_wallet_solana in settings and
+	// the next sweep sends every deposit to the attacker's address. The lock
+	// turns that silent rewrite into a 409; changing it requires the dedicated
+	// sweep-destination endpoint with 2FA and the risk phrase.
+	SweepDestinationLock *SweepDestinationLock `json:"sweep_destination_lock,omitempty"`
+
+	// Notify delivers a best-effort message for every sensitive wallet action.
+	// Optional and disabled by default: channels are operator-managed and never
+	// hard-coded in the repository.
+	Notify *CryptoNotifyConfig `json:"notify,omitempty"`
 }
+
+// CryptoNotifyConfig is the operator-managed notification channel set.
+type CryptoNotifyConfig struct {
+	Enabled bool `json:"enabled"`
+	// WebhookURL receives one HTTP POST with a JSON body. A Bark device URL
+	// (https://api.day.app/<device-key>) works because the payload also carries
+	// the title/body fields Bark expects.
+	WebhookURL string `json:"webhook_url,omitempty"`
+	// Email reuses the gateway's existing SMTP configuration. Empty disables
+	// the email channel.
+	Email string `json:"email,omitempty"`
+}
+
+// maxNotifyURLBytes bounds the webhook URL so a mistyped config cannot push a
+// megabytes-long value into the settings row.
+const maxNotifyURLBytes = 2048
 
 // DefaultCryptoConfig returns the disabled default with sane thresholds.
 func DefaultCryptoConfig() CryptoConfig {
@@ -165,12 +229,18 @@ func DefaultCryptoConfig() CryptoConfig {
 			ChainArbitrum: 5, ChainBase: 5, ChainXLayer: 5,
 			ChainSolana: 1,
 		},
+		// Instant credit is the shipped default (the whole point of the
+		// feature); the switch exists so an operator can fall back to the old
+		// confirmation-gated behaviour with one config write. 0 = no floor.
+		InstantCreditEnabled:   boolPtr(true),
+		InstantCreditMinAmount: 0,
 		// Conservative spans that every known public endpoint accepts:
 		// X Layer's public RPC rejects anything over 100 blocks.
 		ScanRange: map[string]int{
 			ChainBSC: 2000, ChainEthereum: 2000, ChainPolygon: 2000, ChainPlasma: 2000,
 			ChainArbitrum: 2000, ChainBase: 2000, ChainXLayer: 100,
 		},
+		ScanConcurrency: map[string]int{},
 		// 0.001 keeps probe deposits creditable; 10000 caps one transfer so a
 		// fat-fingered amount cannot mint an absurd balance in one go.
 		CreditMinAmount: 0.001,
@@ -185,6 +255,16 @@ func DefaultCryptoConfig() CryptoConfig {
 		NativePollSeconds: DefaultNativePollSeconds,
 		ExplorerAPIURL:    DefaultExplorerAPIURLs(),
 	}
+}
+
+// boolPtr returns a pointer to v; used for tri-state config switches whose
+// zero value must be distinguishable from "not configured".
+func boolPtr(v bool) *bool { return &v }
+
+// InstantCreditOn reports whether deposits are credited before finality. A
+// config that predates the switch (nil) reads as ON, matching the default.
+func (cfg CryptoConfig) InstantCreditOn() bool {
+	return cfg.InstantCreditEnabled == nil || *cfg.InstantCreditEnabled
 }
 
 // DefaultExplorerAPIURLs returns the Etherscan v2 account-API roots. Both
@@ -264,15 +344,15 @@ func normalizeNativeScan(cfg *CryptoConfig, def CryptoConfig) error {
 	}
 	for chain, root := range cfg.ExplorerAPIURL {
 		key := strings.ToLower(strings.TrimSpace(chain))
-		root = strings.TrimSpace(root)
+		root = strings.Trim(root, " ")
 		if _, ok := explorerChainIDs()[key]; !ok {
 			continue
 		}
 		if root == "" {
 			continue // keep the built-in default for this chain
 		}
-		if !validRPCURL(root) {
-			return fmt.Errorf("crypto config: explorer_api_url for chain %q is not an absolute http(s) URL", chain)
+		if !validPublicExplorerURL(root) {
+			return fmt.Errorf("crypto config: explorer_api_url for chain %q must be a public absolute http(s) URL without query string", chain)
 		}
 		urls[key] = strings.TrimSuffix(root, "/")
 	}
@@ -302,12 +382,89 @@ func rpcEndpointKey(endpoint string) string {
 	return strings.TrimSuffix(strings.ToLower(trimmed), "/")
 }
 
-func validRPCURL(endpoint string) bool {
-	parsed, err := url.Parse(endpoint)
+// allowPrivateNativePriceForTest is toggled only by scoped Reload tests using
+// local httptest feeds; production always stays false.
+var allowPrivateNativePriceForTest atomic.Bool
+
+func isNonCanonicalIPv4Host(host string) bool {
+	if host == "" {
+		return false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		if _, err := strconv.ParseUint(part, 0, 64); err == nil {
+			continue
+		}
+		allDigits := true
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if !allDigits {
+			return false
+		}
+	}
+	return true
+}
+
+func validPublicOutboundURL(endpoint string, allowPrivate bool) bool {
+	for i := 0; i < len(endpoint); i++ {
+		b := endpoint[i]
+		if b < 0x20 || b == 0x7f || b == '\\' {
+			return false
+		}
+	}
+	trimmed := strings.Trim(endpoint, " ")
+	if trimmed == "" {
+		return false
+	}
+	validated, err := urlvalidator.ValidateHTTPURL(trimmed, true, urlvalidator.ValidationOptions{
+		AllowPrivate: allowPrivate,
+	})
 	if err != nil {
 		return false
 	}
-	return (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
+	parsed, err := url.Parse(validated)
+	if err != nil || parsed.Hostname() == "" || parsed.Opaque != "" || parsed.Fragment != "" {
+		return false
+	}
+	if !allowPrivate {
+		host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
+		if urlvalidator.IsBlockedHost(host) || host == "metadata.google.internal" || host == "metadata.goog" || host == "instance-data" {
+			return false
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+			if !urlvalidator.IsPublicResolvedIP(ip) {
+				return false
+			}
+		} else if isNonCanonicalIPv4Host(host) {
+			return false
+		}
+	}
+	return true
+}
+
+func validPublicExplorerURL(endpoint string) bool {
+	if !validPublicOutboundURL(endpoint, false) {
+		return false
+	}
+	parsed, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || parsed.RawQuery != "" || parsed.User != nil {
+		return false
+	}
+	return true
+}
+
+func validRPCURL(endpoint string) bool {
+	return validPublicOutboundURL(endpoint, false)
 }
 
 // NormalizeConfig fills defaults for zero values and validates.
@@ -320,6 +477,7 @@ func NormalizeConfig(cfg CryptoConfig) (CryptoConfig, error) {
 	cfg.RPCLimits = maps.Clone(cfg.RPCLimits)
 	cfg.Confirmations = maps.Clone(cfg.Confirmations)
 	cfg.ScanRange = maps.Clone(cfg.ScanRange)
+	cfg.ScanConcurrency = maps.Clone(cfg.ScanConcurrency)
 	cfg.SweepMinPerAddress = maps.Clone(cfg.SweepMinPerAddress)
 	cfg.GasTopUp = maps.Clone(cfg.GasTopUp)
 	def := DefaultCryptoConfig()
@@ -333,6 +491,9 @@ func NormalizeConfig(cfg CryptoConfig) (CryptoConfig, error) {
 	}
 	if cfg.RPCThrottleMs < 0 || cfg.RPCThrottleMs > maxRPCThrottleMs {
 		return cfg, fmt.Errorf("crypto config: rpc_throttle_ms must be between 0 and %d", maxRPCThrottleMs)
+	}
+	if cfg.RPCRatePerSec < 0 || cfg.RPCRatePerSec > maxRPCRatePerSec {
+		return cfg, fmt.Errorf("crypto config: rpc_rate_per_sec must be between 0 and %d", maxRPCRatePerSec)
 	}
 	if err := normalizeRPCLimits(&cfg); err != nil {
 		return cfg, err
@@ -367,6 +528,9 @@ func NormalizeConfig(cfg CryptoConfig) (CryptoConfig, error) {
 	if cfg.ScanRange == nil {
 		cfg.ScanRange = def.ScanRange
 	}
+	if cfg.ScanConcurrency == nil {
+		cfg.ScanConcurrency = def.ScanConcurrency
+	}
 	for _, chain := range cfg.Chains {
 		if _, ok := cfg.SweepMinPerAddress[chain]; !ok {
 			cfg.SweepMinPerAddress[chain] = def.SweepMinPerAddress[chain]
@@ -390,11 +554,21 @@ func NormalizeConfig(cfg CryptoConfig) (CryptoConfig, error) {
 	if cfg.CreditMultiplier <= 0 {
 		cfg.CreditMultiplier = def.CreditMultiplier
 	}
+	// A stored config from before the instant-credit switch has no key; JSON
+	// leaves the pointer nil, which must mean "the shipped default", never OFF.
+	if cfg.InstantCreditEnabled == nil {
+		cfg.InstantCreditEnabled = def.InstantCreditEnabled
+	}
+	if cfg.InstantCreditMinAmount < 0 || math.IsNaN(cfg.InstantCreditMinAmount) || math.IsInf(cfg.InstantCreditMinAmount, 0) {
+		// A negative / non-finite floor is a typo, not "credit nothing": it
+		// would otherwise block every deposit and stall the whole channel.
+		cfg.InstantCreditMinAmount = 0
+	}
 	// The native price feed is the only external dependency of crediting. An
 	// empty value means "use the public default"; anything else must be an
 	// absolute http(s) endpoint so a typo fails at config load, not silently
 	// at every native deposit.
-	cfg.NativePriceURL = strings.TrimSpace(cfg.NativePriceURL)
+	cfg.NativePriceURL = strings.Trim(cfg.NativePriceURL, " ")
 	if cfg.NativePriceURL == "" {
 		cfg.NativePriceURL = def.NativePriceURL
 	}
@@ -418,6 +592,11 @@ func NormalizeConfig(cfg CryptoConfig) (CryptoConfig, error) {
 	for chain, value := range cfg.ScanRange {
 		cfg.ScanRange[chain] = clampInt(value, 1, 100000)
 	}
+	for chain, value := range cfg.ScanConcurrency {
+		if value != 0 {
+			cfg.ScanConcurrency[chain] = clampInt(value, 1, 64)
+		}
+	}
 	for chain, value := range cfg.SweepMinPerAddress {
 		if value < 0 {
 			cfg.SweepMinPerAddress[chain] = 0
@@ -428,21 +607,44 @@ func NormalizeConfig(cfg CryptoConfig) (CryptoConfig, error) {
 			cfg.GasTopUp[chain] = 0
 		}
 	}
+	if err := normalizeSweepDestinationLock(&cfg); err != nil {
+		return cfg, err
+	}
+	if err := normalizeNotifyConfig(&cfg); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
 }
 
 // ValidateSweepReady reports why a real sweep cannot run yet. Empty is the
 // expected first-run state; the message tells the operator what to set.
+//
+// The returned sentinels are used by the admin readiness endpoint to map the
+// block to a stable reason code; the console never re-derives this by itself.
 func (cfg CryptoConfig) ValidateSweepReady() error {
+	// A settings row that no longer matches the pinned destination means either
+	// a direct database edit or a rollback that bypassed the dedicated endpoint.
+	// Sweeping is exactly how that difference turns into stolen deposits, so it
+	// must refuse instead of "just using the new address".
+	if err := cfg.EnforceSweepDestinationLock(); err != nil {
+		return fmt.Errorf("sweep disabled: %w", err)
+	}
 	hot := strings.TrimSpace(cfg.HotWalletEVM)
 	if hot == "" {
-		return fmt.Errorf("sweep disabled: set the EVM hot wallet (receiving address) first")
+		return errSweepReadyDestinationMissing
 	}
 	if !validEVMAddress(hot) {
-		return fmt.Errorf("sweep disabled: the EVM hot wallet is not a valid 0x-prefixed 20-byte address")
+		return errSweepReadyDestinationInvalid
 	}
 	return nil
 }
+
+// errSweepReadyDestinationMissing / errSweepReadyDestinationInvalid let the
+// readiness endpoint classify a blocked sweep without matching on message text.
+var (
+	errSweepReadyDestinationMissing = errors.New("sweep disabled: set the EVM hot wallet (receiving address) first")
+	errSweepReadyDestinationInvalid = errors.New("sweep disabled: the EVM hot wallet is not a valid 0x-prefixed 20-byte address")
+)
 
 // isZeroAddress catches the all-zero placeholder: sending funds there burns
 // them, and an unset field often round-trips as 0x000…0 rather than "".
@@ -454,27 +656,16 @@ func isZeroAddress(address string) bool {
 	return strings.Trim(trimmed, "0") == ""
 }
 
-// validateNativePriceURL accepts an absolute http(s) ticker endpoint or a
-// template carrying {symbol}. It runs at config load so a typo is reported to
-// the operator instead of failing each native deposit later.
+// validateNativePriceURL accepts a public absolute http(s) ticker endpoint or a
+// template carrying {symbol}. It runs at config load so a typo or SSRF target
+// fails immediately instead of silently at every native deposit.
 func validateNativePriceURL(raw string) error {
-	if !strings.Contains(raw, "{symbol}") {
-		parsed, err := url.Parse(raw)
-		if err != nil || parsed.Host == "" {
-			return fmt.Errorf("crypto config: native_price_url must be an absolute URL")
-		}
-		if parsed.Scheme != "http" && parsed.Scheme != "https" {
-			return fmt.Errorf("crypto config: native_price_url must use http or https")
-		}
-		return nil
+	candidate := strings.Trim(raw, " ")
+	if strings.Contains(candidate, "{symbol}") {
+		candidate = strings.ReplaceAll(candidate, "{symbol}", "ETHUSDT")
 	}
-	// A template still has to be absolute once the placeholder is filled.
-	parsed, err := url.Parse(strings.ReplaceAll(raw, "{symbol}", "ETHUSDT"))
-	if err != nil || parsed.Host == "" {
-		return fmt.Errorf("crypto config: native_price_url template must be an absolute URL")
-	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return fmt.Errorf("crypto config: native_price_url must use http or https")
+	if !validPublicOutboundURL(candidate, allowPrivateNativePriceForTest.Load()) {
+		return fmt.Errorf("crypto config: native_price_url must be a public absolute http(s) URL")
 	}
 	return nil
 }
@@ -571,28 +762,39 @@ func SaveConfig(ctx context.Context, store SettingStore, cfg CryptoConfig) error
 // sent" (keep the stored value) from "sent as empty" (clear it), so a client
 // that omits keys can never zero the configuration by accident.
 type CryptoConfigPatch struct {
-	Enabled              *bool                         `json:"enabled"`
-	Chains               *[]string                     `json:"chains"`
-	RPC                  *map[string]string            `json:"rpc"`
-	RPCLimits            *map[string]RPCEndpointLimits `json:"rpc_limits"`
-	RPCThrottleMs        *int                          `json:"rpc_throttle_ms"`
-	SweepGlobalThreshold *float64                      `json:"sweep_global_threshold"`
-	SweepMinPerAddress   *map[string]float64           `json:"sweep_min_per_address"`
-	GasTopUp             *map[string]float64           `json:"gas_topup"`
-	HotWalletEVM         *string                       `json:"hot_wallet_evm"`
-	HotWalletSolana      *string                       `json:"hot_wallet_solana"`
-	Confirmations        *map[string]int               `json:"confirmations"`
-	ScanRange            *map[string]int               `json:"scan_range"`
-	CreditMinAmount      *float64                      `json:"credit_min_amount"`
-	CreditMaxAmount      *float64                      `json:"credit_max_amount"`
-	CreditMultiplier     *float64                      `json:"credit_multiplier"`
-	NativePriceURL       *string                       `json:"native_price_url"`
-	HotIndex             *uint32                       `json:"hot_index"`
-	SweepAuto            *bool                         `json:"sweep_auto"`
-	NativeScan           *string                       `json:"native_scan"`
-	NativePollSeconds    *int                          `json:"native_poll_seconds"`
-	ExplorerAPIKey       *string                       `json:"explorer_api_key"`
-	ExplorerAPIURL       *map[string]string            `json:"explorer_api_url"`
+	Enabled                *bool                         `json:"enabled"`
+	Chains                 *[]string                     `json:"chains"`
+	RPC                    *map[string]string            `json:"rpc"`
+	RPCLimits              *map[string]RPCEndpointLimits `json:"rpc_limits"`
+	RPCThrottleMs          *int                          `json:"rpc_throttle_ms"`
+	RPCRatePerSec          *int                          `json:"rpc_rate_per_sec"`
+	SweepGlobalThreshold   *float64                      `json:"sweep_global_threshold"`
+	SweepMinPerAddress     *map[string]float64           `json:"sweep_min_per_address"`
+	GasTopUp               *map[string]float64           `json:"gas_topup"`
+	HotWalletEVM           *string                       `json:"hot_wallet_evm"`
+	HotWalletSolana        *string                       `json:"hot_wallet_solana"`
+	Confirmations          *map[string]int               `json:"confirmations"`
+	InstantCreditEnabled   *bool                         `json:"instant_credit_enabled"`
+	InstantCreditMinAmount *float64                      `json:"instant_credit_min_amount"`
+	ScanRange              *map[string]int               `json:"scan_range"`
+	ScanConcurrency        *map[string]int               `json:"scan_concurrency"`
+	CreditMinAmount        *float64                      `json:"credit_min_amount"`
+	CreditMaxAmount        *float64                      `json:"credit_max_amount"`
+	CreditMultiplier       *float64                      `json:"credit_multiplier"`
+	NativePriceURL         *string                       `json:"native_price_url"`
+	HotIndex               *uint32                       `json:"hot_index"`
+	SweepAuto              *bool                         `json:"sweep_auto"`
+	NativeScan             *string                       `json:"native_scan"`
+	NativePollSeconds      *int                          `json:"native_poll_seconds"`
+	ExplorerAPIKey         *string                       `json:"explorer_api_key"`
+	ExplorerAPIURL         *map[string]string            `json:"explorer_api_url"`
+	// Notify replaces the whole notification channel set when present. The
+	// webhook URL is a bearer secret (it embeds the Bark device key), so the
+	// public config view returns it blank; the console must send only changed
+	// fields, otherwise an empty string disables the webhook.
+	Notify *CryptoNotifyConfig `json:"notify"`
+	// SweepDestinationLock is deliberately absent: callers must not be able to
+	// write the lock through the generic config endpoint.
 }
 
 // Apply overlays the patch onto base, leaving omitted fields untouched.
@@ -613,6 +815,9 @@ func (p CryptoConfigPatch) Apply(base CryptoConfig) CryptoConfig {
 	if p.RPCThrottleMs != nil {
 		out.RPCThrottleMs = *p.RPCThrottleMs
 	}
+	if p.RPCRatePerSec != nil {
+		out.RPCRatePerSec = *p.RPCRatePerSec
+	}
 	if p.SweepGlobalThreshold != nil {
 		out.SweepGlobalThreshold = *p.SweepGlobalThreshold
 	}
@@ -631,8 +836,18 @@ func (p CryptoConfigPatch) Apply(base CryptoConfig) CryptoConfig {
 	if p.Confirmations != nil {
 		out.Confirmations = *p.Confirmations
 	}
+	if p.InstantCreditEnabled != nil {
+		// Copy the value: the patch struct may be reused by the caller.
+		out.InstantCreditEnabled = boolPtr(*p.InstantCreditEnabled)
+	}
+	if p.InstantCreditMinAmount != nil {
+		out.InstantCreditMinAmount = *p.InstantCreditMinAmount
+	}
 	if p.ScanRange != nil {
 		out.ScanRange = *p.ScanRange
+	}
+	if p.ScanConcurrency != nil {
+		out.ScanConcurrency = *p.ScanConcurrency
 	}
 	if p.CreditMinAmount != nil {
 		out.CreditMinAmount = *p.CreditMinAmount
@@ -664,87 +879,23 @@ func (p CryptoConfigPatch) Apply(base CryptoConfig) CryptoConfig {
 	if p.ExplorerAPIURL != nil {
 		out.ExplorerAPIURL = *p.ExplorerAPIURL
 	}
+	if p.Notify != nil {
+		out.Notify = p.Notify
+	}
 	return out
 }
 
-// configFingerprint renders the parts of a config that change runtime
-// behaviour into a stable string. It deliberately covers the fields an operator
-// edits to unblock a chain — endpoints, ranges, confirmations, chain list — and
-// ignores fields that only affect the next scheduled sweep, because reloading
-// for those would churn RPC pools for no reason.
-func configFingerprint(cfg CryptoConfig) string {
-	var b strings.Builder
-	_, _ = b.WriteString("enabled=")
-	_, _ = b.WriteString(strconv.FormatBool(cfg.Enabled))
-	_, _ = b.WriteString("|chains=")
-	_, _ = b.WriteString(strings.Join(cfg.Chains, ","))
-	_, _ = b.WriteString("|throttle_ms=")
-	_, _ = b.WriteString(strconv.Itoa(cfg.RPCThrottleMs))
-	_, _ = b.WriteString("|native_price_url=")
-	_, _ = b.WriteString(cfg.NativePriceURL)
-	for _, chain := range sortedKeys(cfg.RPC) {
-		_, _ = b.WriteString("|rpc.")
-		_, _ = b.WriteString(chain)
-		_, _ = b.WriteString("=")
-		_, _ = b.WriteString(cfg.RPC[chain])
+// configFingerprint hashes the entire normalized persisted snapshot. Every
+// CryptoConfig field affects runtime configuration; none is a timestamp, nonce
+// or display-only value. JSON sorts map keys, so identical snapshots stay stable
+// and new persisted fields are covered automatically. Never log it or the JSON.
+func configFingerprint(cfg CryptoConfig) (string, error) {
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return "", errors.New("crypto config: cannot serialize configuration fingerprint")
 	}
-	for _, endpoint := range sortedKeys(cfg.RPCLimits) {
-		limit := cfg.RPCLimits[endpoint]
-		_, _ = b.WriteString("|limit.")
-		_, _ = b.WriteString(endpoint)
-		_, _ = b.WriteString("=")
-		_, _ = b.WriteString(strconv.FormatUint(limit.MaxBlocks, 10))
-		_, _ = b.WriteString("/")
-		_, _ = b.WriteString(strconv.Itoa(limit.MaxAddresses))
-	}
-	for _, chain := range sortedKeys(cfg.ScanRange) {
-		_, _ = b.WriteString("|range.")
-		_, _ = b.WriteString(chain)
-		_, _ = b.WriteString("=")
-		_, _ = b.WriteString(strconv.Itoa(cfg.ScanRange[chain]))
-	}
-	for _, chain := range sortedKeys(cfg.Confirmations) {
-		_, _ = b.WriteString("|conf.")
-		_, _ = b.WriteString(chain)
-		_, _ = b.WriteString("=")
-		_, _ = b.WriteString(strconv.Itoa(cfg.Confirmations[chain]))
-	}
-	// The native source changes which loop touches the chain, so it must
-	// reload; rotating only the provider key must reload too, without putting
-	// the key itself into a fingerprint string.
-	_, _ = b.WriteString("|native=")
-	_, _ = b.WriteString(cfg.NativeScan)
-	_, _ = b.WriteString("|native_poll_s=")
-	_, _ = b.WriteString(strconv.Itoa(cfg.NativePollSeconds))
-	for _, chain := range sortedKeys(cfg.ExplorerAPIURL) {
-		_, _ = b.WriteString("|explorer.")
-		_, _ = b.WriteString(chain)
-		_, _ = b.WriteString("=")
-		_, _ = b.WriteString(cfg.ExplorerAPIURL[chain])
-	}
-	_, _ = b.WriteString("|explorer_key=")
-	_, _ = b.WriteString(secretFingerprint(cfg.ExplorerAPIKey))
-	return b.String()
-}
-
-// secretFingerprint is a short, non-reversible marker of a credential: enough
-// to notice a rotation, not enough to recover the value from a fingerprint.
-func secretFingerprint(secret string) string {
-	secret = strings.TrimSpace(secret)
-	if secret == "" {
-		return "-"
-	}
-	sum := sha256.Sum256([]byte(secret))
-	return hex.EncodeToString(sum[:8])
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // RPCEndpointLimits is the per-endpoint eth_getLogs capability an operator can

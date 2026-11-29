@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
 
 type PromptService struct {
@@ -227,11 +229,15 @@ func (s *PromptService) Runtime(ctx context.Context) RuntimeSnapshot {
 
 type ProbeRequest struct {
 	Endpoint UpdateEndpoint `json:"endpoint"`
+	// AllowPrivateEndpoints 是探测入口的显式放行开关：默认 false 时私网/
+	// 环回/云元数据目标一律拒绝。不传时沿用已保存配置里的全局开关。
+	AllowPrivateEndpoints *bool `json:"allow_private_endpoints"`
 }
 
 func (s *PromptService) Probe(ctx context.Context, request ProbeRequest) ProbeResult {
 	started := s.clock.Now()
-	endpoint, tokenApplied, err := s.resolveProbeEndpoint(request.Endpoint)
+	allowPrivate := s.probeAllowPrivateEndpoints(request.AllowPrivateEndpoints)
+	endpoint, tokenApplied, err := s.resolveProbeEndpoint(request.Endpoint, allowPrivate)
 	if err != nil {
 		return s.finishProbe(request.Endpoint.ID, started, ProbeResult{Status: "failed", ErrorCode: "endpoint_invalid", Message: "审计节点配置无效"})
 	}
@@ -250,6 +256,9 @@ func (s *PromptService) Probe(ctx context.Context, request ProbeRequest) ProbeRe
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, urlvalidator.ErrOutboundTargetNotAllowed) {
+			return s.finishProbe(endpoint.ID, started, ProbeResult{Status: "failed", ErrorCode: "endpoint_unsafe", Message: "审计节点地址不在允许范围", Retryable: false, TokenApplied: tokenApplied})
+		}
 		code := "connection_failed"
 		var netErr net.Error
 		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
@@ -311,7 +320,26 @@ func modelsResponseReady(body []byte, model string) bool {
 	return false
 }
 
-func (s *PromptService) resolveProbeEndpoint(input UpdateEndpoint) (ActiveEndpoint, bool, error) {
+// probeAllowPrivateEndpoints 解析探测请求的私网放行开关：
+// 必须以已保存配置中的 AllowPrivateEndpoints 为上限。请求参数只能进一步收紧
+// （false），绝不允许在已保存配置未放行私网时通过单次请求参数提权放行私网。
+func (s *PromptService) probeAllowPrivateEndpoints(requested *bool) bool {
+	saved := false
+	if s != nil && s.config != nil {
+		if cfg, ok := s.config.Active(); ok {
+			saved = cfg.AllowPrivateEndpoints
+		}
+	}
+	if !saved {
+		return false
+	}
+	if requested != nil {
+		return *requested
+	}
+	return true
+}
+
+func (s *PromptService) resolveProbeEndpoint(input UpdateEndpoint, allowPrivate bool) (ActiveEndpoint, bool, error) {
 	baseURL, err := NormalizeBaseURL(input.BaseURL)
 	if err != nil {
 		return ActiveEndpoint{}, false, err
@@ -356,7 +384,7 @@ func (s *PromptService) resolveProbeEndpoint(input UpdateEndpoint) (ActiveEndpoi
 	if err := validateStorageConfig(storage); err != nil {
 		return ActiveEndpoint{}, false, err
 	}
-	return ActiveEndpoint{ID: storage.Endpoints[0].ID, Name: storage.Endpoints[0].Name, Protocol: "openai_compatible", BaseURL: baseURL, Model: model, Token: token, TimeoutMS: timeout, InputLimit: limit, Enabled: true}, token != "", nil
+	return ActiveEndpoint{ID: storage.Endpoints[0].ID, Name: storage.Endpoints[0].Name, Protocol: "openai_compatible", BaseURL: baseURL, Model: model, Token: token, TimeoutMS: timeout, InputLimit: limit, Enabled: true, AllowPrivateEndpoints: allowPrivate}, token != "", nil
 }
 
 func (s *PromptService) finishProbe(id string, started time.Time, result ProbeResult) ProbeResult {

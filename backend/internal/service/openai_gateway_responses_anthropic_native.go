@@ -63,8 +63,12 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 	}
 	clientStream := responsesReq.Stream
 
-	// 3. Convert Responses → Anthropic
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequestWithOptions(&responsesReq, &apicompat.ResponsesToAnthropicOptions{
+	// 3. Convert Responses → Anthropic。国产 Anthropic 协议端点（DeepSeek / Kimi / 智谱 /
+	// MiniMax）保持 2.3.153 的转换口径：reasoning.effort 映射成 thinking/output_config，
+	// 只放行 Anthropic 白名单顶层键，其余未映射字段丢弃。整包透传是透明账号
+	// （accounts.extra.anthropic_passthrough，仅 Anthropic API Key）的账号级选择，见
+	// ForwardAsResponses。
+	anthropicReq, passthroughFields, err := apicompat.ResponsesToAnthropicRequestWithPassthrough(&responsesReq, adaptedBody, &apicompat.ResponsesToAnthropicOptions{
 		PreserveReasoningText: account.Platform == PlatformDeepseek,
 	})
 	if err != nil {
@@ -97,13 +101,15 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 	if err != nil {
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
+	anthropicBody = mergeResponsesPassthroughFieldsBestEffort(anthropicBody, passthroughFields)
 
 	// 与 /v1/messages 直通路径相同的 pre-filter。
 	anthropicBody = StripEmptyTextBlocks(anthropicBody)
 	anthropicBody = FilterWebSearchHistoryBlocks(anthropicBody, upstreamModel)
 	// Claude 5.x 只认 adaptive thinking；Responses→Anthropic 的合成会把
 	// reasoning.effort 落成 enabled+budget_tokens，出站前按模型名修正。
-	anthropicBody = sanitizeAnthropicThinkingForModel(anthropicBody, upstreamModel)
+	// 改写开关默认关闭：关闭时不碰 thinking，原样透传。
+	anthropicBody = s.settingService.RewriteAnthropicThinkingForModel(ctx, anthropicBody, upstreamModel)
 
 	apiKey := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 	if apiKey == "" {
@@ -119,6 +125,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		proxyURL = account.Proxy.URL()
 	}
 
+	clientCtx := openAIClientContext(ctx, c)
 	upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
 	upstreamReq, _, err := s.buildNativeAnthropicUpstreamRequest(upstreamCtx, c, account, anthropicBody, apiKey, targetURL)
 	releaseUpstreamCtx()
@@ -126,14 +133,31 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
 
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	resp, err := s.doOpenAIUpstreamWithHeaderCancel(clientCtx, upstreamReq, proxyURL, account)
 	if err != nil {
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			if errors.Is(err, errOpenAIRequestNotSent) {
+				return nil, clientErr
+			}
+			return newClientGoneOpenAIForwardResult(
+				c, account, anthropicBody, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime,
+			), clientErr
+		}
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
+	}
+	if !reqStream || resp.StatusCode >= http.StatusBadRequest {
+		resp.Body = s.openAIBufferedBodyWithCancel(clientCtx, resp.Body)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return nil, clientErr
+		}
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return nil, clientErr
+		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
@@ -141,10 +165,40 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
+	stashCompatUpstreamRequestBody(c, account, anthropicBody)
 	if clientStream {
+		ctx, releaseNativeResp := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+			body = nil
+			adaptedBody = nil
+			anthropicBody = nil
+		})
+		defer releaseNativeResp()
+		TriggerRequestBodyRelease(ctx, c, account)
 		return s.handleResponsesStreamingFromNativeAnthropic(resp, c, originalModel, billingModel, upstreamModel, reasoningEffort, startTime, clientToolMapping)
 	}
 	return s.handleResponsesBufferedFromNativeAnthropic(resp, c, originalModel, billingModel, upstreamModel, reasoningEffort, startTime, clientToolMapping)
+}
+
+// anthropicCompatOutcome retains provider failures until a successful stop,
+// since converters otherwise ignore error events and synthesize successful endings.
+type anthropicCompatOutcome struct {
+	failed bool
+	source []byte
+}
+
+func (o *anthropicCompatOutcome) observe(event *apicompat.AnthropicStreamEvent, eventType string, payload []byte) {
+	if event.Type == "" {
+		event.Type = eventType
+	}
+	if event.Type == "error" || eventType == "error" {
+		o.failed = true
+		o.source = append(o.source[:0], payload...)
+		return
+	}
+	if event.Type == "message_stop" {
+		o.failed = false
+		o.source = nil
+	}
 }
 
 // handleResponsesBufferedFromNativeAnthropic reads Anthropic SSE events, assembles
@@ -161,7 +215,16 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	scanner := bufio.NewScanner(resp.Body)
+	// The client leaving closes the upstream body immediately (no drain window);
+	// input and partial output are billed from observed usage plus estimates.
+	watch := newCompatClientWatch(c, resp.Body)
+	defer watch.Stop()
+	var tally compatAnthropicTally
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(context.Background(), c)
+	sawMessageStop := false
+	var readErr error
+
+	scanner := bufio.NewScanner(watch.wrapResponse(resp).Body)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
@@ -169,7 +232,9 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 	attachSSEScannerBuffer(scanner, nil, maxLineSize)
 
 	var finalResp *apicompat.AnthropicResponse
+	var rawJSON strings.Builder
 	var usage ClaudeUsage
+	var outcome anthropicCompatOutcome
 
 	// 读间隔上限：上游挂住 SSE 时中止组装（缓冲路径尚未提交响应头，可回 502）。
 	streamInterval := s.anthropicNativeStreamInterval()
@@ -198,20 +263,49 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		line, rerr := pump.next()
 		if rerr != nil {
 			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
+				if watch.Gone() {
+					readErr = context.Canceled
+					break
+				}
 				return onIdle()
+			}
+			if !errors.Is(rerr, io.EOF) {
+				readErr = rerr
 			}
 			logReadErr(rerr)
 			break
 		}
-		// SSE 规范允许 `event:xxx`（冒号后无空格）：Kimi 等上游返回紧凑格式。
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
+		// A provider may return a JSON rejection despite the requested SSE format.
+		// Keep that source before the SSE parser would discard its physical lines.
+		if rawJSON.Len() > 0 || strings.HasPrefix(strings.TrimSpace(line), "{") {
+			if int64(rawJSON.Len()+len(line)+1) > resolveUpstreamResponseReadLimit(s.cfg) {
+				openAITooLargeError(c)
+				return nil, ErrUpstreamResponseBodyTooLarge
+			}
+			_, _ = rawJSON.WriteString(line)
+			_ = rawJSON.WriteByte('\n')
 			continue
+		}
+		// SSE 规范允许 `event:xxx`（冒号后无空格）：Kimi 等上游返回紧凑格式。
+		eventType, ok := extractOpenAISSEEventLine(line)
+		if !ok {
+			continue
+		}
+		if eventType == "error" {
+			outcome.failed = true
 		}
 
 		dataLine, rerr := pump.next()
 		if rerr != nil {
 			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
+				if watch.Gone() {
+					readErr = context.Canceled
+					break
+				}
 				return onIdle()
+			}
+			if !errors.Is(rerr, io.EOF) {
+				readErr = rerr
 			}
 			logReadErr(rerr)
 			break
@@ -225,7 +319,11 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			continue
 		}
-
+		observedBytes := tally.AddData(payload)
+		outcome.observe(&event, eventType, []byte(payload))
+		if event.Type == "message_stop" {
+			sawMessageStop = true
+		}
 		if event.Type == "message_start" && event.Message != nil {
 			finalResp = event.Message
 			mergeAnthropicUsage(&usage, event.Message.Usage)
@@ -243,7 +341,7 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		}
 		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil && event.Index != nil {
 			idx := *event.Index
-			if idx < len(finalResp.Content) {
+			if idx >= 0 && idx < len(finalResp.Content) {
 				switch event.Delta.Type {
 				case "text_delta":
 					finalResp.Content[idx].Text += event.Delta.Text
@@ -254,8 +352,74 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 				}
 			}
 		}
+		if observedBytes > 0 {
+			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
+				_ = resp.Body.Close()
+				abortErr := wrapStreamOutputHoldTopUpFailure(topUpErr)
+				if c != nil && c.Writer != nil && !c.Writer.Written() {
+					status, errType, message := balanceHoldAbortClientError(abortErr)
+					writeResponsesError(c, status, errType, message)
+				}
+				result := &OpenAIForwardResult{
+					RequestID: requestID, UpstreamHeaders: resp.Header,
+					Usage: claudeUsageToOpenAIUsage(&usage), SearchCount: usage.WebSearchRequests,
+					NonBillableUpstreamError: outcome.failed,
+					Model:                    originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
+					UpstreamEndpoint: "/v1/messages", ReasoningEffort: reasoningEffort,
+					Stream: false, Duration: time.Since(startTime),
+					ClientDisconnect: watch.Gone(),
+				}
+				replaceUpTo := 0
+				if !tally.sawFinalOutput {
+					replaceUpTo = result.Usage.OutputTokens
+				}
+				applyCompatIncompleteUsage(c, &result.Usage, compatIncompleteUsage{
+					Path: "responses_native_anthropic_buffered", Model: originalModel, RequestID: requestID,
+					ClientGone: watch.Gone(), Cause: abortErr, OutputEstimate: tally.EstimateTokens(),
+					ReplaceOutputUpTo: replaceUpTo,
+				})
+				return result, abortErr
+			}
+		}
 	}
 
+	if rawJSON.Len() > 0 && openAIExplicitUpstreamError(gjson.Parse(rawJSON.String()), "") {
+		observeDeepSeekHostedUpstreamEvent(c.Request.Context(), "error")
+		writeResponsesError(c, http.StatusBadGateway, "upstream_error", "Upstream response failed")
+		MarkResponseCommitted(c)
+		return nil, fmt.Errorf("upstream response failed: invalid upstream JSON envelope")
+	}
+	result := &OpenAIForwardResult{
+		RequestID: requestID, UpstreamHeaders: resp.Header,
+		Usage: claudeUsageToOpenAIUsage(&usage), SearchCount: usage.WebSearchRequests,
+		NonBillableUpstreamError: outcome.failed,
+		Model:                    originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
+		UpstreamEndpoint: "/v1/messages", ReasoningEffort: reasoningEffort,
+		Stream: false, Duration: time.Since(startTime),
+		ClientDisconnect: watch.Gone(),
+	}
+	if outcome.failed {
+		message := sanitizeUpstreamErrorMessage(extractOpenAISSEErrorMessage(outcome.source))
+		writeResponsesError(c, http.StatusBadGateway, "upstream_error", message)
+		MarkResponseCommitted(c)
+		return result, fmt.Errorf("upstream response failed: %s", message)
+	}
+	if watch.Gone() && !sawMessageStop {
+		replaceUpTo := 0
+		if !tally.sawFinalOutput {
+			replaceUpTo = result.Usage.OutputTokens
+		}
+		cause := readErr
+		if cause == nil {
+			cause = context.Canceled
+		}
+		applyCompatIncompleteUsage(c, &result.Usage, compatIncompleteUsage{
+			Path: "responses_native_anthropic_buffered", Model: originalModel, RequestID: requestID,
+			ClientGone: true, Cause: cause, OutputEstimate: tally.EstimateTokens(),
+			ReplaceOutputUpTo: replaceUpTo,
+		})
+		return result, nil
+	}
 	if finalResp == nil {
 		writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without a response")
 		return nil, fmt.Errorf("upstream stream ended without response")
@@ -283,16 +447,18 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 	}
 
 	return &OpenAIForwardResult{
-		RequestID:        requestID,
-		UpstreamHeaders:  resp.Header,
-		Usage:            claudeUsageToOpenAIUsage(&usage),
-		Model:            originalModel,
-		BillingModel:     billingModel,
-		UpstreamModel:    upstreamModel,
-		UpstreamEndpoint: "/v1/messages",
-		ReasoningEffort:  reasoningEffort,
-		Stream:           false,
-		Duration:         time.Since(startTime),
+		RequestID:                requestID,
+		UpstreamHeaders:          resp.Header,
+		Usage:                    claudeUsageToOpenAIUsage(&usage),
+		SearchCount:              usage.WebSearchRequests,
+		NonBillableUpstreamError: outcome.failed,
+		Model:                    originalModel,
+		BillingModel:             billingModel,
+		UpstreamModel:            upstreamModel,
+		UpstreamEndpoint:         "/v1/messages",
+		ReasoningEffort:          reasoningEffort,
+		Stream:                   false,
+		Duration:                 time.Since(startTime),
 	}, nil
 }
 
@@ -324,11 +490,22 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 
 	var usage ClaudeUsage
+	var outcome anthropicCompatOutcome
 	var firstTokenMs *int
 	firstChunk := true
 	clientDisconnected := false
+	sawMessageStop := false
+	var readErr error
 
-	scanner := bufio.NewScanner(resp.Body)
+	// The client leaving (request context ends or client write fails) closes the upstream
+	// body immediately so we never drain upstream tokens after disconnect; input and partial
+	// output are billed from observed usage plus estimates.
+	watch := newCompatClientWatch(c, resp.Body)
+	defer watch.Stop()
+	var tally compatAnthropicTally
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(context.Background(), c)
+
+	scanner := bufio.NewScanner(watch.wrapResponse(resp).Body)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
@@ -337,24 +514,23 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
-			RequestID:        requestID,
-			UpstreamHeaders:  resp.Header,
-			Usage:            claudeUsageToOpenAIUsage(&usage),
-			Model:            originalModel,
-			BillingModel:     billingModel,
-			UpstreamModel:    upstreamModel,
-			UpstreamEndpoint: "/v1/messages",
-			ReasoningEffort:  reasoningEffort,
-			Stream:           true,
-			Duration:         time.Since(startTime),
-			FirstTokenMs:     firstTokenMs,
-			ClientDisconnect: clientDisconnected,
+			RequestID:                requestID,
+			UpstreamHeaders:          resp.Header,
+			Usage:                    claudeUsageToOpenAIUsage(&usage),
+			SearchCount:              usage.WebSearchRequests,
+			NonBillableUpstreamError: outcome.failed,
+			Model:                    originalModel,
+			BillingModel:             billingModel,
+			UpstreamModel:            upstreamModel,
+			UpstreamEndpoint:         "/v1/messages",
+			ReasoningEffort:          reasoningEffort,
+			Stream:                   true,
+			Duration:                 time.Since(startTime),
+			FirstTokenMs:             firstTokenMs,
+			ClientDisconnect:         clientDisconnected || watch.Gone(),
 		}
 	}
 
-	// 读间隔上限：上游挂住 SSE（不发数据也不断连）时结束转换循环。上游 ctx 为
-	// WithoutCancel 且 http.Client 无整体 Timeout，无此界限则 scanner.Scan()
-	// 永久阻塞（见 anthropic native pump 文件注释）。
 	streamInterval := s.anthropicNativeStreamInterval()
 	pump := newAnthropicNativeLinePump(scanner, streamInterval)
 	defer pump.stop()
@@ -369,17 +545,29 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	}
 	onIdle := func() (*OpenAIForwardResult, error) {
 		_ = resp.Body.Close()
-		logger.L().Warn("openai responses via native anthropic stream: data interval timeout",
-			zap.String("request_id", requestID),
-			zap.Duration("interval", streamInterval),
-		)
-		return resultWithUsage(), fmt.Errorf("stream data interval timeout")
+		gone := clientDisconnected || watch.Gone()
+		if !gone {
+			logger.L().Warn("openai responses via native anthropic stream: data interval timeout",
+				zap.String("request_id", requestID),
+				zap.Duration("interval", streamInterval),
+			)
+		}
+		res := resultWithUsage()
+		if gone {
+			replaceUpTo := 0
+			if !tally.sawFinalOutput {
+				replaceUpTo = res.Usage.OutputTokens
+			}
+			applyCompatIncompleteUsage(c, &res.Usage, compatIncompleteUsage{
+				Path: "responses_native_anthropic_stream", Model: originalModel, RequestID: requestID,
+				ClientGone: true, Cause: context.Canceled, OutputEstimate: tally.EstimateTokens(),
+				ReplaceOutputUpTo: replaceUpTo,
+			})
+			return res, nil
+		}
+		return res, fmt.Errorf("stream data interval timeout")
 	}
 
-	// 与 CC 姊妹路径（handleCCStreamingFromNativeAnthropic.writeChunk）同语义：
-	// 客户端断开后不再写出，但继续排水上游至流自然结束——Anthropic 的最终
-	// output_tokens 只在末尾 message_delta 携带，提前退出会把整段生成记成 ~1
-	// token，payg 上游照常计费而平台漏记。状态机照常推进以保证 finalize 一致。
 	processAnthropicEvent := func(event *apicompat.AnthropicStreamEvent) {
 		if firstChunk {
 			firstChunk = false
@@ -387,6 +575,12 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 			firstTokenMs = &ms
 		}
 
+		if event.Type == "message_stop" {
+			if outcome.failed {
+				return
+			}
+			sawMessageStop = true
+		}
 		if event.Type == "message_delta" && event.Usage != nil {
 			mergeAnthropicUsage(&usage, *event.Usage)
 		}
@@ -395,7 +589,7 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 		}
 
 		events := apicompat.AnthropicEventToResponsesEvents(event, state)
-		if clientDisconnected {
+		if clientDisconnected || watch.Gone() {
 			return
 		}
 		for _, evt := range events {
@@ -412,6 +606,7 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 				eventType := gjson.GetBytes(restored, "type").String()
 				if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
 					clientDisconnected = true
+					watch.Disconnect()
 					return
 				}
 			}
@@ -427,17 +622,27 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
 				return onIdle()
 			}
+			if !errors.Is(rerr, io.EOF) {
+				readErr = rerr
+			}
 			logReadErr(rerr)
 			break
 		}
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
+		eventType, ok := extractOpenAISSEEventLine(line)
+		if !ok {
 			continue
+		}
+		if eventType == "error" {
+			outcome.failed = true
 		}
 
 		dataLine, rerr := pump.next()
 		if rerr != nil {
 			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
 				return onIdle()
+			}
+			if !errors.Is(rerr, io.EOF) {
+				readErr = rerr
 			}
 			logReadErr(rerr)
 			break
@@ -452,7 +657,47 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 			continue
 		}
 
+		observedBytes := tally.AddData(payload)
+		outcome.observe(&event, eventType, []byte(payload))
 		processAnthropicEvent(&event)
+		if observedBytes > 0 {
+			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
+				_ = resp.Body.Close()
+				abortErr := wrapStreamOutputHoldTopUpFailure(topUpErr)
+				res := resultWithUsage()
+				replaceUpTo := 0
+				if !tally.sawFinalOutput {
+					replaceUpTo = res.Usage.OutputTokens
+				}
+				applyCompatIncompleteUsage(c, &res.Usage, compatIncompleteUsage{
+					Path: "responses_native_anthropic_stream", Model: originalModel, RequestID: requestID,
+					ClientGone: clientDisconnected || watch.Gone(), Cause: abortErr, OutputEstimate: tally.EstimateTokens(),
+					ReplaceOutputUpTo: replaceUpTo,
+				})
+				return res, abortErr
+			}
+		}
+	}
+
+	if outcome.failed {
+		return resultWithUsage(), writeCompatUpstreamStreamError(c, "responses", originalModel, outcome.source)
+	}
+	if gone := clientDisconnected || watch.Gone(); gone && !sawMessageStop {
+		res := resultWithUsage()
+		replaceUpTo := 0
+		if !tally.sawFinalOutput {
+			replaceUpTo = res.Usage.OutputTokens
+		}
+		cause := readErr
+		if cause == nil {
+			cause = context.Canceled
+		}
+		applyCompatIncompleteUsage(c, &res.Usage, compatIncompleteUsage{
+			Path: "responses_native_anthropic_stream", Model: originalModel, RequestID: requestID,
+			ClientGone: true, Cause: cause, OutputEstimate: tally.EstimateTokens(),
+			ReplaceOutputUpTo: replaceUpTo,
+		})
+		return res, nil
 	}
 
 	// Finalize state machine（客户端已断开时仍推进，保证 usage 汇总完整；仅在

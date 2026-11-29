@@ -1,4 +1,5 @@
 import type { RouteRecordRaw } from 'vue-router'
+import { getOperationsPages, operationsAreas } from '@/components/admin/operations/opsNavigation'
 
 // Sys areas: sub-pages are sibling routes sharing one view (meta.section picks the sub-page).
 const mihomoView = () => import('@/views/admin/MihomoView.vue')
@@ -34,7 +35,8 @@ export const routes: RouteRecordRaw[] = [
   {path:'/admin/mihomo/dynamic',name:'AdminMihomoDynamic',component:mihomoView,meta:{requiresAuth:true,requiresAdmin:true,title:'代理出口',section:'dynamic'}},
   {path:'/admin/mihomo/kernel',name:'AdminMihomoKernel',component:mihomoView,meta:{requiresAuth:true,requiresAdmin:true,title:'代理出口',section:'kernel'}},
   {path:'/admin/group-cache-tests',name:'AdminGroupCacheTests',component:()=>import('@/views/admin/GroupCacheTestView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'分组缓存测试'}},
-  {path:'/admin/request-captures',name:'AdminRequestCaptures',component:requestCaptureView,beforeEnter:tabRedirect({settings:'AdminRequestCaptureSettings'}),meta:{requiresAuth:true,requiresAdmin:true,title:'请求采集',section:'tasks'}},
+  {path:'/admin/request-captures',name:'AdminRequestCaptures',component:requestCaptureView,beforeEnter:tabRedirect({settings:'AdminRequestCaptureSettings',small:'AdminSmallRequestRetention'}),meta:{requiresAuth:true,requiresAdmin:true,title:'请求采集',section:'tasks'}},
+  {path:'/admin/request-captures/small',name:'AdminSmallRequestRetention',component:requestCaptureView,meta:{requiresAuth:true,requiresAdmin:true,title:'请求采集',section:'small'}},
   {path:'/admin/request-captures/settings',name:'AdminRequestCaptureSettings',component:requestCaptureView,meta:{requiresAuth:true,requiresAdmin:true,title:'请求采集',section:'settings'}},
   {path:'/admin/connections',name:'AdminConnections',component:()=>import('@/views/admin/ConnectionDiagnosticsView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'连接诊断'}},
   {path:'/admin/traffic',name:'AdminTraffic',component:()=>import('@/views/TrafficView.vue'),props:{admin:true},meta:{requiresAuth:true,requiresAdmin:true,title:'用户流量'}},
@@ -59,6 +61,19 @@ export const routes: RouteRecordRaw[] = [
     name: 'Docs',
     component: () => import('@/views/public/DocsView.vue'),
     meta: { requiresAuth: false, title: 'API documentation', titleKey: 'docs.title' }
+  },
+  {
+    path: '/agent-setup/:agent?',
+    name: 'AgentSetupRedirect',
+    redirect: (to) => {
+      const agent = typeof to.params.agent === 'string' && to.params.agent.trim() ? to.params.agent.trim() : ''
+      return {
+        path: '/docs',
+        query: agent ? { page: 'agent-setup', agent } : { page: 'agent-setup' },
+        hash: to.hash,
+      }
+    },
+    meta: { requiresAuth: false, title: 'Agent setup', titleKey: 'docs.agentSetup.title' }
   },
   {
     path: '/home',
@@ -166,6 +181,16 @@ export const routes: RouteRecordRaw[] = [
       requiresAuth: false,
       title: 'OIDC OAuth Callback',
       titleKey: 'auth.oidcCallbackPageTitle'
+    }
+  },
+  {
+    path: '/auth/subsite-callback',
+    name: 'SubsiteOAuthCallback',
+    component: () => import('@/views/auth/SubsiteCallbackView.vue'),
+    meta: {
+      requiresAuth: false,
+      title: 'Subsite Sign-In Callback',
+      titleKey: 'auth.subsiteCallback.pageTitle'
     }
   },
   {
@@ -308,6 +333,18 @@ export const routes: RouteRecordRaw[] = [
       title: 'Affiliate',
       titleKey: 'affiliate.title',
       descriptionKey: 'affiliate.description'
+    }
+  },
+  {
+    path: '/subsite-admin',
+    name: 'SubsiteAdmin',
+    component: () => import('@/views/user/SubsiteAdminView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'Subsite Console',
+      titleKey: 'subsiteAdmin.title',
+      descriptionKey: 'subsiteAdmin.description'
     }
   },
   {
@@ -893,6 +930,18 @@ export const routes: RouteRecordRaw[] = [
       descriptionKey: 'admin.affiliates.transfersDescription'
     }
   },
+  {
+    path: '/admin/subsites',
+    name: 'AdminSubsites',
+    component: () => import('@/views/admin/SubsitesView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Subsite Management',
+      titleKey: 'admin.subsites.title',
+      descriptionKey: 'admin.subsites.description'
+    }
+  },
 
 
   // ==================== Payment Admin Routes ====================
@@ -943,3 +992,10 @@ export const routes: RouteRecordRaw[] = [
     }
   }
 ]
+
+// Navigation, page headers and browser titles use the same translated page names.
+// Paths, names, guards and legacy redirects above remain unchanged.
+for (const page of getOperationsPages(operationsAreas)) {
+  const route = routes.find(record => record.name === page.name)
+  if (route?.meta) route.meta.titleKey = page.labelKey
+}

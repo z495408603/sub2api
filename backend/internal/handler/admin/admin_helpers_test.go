@@ -209,6 +209,44 @@ func TestOpsAlertRuleValidation(t *testing.T) {
 
 	require.True(t, isPercentOrRateMetric("error_rate"))
 	require.False(t, isPercentOrRateMetric("concurrency_queue_depth"))
+	// 5xx 分源指标是条数/倍数，不是百分比：阈值允许 >100，不能被百分比校验拦住。
+	require.False(t, isPercentOrRateMetric(service.OpsMetricGateway5xx))
+	require.False(t, isPercentOrRateMetric(service.OpsMetricUpstream5xx))
+	require.False(t, isPercentOrRateMetric(service.OpsMetricUpstream5xxSpike))
+}
+
+// 5xx 分源指标必须能作为告警规则的 metric_type 保存，且阈值按计数/倍数校验。
+func TestOpsAlertRuleValidation_Error5xxMetrics(t *testing.T) {
+	tests := []struct {
+		name       string
+		metricType string
+		threshold  string
+		wantErr    bool
+	}{
+		{name: "gateway_5xx 计数阈值", metricType: service.OpsMetricGateway5xx, threshold: "500"},
+		{name: "upstream_5xx 硬顶阈值", metricType: service.OpsMetricUpstream5xx, threshold: "30000"},
+		{name: "upstream_5xx_spike_ratio 倍数阈值", metricType: service.OpsMetricUpstream5xxSpike, threshold: "3"},
+		{name: "未知指标仍拒绝", metricType: "not_a_metric", threshold: "1", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			raw := map[string]json.RawMessage{
+				"name":        json.RawMessage(`"5xx 规则"`),
+				"metric_type": json.RawMessage(`"` + tt.metricType + `"`),
+				"operator":    json.RawMessage(`">"`),
+				"threshold":   json.RawMessage(tt.threshold),
+			}
+			validated, err := validateOpsAlertRulePayload(raw)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.metricType, validated.MetricType)
+		})
+	}
 }
 
 func TestOpsWSHelpers(t *testing.T) {
@@ -222,6 +260,57 @@ func TestOpsWSHelpers(t *testing.T) {
 	addr := netip.MustParseAddr("10.0.0.1")
 	require.True(t, isAddrInTrustedProxies(addr, prefixes))
 	require.False(t, isAddrInTrustedProxies(netip.MustParseAddr("192.168.0.1"), prefixes))
+
+	wildcardPrefixes, _ := parseTrustedProxyList("0.0.0.0/0,::/0,::ffff:0.0.0.0/96")
+	require.False(t, isAddrInTrustedProxies(netip.MustParseAddr("127.0.0.1"), wildcardPrefixes))
+	require.False(t, isAddrInTrustedProxies(netip.MustParseAddr("::1"), wildcardPrefixes))
+	mappedPrefixes, mappedInvalid := parseTrustedProxyList("::ffff:127.0.0.1/128")
+	require.Empty(t, mappedInvalid)
+	require.True(t, isAddrInTrustedProxies(netip.MustParseAddr("127.0.0.1"), mappedPrefixes))
+}
+
+func TestOpsWSOriginRejectsForgedXForwardedHost(t *testing.T) {
+	// Even from a loopback Nginx peer (127.0.0.1), a client-forged
+	// X-Forwarded-Host must never allow a cross-origin WebSocket handshake.
+	reqForged := httptest.NewRequest(http.MethodGet, "http://app.example.com/api/v1/admin/ops/ws/qps", nil)
+	reqForged.Host = "app.example.com"
+	reqForged.RemoteAddr = "127.0.0.1:54321"
+	reqForged.Header.Set("Origin", "https://evil.example")
+	reqForged.Header.Set("X-Forwarded-Host", "evil.example")
+	require.False(t, isAllowedOpsWSOrigin(reqForged))
+
+	reqMultiXFH := httptest.NewRequest(http.MethodGet, "http://app.example.com/api/v1/admin/ops/ws/qps", nil)
+	reqMultiXFH.Host = "app.example.com"
+	reqMultiXFH.RemoteAddr = "127.0.0.1:54321"
+	reqMultiXFH.Header.Set("Origin", "https://evil.example")
+	reqMultiXFH.Header.Set("X-Forwarded-Host", "evil.example, app.example.com")
+	require.False(t, isAllowedOpsWSOrigin(reqMultiXFH))
+
+	// Same-host Origin matching r.Host succeeds (including non-default port stripped by Nginx Host).
+	reqSameHost := httptest.NewRequest(http.MethodGet, "http://app.example.com/api/v1/admin/ops/ws/qps", nil)
+	reqSameHost.Host = "app.example.com"
+	reqSameHost.RemoteAddr = "127.0.0.1:54321"
+	reqSameHost.Header.Set("Origin", "https://app.example.com")
+	require.True(t, isAllowedOpsWSOrigin(reqSameHost))
+
+	reqPortHost := httptest.NewRequest(http.MethodGet, "http://203.0.113.10/api/v1/admin/ops/ws/qps", nil)
+	reqPortHost.Host = "203.0.113.10"
+	reqPortHost.Header.Set("Origin", "http://203.0.113.10:17777")
+	require.True(t, isAllowedOpsWSOrigin(reqPortHost))
+
+	// Non-http(s) scheme, userinfo, path, query, or invalid host in Origin is rejected.
+	for _, badOrigin := range []string{
+		"https://user@app.example.com",
+		"https://app.example.com/path",
+		"https://app.example.com?q=1",
+		"https://app.example.com#frag",
+		"javascript://app.example.com",
+	} {
+		reqBadOrigin := httptest.NewRequest(http.MethodGet, "http://app.example.com/api/v1/admin/ops/ws/qps", nil)
+		reqBadOrigin.Host = "app.example.com"
+		reqBadOrigin.Header.Set("Origin", badOrigin)
+		require.False(t, isAllowedOpsWSOrigin(reqBadOrigin), "badOrigin=%q", badOrigin)
+	}
 }
 
 // TestOpenAIFastPolicySettingsFromDTO_NormalizesServiceTier 验证 admin

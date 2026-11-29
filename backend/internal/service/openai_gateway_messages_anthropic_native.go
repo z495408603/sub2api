@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -73,7 +74,8 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 	}
 	// 供应商原生 Anthropic 端点也可能代理 Claude 5.x 模型：套用同一条
 	// thinking 协议门（非 Claude 5.x 模型名直接 no-op，不解析 body）。
-	body = sanitizeAnthropicThinkingForModel(body, upstreamModel)
+	// 改写开关默认关闭：关闭时 body 原样，thinking 一个字节都不动。
+	body = s.settingService.RewriteAnthropicThinkingForModel(ctx, body, upstreamModel)
 	// DeepSeek's Anthropic-compatible endpoint requires the assistant turn
 	// that produced a tool call to replay its thinking block. Claude Code drops
 	// it when rewriting history, so fill an empty slot with a neutral
@@ -116,21 +118,39 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 		proxyURL = account.Proxy.URL()
 	}
 
+	clientCtx := openAIClientContext(ctx, c)
 	upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, clientStream)
-	upstreamReq, _, err := s.buildNativeAnthropicUpstreamRequest(upstreamCtx, c, account, body, apiKey, targetURL)
+	upstreamReq, rewrittenBody, err := s.buildNativeAnthropicUpstreamRequest(upstreamCtx, c, account, body, apiKey, targetURL)
 	releaseUpstreamCtx()
 	if err != nil {
 		return nil, err
 	}
 
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	resp, err := s.doOpenAIUpstreamWithHeaderCancel(clientCtx, upstreamReq, proxyURL, account)
 	if err != nil {
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			if errors.Is(err, errOpenAIRequestNotSent) {
+				return nil, clientErr
+			}
+			return newClientGoneOpenAIForwardResult(
+				c, account, body, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime,
+			), clientErr
+		}
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
+	}
+	if !clientStream || resp.StatusCode >= http.StatusBadRequest {
+		resp.Body = s.openAIBufferedBodyWithCancel(clientCtx, resp.Body)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return nil, clientErr
+		}
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return nil, clientErr
+		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
@@ -139,10 +159,15 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 		return s.handleAnthropicErrorResponse(resp, c, account, billingModel)
 	}
 
-	// Keep the body that went upstream: a request that ends without a usage report is
-	// billed for the input it really sent (see applyCompatIncompleteUsage).
-	stashCompatUpstreamRequestBody(c, account, body)
+	// Keep the estimated input tokens of the body that went upstream: a request that
+	// ends without a usage report is billed for the input it really sent (see applyCompatIncompleteUsage).
+	stashCompatUpstreamRequestBody(c, account, rewrittenBody)
 	if clientStream {
+		ctx, releaseNativeMsg := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+			body = nil
+			rewrittenBody = nil
+		})
+		defer releaseNativeMsg()
 		return s.handleNativeAnthropicStreamingResponse(ctx, resp, c, account, originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
 	}
 	return s.handleNativeAnthropicBufferedResponse(ctx, resp, c, account, originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
@@ -283,6 +308,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
 	}
+	body = normalizeNativeAnthropicBufferedMessageID(body)
 	observer.ObserveAnthropic(body)
 
 	var raw json.RawMessage
@@ -308,18 +334,23 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	}
 	body = reverseToolNamesIfPresent(c, body)
 	c.Data(resp.StatusCode, contentType, body)
+	// Invalid JSON failures on this path use billingModel, not upstreamModel.
+	s.rateLimitService.observeModelTransientSuccess(ctx, c, account, billingModel, body)
 
 	return &OpenAIForwardResult{
-		RequestID:        resp.Header.Get("x-request-id"),
-		UpstreamHeaders:  resp.Header,
-		Usage:            claudeUsageToOpenAIUsage(usage),
-		Model:            originalModel,
-		BillingModel:     billingModel,
-		UpstreamModel:    upstreamModel,
-		UpstreamEndpoint: "/v1/messages",
-		Stream:           false,
-		ReasoningEffort:  reasoningEffort,
-		Duration:         time.Since(startTime),
+		RequestID:                resp.Header.Get("x-request-id"),
+		ResponseMsgID:            observedUpstreamResponseMessageID(c),
+		UpstreamHeaders:          resp.Header,
+		Usage:                    claudeUsageToOpenAIUsage(usage),
+		SearchCount:              usage.WebSearchRequests,
+		Model:                    originalModel,
+		BillingModel:             billingModel,
+		UpstreamModel:            upstreamModel,
+		UpstreamEndpoint:         "/v1/messages",
+		Stream:                   false,
+		ReasoningEffort:          reasoningEffort,
+		Duration:                 time.Since(startTime),
+		NonBillableUpstreamError: openAIExplicitUpstreamError(gjson.ParseBytes(body), ""),
 	}, nil
 }
 
@@ -336,7 +367,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	upstreamModel string,
 	reasoningEffort *string,
 	startTime time.Time,
-) (*OpenAIForwardResult, error) {
+) (result *OpenAIForwardResult, err error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -370,11 +401,18 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
+	TriggerRequestBodyRelease(ctx, c, account)
 
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	clientDisconnected := false
-	sawTerminalEvent := false
+	sawTerminalEvent, sawError := false, false
+	nonBillableUpstreamError := false
+	defer func() {
+		if err == nil && sawTerminalEvent && !sawError && result != nil && !result.ClientDisconnect {
+			s.rateLimitService.observeModelTransientSuccess(ctx, c, account, billingModel)
+		}
+	}()
 	pendingErrorHeader := ""
 
 	// The client leaving (its request ends, or a write to it fails) closes the upstream
@@ -384,6 +422,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	watch := newCompatClientWatch(c, resp.Body)
 	defer watch.Stop()
 	var tally compatAnthropicTally
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(ctx, c)
 	clientCancelCh := watch.Done()
 	var graceTimer *time.Timer
 	var graceCh <-chan time.Time
@@ -401,7 +440,9 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 		}
 	}
 	buildResult := func() *OpenAIForwardResult {
-		return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected || watch.Gone(), originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
+		result := s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected || watch.Gone(), originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
+		result.NonBillableUpstreamError = nonBillableUpstreamError
+		return result
 	}
 	// finishIncomplete ends a stream that has no terminal event. When the client is gone
 	// the request is complete from the gateway's side: what the upstream produced and
@@ -539,12 +580,20 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 			}
 
 			line := ev.line
-			if strings.TrimSpace(line) == "event: error" {
+			observedBytes := 0
+			if eventType, ok := extractOpenAISSEEventLine(line); ok && eventType == "error" {
+				sawError = true
+				nonBillableUpstreamError = true
 				pendingErrorHeader = line
 				continue
 			}
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
+				root := gjson.Parse(trimmed)
+				if root.Get("type").String() == "error" || pendingErrorHeader != "" {
+					sawError = true
+					nonBillableUpstreamError = openAIExplicitUpstreamError(root, "error")
+				}
 				if upstreamFinancialFailureEnvelope([]byte(data)) || pendingErrorHeader != "" && IsUpstreamFinancialError(0, []byte(data)) {
 					setOpsUpstreamError(c, http.StatusBadGateway, extractUpstreamErrorMessage([]byte(data)), "")
 					if !clientDisconnected {
@@ -552,20 +601,33 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					}
 					return buildResult(), nil
 				}
+				if normalizedData, changed := normalizeNativeAnthropicMessageStartID(trimmed, root); changed {
+					prefix := line[:len(line)-len(data)]
+					data = normalizedData
+					trimmed = normalizedData
+					line = prefix + normalizedData
+					root = gjson.Parse(trimmed)
+				}
 				observer.ObserveAnthropic([]byte(trimmed))
-				if anthropicStreamEventIsTerminal("", trimmed) {
+				if trimmed == "[DONE]" || root.Get("type").String() == "message_stop" {
 					sawTerminalEvent = true
+					// A sentinel ends reading but cannot overturn a provider error.
+					if root.Get("type").String() == "message_stop" {
+						nonBillableUpstreamError = false
+					}
 				}
 				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
 				parseSSEUsagePassthrough(data, usage)
-				tally.AddData(data)
+				observedBytes = tally.AddData(data)
 			} else {
 				trimmed := strings.TrimSpace(line)
 				if strings.HasPrefix(trimmed, "event:") && anthropicStreamEventIsTerminal(strings.TrimSpace(strings.TrimPrefix(trimmed, "event:")), "") {
 					sawTerminalEvent = true
+					// Preserve the native terminal-header clearing rule.
+					nonBillableUpstreamError = false
 				}
 			}
 
@@ -589,6 +651,22 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					inPartialEvent = false
 				} else {
 					inPartialEvent = true
+				}
+			}
+			if observedBytes > 0 {
+				if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
+					if !clientDisconnected {
+						if inPartialEvent {
+							_, _ = io.WriteString(w, "\n")
+						}
+						flusher.Flush()
+					}
+					s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI native anthropic messages", topUpErr)
+					_ = resp.Body.Close()
+					nonBillableUpstreamError = false
+					abortErr := wrapStreamOutputHoldTopUpFailure(topUpErr)
+					res, _ := finishIncomplete(abortErr)
+					return res, abortErr
 				}
 			}
 
@@ -656,8 +734,10 @@ func (s *OpenAIGatewayService) nativeAnthropicStreamResult(
 	}
 	return &OpenAIForwardResult{
 		RequestID:        resp.Header.Get("x-request-id"),
+		ResponseMsgID:    observedUpstreamResponseMessageID(c),
 		UpstreamHeaders:  resp.Header,
 		Usage:            claudeUsageToOpenAIUsage(usage),
+		SearchCount:      usage.WebSearchRequests,
 		Model:            originalModel,
 		BillingModel:     billingModel,
 		UpstreamModel:    upstreamModel,
@@ -682,34 +762,47 @@ type compatAnthropicTally struct {
 	sawFinalOutput bool
 }
 
-// AddData reads one SSE data payload.
-func (t *compatAnthropicTally) AddData(data string) {
+// AddData reads one SSE data payload and returns the billable output bytes added.
+func (t *compatAnthropicTally) AddData(data string) int {
 	switch gjson.Get(data, "type").String() {
 	case "content_block_start":
 		block := gjson.Get(data, "content_block")
 		switch block.Get("type").String() {
 		case "text":
-			_, _ = t.text.WriteString(block.Get("text").String())
+			s := block.Get("text").String()
+			_, _ = t.text.WriteString(s)
+			return len(s)
 		case "thinking":
-			_, _ = t.thinking.WriteString(block.Get("thinking").String())
+			s := block.Get("thinking").String()
+			_, _ = t.thinking.WriteString(s)
+			return len(s)
 		case "tool_use", "server_tool_use":
-			_, _ = t.tools.WriteString(block.Get("name").String())
+			s := block.Get("name").String()
+			_, _ = t.tools.WriteString(s)
+			return len(s)
 		}
 	case "content_block_delta":
 		delta := gjson.Get(data, "delta")
 		switch delta.Get("type").String() {
 		case "text_delta":
-			_, _ = t.text.WriteString(delta.Get("text").String())
+			s := delta.Get("text").String()
+			_, _ = t.text.WriteString(s)
+			return len(s)
 		case "thinking_delta":
-			_, _ = t.thinking.WriteString(delta.Get("thinking").String())
+			s := delta.Get("thinking").String()
+			_, _ = t.thinking.WriteString(s)
+			return len(s)
 		case "input_json_delta":
-			_, _ = t.tools.WriteString(delta.Get("partial_json").String())
+			s := delta.Get("partial_json").String()
+			_, _ = t.tools.WriteString(s)
+			return len(s)
 		}
 	case "message_delta":
 		if v := gjson.Get(data, "usage.output_tokens"); v.Exists() && v.Type != gjson.Null {
 			t.sawFinalOutput = true
 		}
 	}
+	return 0
 }
 
 // EstimateTokens estimates the output tokens of everything tallied; 0 when nothing was
@@ -732,6 +825,60 @@ func claudeUsageToOpenAIUsage(u *ClaudeUsage) OpenAIUsage {
 		InputTokens:              u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens,
 		OutputTokens:             u.OutputTokens,
 		CacheCreationInputTokens: u.CacheCreationInputTokens,
+		CacheCreation5mTokens:    u.CacheCreation5mTokens,
+		CacheCreation1hTokens:    u.CacheCreation1hTokens,
 		CacheReadInputTokens:     u.CacheReadInputTokens,
 	}
+}
+
+func normalizeNativeAnthropicBufferedMessageID(body []byte) []byte {
+	if !gjson.ValidBytes(body) {
+		return body
+	}
+	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "type").String()), "error") {
+		return body
+	}
+	idRes := gjson.GetBytes(body, "id")
+	if idRes.Type != gjson.String {
+		return body
+	}
+	rawID := strings.TrimSpace(idRes.String())
+	if rawID == "" {
+		return body
+	}
+	normalizedID := apicompat.NormalizeAnthropicMessageID(rawID)
+	if normalizedID == "" || normalizedID == idRes.String() {
+		return body
+	}
+	updated, err := sjson.SetBytes(body, "id", normalizedID)
+	if err != nil {
+		return body
+	}
+	return updated
+}
+
+func normalizeNativeAnthropicMessageStartID(trimmed string, root gjson.Result) (string, bool) {
+	if !gjson.Valid(trimmed) {
+		return "", false
+	}
+	if root.Get("type").String() != "message_start" {
+		return "", false
+	}
+	idRes := root.Get("message.id")
+	if idRes.Type != gjson.String {
+		return "", false
+	}
+	rawID := strings.TrimSpace(idRes.String())
+	if rawID == "" {
+		return "", false
+	}
+	normalizedID := apicompat.NormalizeAnthropicMessageID(rawID)
+	if normalizedID == "" || normalizedID == idRes.String() {
+		return "", false
+	}
+	updated, err := sjson.Set(trimmed, "message.id", normalizedID)
+	if err != nil {
+		return "", false
+	}
+	return updated, true
 }

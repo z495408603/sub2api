@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // fakeStore is an in-memory PoolStore with the same semantics as the SQL
@@ -190,6 +192,24 @@ func (f *fakeDeriver) Derive(_ context.Context, start, count uint32) ([]Derived,
 		})
 	}
 	return out, nil
+}
+
+type disabledAssignmentRaceStore struct{ PoolStore }
+
+func (disabledAssignmentRaceStore) ExistingAssignment(context.Context, int64, string) (*Assignment, error) {
+	return nil, nil
+}
+
+func (disabledAssignmentRaceStore) AssignFromPool(context.Context, int64, string) (*Assignment, error) {
+	return &Assignment{Status: "disabled"}, nil
+}
+
+func TestGetOrAssignRejectsDisabledAssignmentReturnedByAllocator(t *testing.T) {
+	svc := NewService(disabledAssignmentRaceStore{}, nil)
+	svc.SetFamilies([]string{FamilyEVM})
+	got, err := svc.GetOrAssign(t.Context(), 42)
+	require.ErrorContains(t, err, "deposit address is disabled")
+	require.Nil(t, got)
 }
 
 func TestGetOrAssignIsIdempotent(t *testing.T) {

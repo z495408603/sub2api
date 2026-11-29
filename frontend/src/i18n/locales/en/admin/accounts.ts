@@ -358,6 +358,8 @@ export default {
         reading: 'Reading',
         notRead: 'Not read',
         keyQuotaShort: 'Key quota',
+        keyQuotaValue: 'Key {value}',
+        forbidden: 'Query not authorized',
         walletShort: 'Account {value}',
         walletOnlyShort: 'Account balance',
         usedPercent: '{value}% used',
@@ -371,8 +373,8 @@ export default {
         unlimitedNote: 'The upstream set this key to unlimited quota, so there is no remaining amount.',
         notProvidedNote: 'The upstream reported spend but no usable balance; the probe keeps retrying every 10 minutes.',
         keptLastValueNote: 'The latest read failed; this is the last value that was read successfully.',
-        readingNote: 'This upstream was recognised as Sub2API / New API. A failed read is retried in the background (1s, 3s, 9s back-off); until it succeeds only the last successful value is shown, never a failure.',
-        refreshHint: 'The balance refreshes every 10 minutes by default. For a recognised Sub2API / New API upstream a failed read is retried until it succeeds, and the list only ever shows the last successful value.',
+        readingNote: 'Balance reads retry in the background. New API waits at least 61 seconds per site, with backoff for rate limits and server errors.',
+        refreshHint: 'Balances refresh at the configured interval. Enabled balance rules refresh from the background scanner; page reads reuse cached snapshots.',
         staleNote: 'Past its valid-until time; this is the last value read and may have changed.',
         detail: {
           kind: 'Upstream',
@@ -399,6 +401,9 @@ export default {
           custom_usage: 'Custom extractor'
         },
         failure: {
+          invalid_key: 'Key invalid or disabled',
+          ip_forbidden: 'IP not in upstream allowlist',
+          rate_limited: 'Rate limited; waiting to retry',
           unsupported: 'The upstream has no such endpoint (404/405)',
           http_error: 'The upstream returned an error status',
           invalid_response: 'Unexpected response format',
@@ -780,6 +785,10 @@ export default {
         imagesUrlToB64Json: 'Image result URL to base64',
         imagesUrlToB64JsonDesc:
           'Only applies to non-streaming Images responses of OpenAI API Key accounts. When an upstream image item has a url but no b64_json, the gateway downloads the url and fills b64_json with its base64 content (url is kept) for clients built on the official API; the response is returned unchanged if the download fails.',
+        imageSizeTiers: 'Image size tiers',
+        imageSizeTiersDesc:
+          'Limits the image size tiers this account serves, using the billing tiers: longest edge ≤1024 is 1K, ≤2048 is 2K, larger is 4K (2560x1440 is 4K). Requests with an explicit size are only scheduled to accounts allowing that tier; requests without a size or with auto prefer accounts without a tier limit, then accounts allowing 4K, 2K and 1K in that order. Selecting all tiers means no limit. Applies to the Images API and the Responses image generation tool.',
+        imageSizeTiersAtLeastOne: 'Keep at least one tier',
         endpointCapabilities: 'Endpoint capabilities',
         endpointCapabilitiesDesc:
           'Used by account routing. The text endpoint follows the Responses API support setting above and is shown as Responses, Chat Completions, or auto mode; Embeddings independently controls /v1/embeddings.',
@@ -1739,6 +1748,28 @@ export default {
         onlyFailed: 'Failed only',
         showAll: 'Show all',
         skippedMismatch: 'This account does not have that model',
+        concurrencyLimit: 'Concurrency',
+        concurrencyHint: 'How many models run at once. Default is 3; a higher value puts more load on the upstream and the admin panel.',
+        cancelRow: 'Cancel',
+        failure: {
+          auth: {
+            label: 'Key / permission',
+            hint: 'Upstream returned 4xx: the key is invalid, lacks permission, or is out of quota. Open the account page to replace the key or grant access.'
+          },
+          rate_limit: {
+            label: 'Rate limited (429)',
+            hint: 'The upstream is rate limiting this account. Retry later, or switch to another account instead of hammering the same one.'
+          },
+          network: {
+            label: 'Network / timeout',
+            hint: 'The request timed out or the connection failed. Check this account\'s proxy and upstream reachability.'
+          },
+          other: {
+            label: 'Other',
+            hint: 'Other error: expand the output for the raw upstream message, or check the account configuration.'
+          },
+          fixAccount: 'Open account page'
+        },
         catalogFailed: 'Failed to load model list'
       },
       testing: 'Testing...',

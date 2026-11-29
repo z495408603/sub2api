@@ -1,20 +1,21 @@
 import type { Router } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
-import { useAdminSettingsStore } from '@/stores/adminSettings'
 import { useAdminComplianceStore } from '@/stores/adminCompliance'
 import { useNavigationLoadingState } from '@/composables/useNavigationLoading'
 import { getSetupStatus } from '@/api/setup'
 import { resolveCompletedSetupRedirectPath } from './setupRedirect'
-import { resolveRouteDocumentTitle } from './title'
+import { applyDocumentTitle } from './documentTitle'
+import { isRestrictedInSimpleMode } from './simpleMode'
 import { isChunkLoadError, recoverFromChunkLoadError } from '@/utils/chunkLoadError'
+import { sanitizeRedirectPath } from '@/utils/url'
 
 export function installNavigationGuards(router: Router, restoreAuth = true) {
 let authInitialized = false
 
 // 初始化导航加载状态和预加载
 const navigationLoading = useNavigationLoadingState()
-const BACKEND_MODE_ALLOWED_PATHS = ['/login', '/key-usage', '/docs', '/setup', '/payment/result', '/payment/airwallex', '/legal']
+const BACKEND_MODE_ALLOWED_PATHS = ['/login', '/key-usage', '/docs', '/agent-setup', '/setup', '/payment/result', '/payment/airwallex', '/legal']
 const BACKEND_MODE_CALLBACK_PATHS = [
   '/auth/callback',
   '/auth/linuxdo/callback',
@@ -23,6 +24,7 @@ const BACKEND_MODE_CALLBACK_PATHS = [
   '/auth/oidc/callback',
   '/auth/wechat/callback',
   '/auth/wechat/payment/callback',
+  '/auth/subsite-callback',
 ]
 const BACKEND_MODE_PENDING_AUTH_PATHS = ['/register', '/email-verify']
 
@@ -56,12 +58,7 @@ router.beforeEach(async (to, _from, next) => {
 
   // Set page title
   const appStore = useAppStore()
-  const adminSettingsStore = useAdminSettingsStore()
-  const customMenuItems = [
-    ...(appStore.cachedPublicSettings?.custom_menu_items ?? []),
-    ...(authStore.isAdmin ? adminSettingsStore.customMenuItems : []),
-  ]
-  if (typeof document !== 'undefined') document.title = resolveRouteDocumentTitle(to, appStore.siteName, customMenuItems)
+  applyDocumentTitle(to)
 
   // Check if route requires authentication
   const requiresAuth = to.meta.requiresAuth !== false // Default to true
@@ -89,13 +86,22 @@ router.beforeEach(async (to, _from, next) => {
         next()
         return
       }
+      const redirectTarget = sanitizeRedirectPath(to.query.redirect, '')
+      if (
+        redirectTarget &&
+        !redirectTarget.startsWith('/login') &&
+        !redirectTarget.startsWith('/register')
+      ) {
+        next(redirectTarget)
+        return
+      }
       // Admin users go to admin dashboard, regular users go to user dashboard
       next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
       return
     }
     // Model Plaza:公开路由但受「启用开关 + 可选强制登录」双重控制(后端同口径 fail-closed)
     if (to.path === '/model-plaza') {
-      if (!appStore.publicSettingsLoaded) {
+      if (!appStore.publicSettingsLoaded || appStore.publicSettingsNeedsRevalidate) {
         try {
           await appStore.fetchPublicSettings()
         } catch (error) {
@@ -176,9 +182,13 @@ router.beforeEach(async (to, _from, next) => {
   // 公共设置可能尚未加载（App.vue 的 onMounted 异步拉取晚于首次导航，且纯静态部署
   // 无 __APP_CONFIG__ 注入）。此时 cachedPublicSettings 为空会把 payment/risk_control
   // 误判为“未启用”而错误拦截，故这里先确保设置加载完成。
+  //
+  // 注入的 window.__APP_CONFIG__ 只是一个实例渲染的旧快照，必须等它被
+  // /api/v1/settings/public 校准后才能用于拦截判定——否则另一个实例已开启的
+  // crypto_enabled 会被旧注入值永久拦在 /deposit 之外。
   if (
     (to.meta.requiresPayment || to.meta.requiresRiskControl || to.meta.requiresCrypto) &&
-    !appStore.publicSettingsLoaded
+    (!appStore.publicSettingsLoaded || appStore.publicSettingsNeedsRevalidate)
   ) {
     try {
       await appStore.fetchPublicSettings()
@@ -219,19 +229,10 @@ router.beforeEach(async (to, _from, next) => {
   }
 
   // 简易模式下限制访问某些页面
-  if (authStore.isSimpleMode) {
-    const restrictedPaths = [
-      '/admin/subscriptions',
-      '/admin/redeem',
-      '/subscriptions',
-      '/redeem'
-    ]
-
-    if (restrictedPaths.some((path) => to.path.startsWith(path))) {
-      // 简易模式下访问受限页面,重定向到仪表板
-      next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
-      return
-    }
+  if (authStore.isSimpleMode && isRestrictedInSimpleMode(to.path)) {
+    // 简易模式下访问受限页面,重定向到仪表板
+    next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
+    return
   }
 
   // Backend mode: admin gets full access, non-admin blocked

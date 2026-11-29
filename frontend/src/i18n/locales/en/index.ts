@@ -1,3 +1,5 @@
+import adminAccessKeys from './adminAccessKeys'
+import opsCenter from './opsCenter'
 import landing from './landing'
 import common from './common'
 import dashboard from './dashboard'
@@ -13,6 +15,7 @@ import docs from './docs'
 import connections from './connections'
 import requestTiming from './requestTiming'
 import traffic from './traffic'
+import subsiteAdmin from './subsiteAdmin'
 import ipAudit from '@/features/ip-audit/locale.en'
 import {en as moderationCategories} from '@/features/ip-risk/moderationCategories.locale'
 
@@ -26,8 +29,9 @@ import { serverlessMessages } from '@/components/admin/operations/serverlessMess
 export default {
  serverless: serverlessMessages.en.serverless,
   opsAutomation: opsAutomationMessages.en.opsAutomation,
-  accountOps, channelOps,
+  accountOps, channelOps, opsCenter,
   qualityOps: { refresh: 'Refresh', accounts: 'Accounts', loadMore: 'Load more' },
+  adminAccessKeys,
   ...landing,
   ...common,
   ...dashboard,
@@ -40,5 +44,5 @@ export default {
   ...misc,
   ...deposit,
   ...docs,
-  connections,requestTiming,traffic,ipAudit,moderationCategories,
+  connections,requestTiming,traffic,subsiteAdmin,ipAudit,moderationCategories,
 }

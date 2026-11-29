@@ -59,9 +59,10 @@ func TestDispatchAdmin2FAResetRequiresExplicitIsolatedConfirmedMode(t *testing.T
 			}
 			require.NoError(t, fs.Parse(tc.args))
 			calls := 0
-			handled, err := dispatchAdmin2FAReset(fs, *enabled, *userID, *confirmed, func(id int64) error {
+			handled, err := dispatchAdmin2FAReset(fs, *enabled, *userID, *confirmed, false, func(id int64, clearPasskeys bool) error {
 				calls++
 				require.EqualValues(t, 41, id)
+				require.False(t, clearPasskeys, "the default recovery must never clear Passkeys")
 				return nil
 			})
 			require.Equal(t, tc.handled, handled)
@@ -119,7 +120,8 @@ func TestAdmin2FAResetDatabaseTransactionsAndStaticErrors(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { _ = db.Close() }()
 			tc.mock(mock)
-			err = resetAdmin2FAInDatabase(context.Background(), db, 41)
+			cleared, err := resetAdmin2FAInDatabase(context.Background(), db, 41, false)
+			require.Zero(t, cleared, "the default recovery never reports deleted Passkeys")
 			if tc.want == nil {
 				require.NoError(t, err)
 			} else {
@@ -155,7 +157,7 @@ func TestAdmin2FAResetOnlyChangesActiveNonDeletedAdministratorTotp(t *testing.T)
 			}
 			_, err = db.Exec(`INSERT INTO users VALUES (41, $1, $2, 'admin@example.com', 'unchanged-password-hash', TRUE, 'PRIVATE-SECRET', '2026-10-20', '2026-10-20', $3)`, tc.role, tc.status, deletedAt)
 			require.NoError(t, err)
-			err = resetAdmin2FAInDatabase(context.Background(), db, 41)
+			_, err = resetAdmin2FAInDatabase(context.Background(), db, 41, false)
 			if tc.wantReset {
 				require.NoError(t, err)
 			} else {
@@ -188,7 +190,7 @@ func TestExecuteAdmin2FAResetReportsCommittedRecoveryAndJWTLimit(t *testing.T) {
 			mock.ExpectPing()
 			mock.ExpectClose()
 			var out bytes.Buffer
-			err = executeAdmin2FAReset(context.Background(), 41, &out,
+			err = executeAdmin2FAReset(context.Background(), 41, false, &out,
 				func() (*config.Config, error) { return &config.Config{}, nil },
 				func(*config.Config) (*sql.DB, error) { return db, nil },
 				func(_ context.Context, _ *config.Config, userID int64) error {
@@ -204,13 +206,16 @@ func TestExecuteAdmin2FAResetReportsCommittedRecoveryAndJWTLimit(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, 1, cleanupCalls)
 			require.Contains(t, out.String(), "has been reset")
-			require.Contains(t, out.String(), "Existing access JWTs remain valid until their current expiry")
 			require.NotContains(t, out.String(), "PRIVATE")
 			if cleanupFails {
 				require.Contains(t, out.String(), "database recovery completed, but")
 				require.Contains(t, out.String(), "some sessions may remain active")
+				require.Contains(t, out.String(), "Access JWTs issued before this recovery may stay valid until they expire")
 			} else {
-				require.Contains(t, out.String(), "discoverable step-up grants have been revoked")
+				// Access JWTs are revoked together with the refresh sessions, so the old
+				// "remain valid until their current expiry" warning must be gone.
+				require.Contains(t, out.String(), "Refresh sessions, access tokens and discoverable step-up grants have been revoked")
+				require.NotContains(t, out.String(), "remain valid")
 			}
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
@@ -226,7 +231,7 @@ func TestExecuteAdmin2FAResetRejectsInvalidIDAndRedactsConfigOrConnectionErrors(
 				userID = 0
 			}
 			loadCalls, openCalls, cleanupCalls := 0, 0, 0
-			err := executeAdmin2FAReset(context.Background(), userID, &out,
+			err := executeAdmin2FAReset(context.Background(), userID, false, &out,
 				func() (*config.Config, error) {
 					loadCalls++
 					if stage == "config" {
@@ -256,7 +261,7 @@ func TestExecuteAdmin2FAResetRejectsInvalidIDAndRedactsConfigOrConnectionErrors(
 func TestExecuteAdmin2FAResetIsDisabledInReadOnlyCryptoTestMode(t *testing.T) {
 	t.Setenv("CRYPTO_ADMIN_TEST_MODE", "true")
 	loadCalls, openCalls, cleanupCalls := 0, 0, 0
-	err := executeAdmin2FAReset(context.Background(), 41, io.Discard,
+	err := executeAdmin2FAReset(context.Background(), 41, false, io.Discard,
 		func() (*config.Config, error) { loadCalls++; return &config.Config{}, nil },
 		func(*config.Config) (*sql.DB, error) { openCalls++; return nil, nil },
 		func(context.Context, *config.Config, int64) error { cleanupCalls++; return nil })
@@ -282,10 +287,22 @@ func TestAdmin2FAResetSessionCleanupOnlyTouchesTargetUserIndexedSessions(t *test
 	for _, key := range []string{"totp:stepup:41:u41", "totp:stepup:41:family-a", "totp:stepup:41:family-b", "totp:setup:41", "totp:attempts:41", "totp:stepup:42:family-other", "sched:acc:123"} {
 		require.NoError(t, rdb.Set(ctx, key, "PRIVATE", time.Hour).Err())
 	}
+	before := time.Now().UTC().Add(-time.Second)
 	require.NoError(t, clearAdmin2FAResetSessionsWithCache(ctx, cache, rdb, 41))
 	for _, key := range []string{"refresh_token:own-a", "refresh_token:own-b", "user_refresh_tokens:41", "totp:stepup:41:u41", "totp:stepup:41:family-a", "totp:stepup:41:family-b", "totp:setup:41", "totp:attempts:41"} {
 		require.False(t, server.Exists(key), key)
 	}
+	// Access JWTs the target user already holds are revoked as well (the cutoff is "now");
+	// other users keep theirs.
+	store, ok := cache.(service.AccessTokenRevocationStore)
+	require.True(t, ok, "the production refresh-token cache must support access-token revocation")
+	cutoff, err := store.AccessTokensRevokedBefore(ctx, 41)
+	require.NoError(t, err)
+	require.False(t, cutoff.Before(before), "cutoff %s should be the recovery moment", cutoff)
+	require.False(t, cutoff.After(time.Now().UTC().Add(time.Second)))
+	untouched, err := store.AccessTokensRevokedBefore(ctx, 42)
+	require.NoError(t, err)
+	require.True(t, untouched.IsZero())
 	for _, key := range []string{"refresh_token:other", "user_refresh_tokens:42", "totp:stepup:42:family-other", "sched:acc:123"} {
 		require.True(t, server.Exists(key), key)
 	}

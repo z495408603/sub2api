@@ -45,6 +45,17 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		zap.Any("group_id", apiKey.GroupID),
 	)
 
+	// 协议族准入：同 Responses handler。Chat Completions 入站落在非 OpenAI
+	// 平台分组时必然需要跨协议族转换；分组关闭时入口即 400 PROTOCOL_MISMATCH。
+	if h.protocolMismatchApplies(c, apiKey) {
+		reqLog.Warn("gateway.chat_completions.protocol_mismatch",
+			zap.String("path", c.Request.URL.Path),
+			zap.String("group_platform", effectiveAPIKeyPlatform(c, apiKey)),
+		)
+		writeProtocolMismatchError(c, c.Request.URL.Path, effectiveAPIKeyPlatform(c, apiKey))
+		return
+	}
+
 	// Read request body
 	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
 	if err != nil {
@@ -90,7 +101,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	if rejectSystemOneOnlyPlatform(c, apiKey, h.chatCompletionsErrorResponse) {
 		return
 	}
-	reqStream, ok := parseOpenAICompatibleStream(body)
+	reqStream, ok := parseOpenAICompatibleStream(c, body)
 	if !ok {
 		h.chatCompletionsErrorResponse(c, http.StatusBadRequest, "invalid_request_error", invalidStreamFieldTypeMessage)
 		return
@@ -183,7 +194,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	defer stopStreamHeaderKeepalive()
 
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
+	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(c, reqModel, body))
 	if err != nil {
 		reqLog.Info("gateway.cc.inflight_reservation_rejected", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
@@ -229,6 +240,24 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	if groupPlatform == service.PlatformGemini {
 		fs = NewFillFailoverState(h.maxAccountSwitchesGemini, false)
 	}
+	var forwardBody []byte
+	var precomputedRequestPayloadHash string
+	hookCtx, releaseHook := service.WithRequestBodyReleaseHook(c.Request.Context(), c, func(_ *service.Account) {
+		if len(body) > 0 && precomputedRequestPayloadHash == "" {
+			precomputedRequestPayloadHash = service.HashUsageRequestPayload(body)
+		}
+		if parsedReq != nil {
+			parsedReq.ReleaseBody()
+		}
+		if bodyRef != nil {
+			bodyRef.Replace(nil)
+		}
+		body = nil
+		preauthorizationBody = nil
+		forwardBody = nil
+	})
+	c.Request = c.Request.WithContext(hookCtx)
+	defer releaseHook.Clear(c)
 
 	for {
 		if c.Request.Context().Err() != nil {
@@ -258,9 +287,17 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}
-				message := cls.Message
-				if !cls.ModelNotFound {
-					message = "No available accounts: " + err.Error()
+				// 调度内部诊断只进日志，客户端只看稳定文案（见 clientNoAccountMessage）。
+				reqLog.Warn("gateway.cc.select_account_no_available",
+					zap.Int64p("group_id", apiKey.GroupID),
+					zap.Bool("model_not_found", cls.ModelNotFound),
+					zap.String("protocol_diagnostics", service.SelectionFailureProtocolDiagnostics(c, apiKey, c.Request.URL.Path)),
+					zap.Error(err),
+				)
+				message := clientNoAccountMessage(cls)
+				if cls.Code != "" {
+					h.chatCompletionsErrorResponseWithCode(c, cls.Status, cls.ErrType, cls.Code, message)
+					return
 				}
 				h.chatCompletionsErrorResponse(c, cls.Status, cls.ErrType, message)
 				return
@@ -340,7 +377,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 
 		// 5. Forward request
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
-		forwardBody := preauthorizationBody
+		forwardBody = preauthorizationBody
 		var result *service.ForwardResult
 		setActualUpstreamEndpoint(c, "")
 		if account.IsGeminiOpenAIProtocol() {
@@ -386,12 +423,17 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			}
 			userAgent := c.GetHeader("User-Agent")
 			clientIP := ip.GetClientIP(c)
-			requestPayloadHash := service.HashUsageRequestPayload(body)
+			requestPayloadHash := precomputedRequestPayloadHash
+			if requestPayloadHash == "" && len(body) > 0 {
+				requestPayloadHash = service.HashUsageRequestPayload(body)
+			}
 			inboundEndpoint := GetInboundEndpoint(c)
 			upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
 			sessionID := service.ExtractClientSessionID(c)
-			channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, partial.UpstreamModel)
+			channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, partial.UpstreamModel).Detached()
+			// 结果里的字符串可能是请求体的子串：复制后，排队的计费任务不再钉住请求体。
+			partial.DetachRequestStrings()
 			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 					Result:             partial,
@@ -419,6 +461,25 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 
 		if err != nil {
+			if service.IsBalanceHoldTopUpError(err) {
+				if !service.IsResponseCommitted(c) && !gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err) && !failoverClientGone(c) {
+					status, code, message, retryAfter := billingErrorDetails(err)
+					if retryAfter > 0 {
+						c.Header("Retry-After", strconv.Itoa(retryAfter))
+					}
+					if streamStarted || c.Writer.Written() {
+						h.handleStreamingAwareError(c, status, code, message, true)
+					} else {
+						h.chatCompletionsErrorResponse(c, status, code, message)
+					}
+				}
+				reqLog.Warn("gateway.cc.balance_hold_topup_aborted",
+					zap.Int64("account_id", account.ID),
+					zap.Error(err),
+				)
+				submitForwardUsage(result)
+				return
+			}
 			h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), apiKey.GroupID, selectionSessionHash, account, err)
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
@@ -486,6 +547,7 @@ func (h *GatewayHandler) chatCompletionsErrorResponse(c *gin.Context, status int
 		}
 		return
 	}
+	setGatewayRetryAfter(c, status, errType, "", message)
 	c.JSON(status, gin.H{
 		"error": gin.H{
 			"type":    errType,
@@ -494,8 +556,29 @@ func (h *GatewayHandler) chatCompletionsErrorResponse(c *gin.Context, status int
 	})
 }
 
+// chatCompletionsErrorResponseWithCode writes an OpenAI Chat Completions error
+// carrying a stable machine code (for example MODEL_NOT_AVAILABLE) next to the
+// standard type/message pair.
+func (h *GatewayHandler) chatCompletionsErrorResponseWithCode(c *gin.Context, status int, errType, code, message string) {
+	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
+		if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) < 0 {
+			h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, true)
+		}
+		return
+	}
+	setGatewayRetryAfter(c, status, errType, code, message)
+	c.JSON(status, gin.H{
+		"error": gin.H{
+			"type":    errType,
+			"code":    code,
+			"message": message,
+		},
+	})
+}
+
 // handleCCFailoverExhausted writes a failover-exhausted error in CC format.
 func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
+	markUpstreamPassthroughError(c, lastErr) // 上游错误的透传，不属于网关自己的 503/429（见 retry_after.go）
 	keepaliveCommitted := service.StopOpenAICompactSSEKeepaliveCommitted(c)
 	if streamStarted {
 		// Preserve the existing no-append rule for a stream with semantic bytes.

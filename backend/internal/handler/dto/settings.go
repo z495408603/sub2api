@@ -47,9 +47,10 @@ type SystemSettings struct {
 	PasskeyConfigured                   bool                     `json:"passkey_configured"`
 	PasskeyRPID                         string                   `json:"passkey_rp_id"`
 	PasskeyRPOrigins                    []string                 `json:"passkey_rp_origins"`
-	SessionBindingEnabled               bool                     `json:"session_binding_enabled"`  // 会话 IP/UA 绑定
-	StepUpEnabled                       bool                     `json:"step_up_enabled"`          // 敏感操作 step-up 2FA
-	AuditLogRetentionDays               int                      `json:"audit_log_retention_days"` // 审计日志保留天数
+	SessionBindingEnabled               bool                     `json:"session_binding_enabled"`      // 会话 IP/UA 绑定
+	StepUpEnabled                       bool                     `json:"step_up_enabled"`              // 敏感操作 step-up 2FA
+	LoginShapeDisguiseEnabled           bool                     `json:"login_shape_disguise_enabled"` // 登录首步凭据无效挑战稳定伪装（默认关闭）
+	AuditLogRetentionDays               int                      `json:"audit_log_retention_days"`     // 审计日志保留天数
 	LoginAgreementEnabled               bool                     `json:"login_agreement_enabled"`
 	LoginAgreementMode                  string                   `json:"login_agreement_mode"`
 	LoginAgreementUpdatedAt             string                   `json:"login_agreement_updated_at"`
@@ -456,6 +457,12 @@ type PublicSettings struct {
 	ThemeRadius      float64 `json:"theme_radius"`
 	ThemeFont        string  `json:"theme_font"`
 	ThemeDefaultMode string  `json:"theme_default_mode"`
+
+	SubsiteID         *int64 `json:"subsite_id,omitempty"`
+	SubsiteDomain     string `json:"subsite_domain,omitempty"`
+	OAuthBrokerOrigin string `json:"oauth_broker_origin,omitempty"`
+	SubsiteFooterText string `json:"subsite_footer_text,omitempty"`
+	SubsiteContactURL string `json:"subsite_contact_url,omitempty"`
 }
 
 type LoginAgreementDocument struct {
@@ -505,6 +512,9 @@ type RectifierSettings struct {
 	ThinkingBudgetEnabled    bool     `json:"thinking_budget_enabled"`
 	APIKeySignatureEnabled   bool     `json:"apikey_signature_enabled"`
 	APIKeySignaturePatterns  []string `json:"apikey_signature_patterns"`
+	// AnthropicThinkingRewriteEnabled 是否改写 Anthropic 请求体 thinking 参数。
+	// 默认 false：关闭时原样透传，与上游直连一致。
+	AnthropicThinkingRewriteEnabled bool `json:"anthropic_thinking_rewrite_enabled"`
 }
 
 // BetaPolicyRule Beta 策略规则 DTO

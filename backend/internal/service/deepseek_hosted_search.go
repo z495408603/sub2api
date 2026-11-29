@@ -24,6 +24,33 @@ import (
 // Only the outer request owns hosted execution. Recursive model turns retain
 // the same account, authentication and forwarding implementation.
 type deepSeekHostedSearchSkipContextKey struct{}
+type deepSeekHostedRoundContextKey struct{}
+
+// observeDeepSeekHostedUpstreamResponse captures the real HTTP outcome before
+// error mapping. The transport calls it for each send; a successful retry clears
+// the rejected attempt, and a network failure never becomes an HTTP rejection.
+func observeDeepSeekHostedUpstreamResponse(request *http.Request, response *http.Response) {
+	if request == nil {
+		return
+	}
+	if round, ok := request.Context().Value(deepSeekHostedRoundContextKey{}).(*deepSeekHostedRoundWriter); ok {
+		round.upstreamHTTPError = response != nil && response.StatusCode >= http.StatusBadRequest
+		round.upstreamStreamError = false
+	}
+}
+
+// observeDeepSeekHostedUpstreamEvent is called only where the original upstream
+// event type was already parsed, never for a gateway-generated error frame.
+func observeDeepSeekHostedUpstreamEvent(ctx context.Context, eventType string) {
+	if round, ok := ctx.Value(deepSeekHostedRoundContextKey{}).(*deepSeekHostedRoundWriter); ok {
+		switch eventType {
+		case "error", "response.failed":
+			round.upstreamStreamError = true
+		case "response.completed", "response.done":
+			round.upstreamStreamError = false
+		}
+	}
+}
 
 const (
 	deepSeekHostedMaxCalls      = 3
@@ -40,21 +67,22 @@ type deepSeekHostedCall struct {
 }
 
 type deepSeekHostedSearchState struct {
-	c                      *gin.Context
-	stream                 bool
-	started                time.Time
-	responseID             string
-	model                  string
-	sequence               int
-	outputs                []json.RawMessage
-	usage                  map[string]any
-	searchCount, attempted int
-	domains                []string
-	header                 http.Header
-	result                 *OpenAIForwardResult
-	firstTokenMs           *int
-	callIDs                map[string]struct{}
-	clientDisconnected     bool
+	c                                  *gin.Context
+	stream                             bool
+	started                            time.Time
+	responseID                         string
+	model                              string
+	sequence                           int
+	outputs                            []json.RawMessage
+	usage                              map[string]any
+	searchCount, fetchCount, attempted int
+	domains                            []string
+	header                             http.Header
+	result                             *OpenAIForwardResult
+	firstTokenMs                       *int
+	callIDs                            map[string]struct{}
+	clientDisconnected                 bool
+	nonBillableUpstreamError           bool
 	// A disabled key leaves an explicitly supplied client web_fetch function
 	// client-owned, including its declaration, call output and forced choice.
 	skipFetchTool bool
@@ -62,19 +90,21 @@ type deepSeekHostedSearchState struct {
 
 type deepSeekHostedRoundWriter struct {
 	gin.ResponseWriter
-	state        *deepSeekHostedSearchState
-	header       http.Header
-	status, size int
-	buffer       []byte
-	err          error
-	response     []byte
-	terminal     string
-	indices      map[int]int
-	calls        []*deepSeekHostedCall
-	owned        map[string]*deepSeekHostedCall
-	ownedIndices map[int]*deepSeekHostedCall
-	canonicalIDs map[int]string
-	done         bool
+	state               *deepSeekHostedSearchState
+	header              http.Header
+	status, size        int
+	buffer              []byte
+	err                 error
+	response            []byte
+	terminal            string
+	indices             map[int]int
+	calls               []*deepSeekHostedCall
+	owned               map[string]*deepSeekHostedCall
+	ownedIndices        map[int]*deepSeekHostedCall
+	canonicalIDs        map[int]string
+	done                bool
+	upstreamHTTPError   bool
+	upstreamStreamError bool
 }
 
 func (s *OpenAIGatewayService) forwardDeepSeekHostedSearch(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, bool, error) {
@@ -105,10 +135,12 @@ func (s *OpenAIGatewayService) forwardDeepSeekHostedSearch(ctx context.Context, 
 		// Replaying old hosted history (including tool_choice=none) is only a
 		// request normalization. Preserve the ordinary response path exactly.
 		innerCtx := context.WithValue(ctx, deepSeekHostedSearchSkipContextKey{}, true)
-		shadow := c.Copy()
-		shadow.Request = c.Request.Clone(innerCtx)
-		shadow.Writer = c.Writer
-		result, forwardErr := s.Forward(innerCtx, shadow, account, prepared)
+		// Normalization writes the actual response, so its committed marker must
+		// remain on the context the outer handler will inspect.
+		originalRequest := c.Request
+		c.Request = c.Request.Clone(innerCtx)
+		defer func() { c.Request = originalRequest }()
+		result, forwardErr := s.Forward(innerCtx, c, account, prepared)
 		return result, true, forwardErr
 	}
 	state := &deepSeekHostedSearchState{c: c, stream: gjson.GetBytes(body, "stream").Bool(), model: gjson.GetBytes(body, "model").String(), started: time.Now(), header: make(http.Header), callIDs: make(map[string]struct{}), skipFetchTool: !injectTools}
@@ -143,6 +175,9 @@ func (s *OpenAIGatewayService) forwardDeepSeekHostedSearch(ctx context.Context, 
 			!state.clientDisconnected && (state.result == nil || !state.result.ClientDisconnect) {
 			_ = state.writeFailure()
 		}
+		if errors.Is(cause, errOpenAIStreamSilenceLimit) {
+			return state.finishResult(), true, cause
+		}
 		if state.attempted > 0 || c.Writer.Written() {
 			// Do not expose provider diagnostics or retain a retryable error type
 			// after this logical response has become visible or executed a search.
@@ -164,12 +199,22 @@ func (s *OpenAIGatewayService) forwardDeepSeekHostedSearch(ctx context.Context, 
 			return fail(err)
 		}
 		shadow := c.Copy()
-		innerCtx := context.WithValue(ctx, deepSeekHostedSearchSkipContextKey{}, true)
-		shadow.Request = c.Request.Clone(innerCtx)
 		writer := &deepSeekHostedRoundWriter{ResponseWriter: c.Writer, state: state, header: make(http.Header), status: http.StatusOK, size: -1, indices: make(map[int]int), owned: make(map[string]*deepSeekHostedCall)}
+		innerCtx := context.WithValue(ctx, deepSeekHostedSearchSkipContextKey{}, true)
+		innerCtx = context.WithValue(innerCtx, deepSeekHostedRoundContextKey{}, writer)
+		innerCtx = WithOpsGinContext(innerCtx, shadow)
+		shadow.Request = c.Request.Clone(innerCtx)
 		shadow.Writer = writer
 		result, forwardErr := s.Forward(innerCtx, shadow, account, request)
 		writer.finish()
+		var failover *UpstreamFailoverError
+		// Preserve the original source before fail() replaces continuation errors.
+		// A failed model round makes the entire logical response free, including
+		// earlier model turns and successful searches. Tool-only failures do not.
+		if (writer.upstreamHTTPError || writer.upstreamStreamError) && GetOpsCyberPolicy(shadow) == nil ||
+			errors.As(forwardErr, &failover) && failover.IsUpstreamWaitLimit() {
+			state.nonBillableUpstreamError = true
+		}
 		if writer.err != nil && !state.clientDisconnected && ctx.Err() == nil && result != nil && result.ClientDisconnect {
 			// The ordinary streaming forwarder sees a Write error for both a
 			// closed socket and this writer's protocol validation. Only the former
@@ -212,6 +257,9 @@ func (s *OpenAIGatewayService) forwardDeepSeekHostedSearch(ctx context.Context, 
 				(writer.terminal == "response.failed" || writer.terminal == "response.incomplete") {
 				if writeErr := state.writeFinal(writer); writeErr != nil {
 					return fail(writeErr)
+				}
+				if errors.Is(forwardErr, errOpenAIStreamSilenceLimit) {
+					return state.finishResult(), true, forwardErr
 				}
 				return state.finishResult(), true, errors.New("deepseek upstream response did not complete")
 			}
@@ -851,42 +899,31 @@ func (s *deepSeekHostedSearchState) addResult(result *OpenAIForwardResult) {
 	}
 	if s.result == nil {
 		copy := *result
-		if result.NonBillableUpstreamError {
-			copy.Usage = OpenAIUsage{}
-		}
+		normalizeOpenAICacheCreationUsage(&copy.Usage)
 		s.result = &copy
 		return
 	}
-	if !result.NonBillableUpstreamError {
-		s.result.Usage.InputTokens += result.Usage.InputTokens
-		s.result.Usage.OutputTokens += result.Usage.OutputTokens
-		s.result.Usage.CacheReadInputTokens += result.Usage.CacheReadInputTokens
-		s.result.Usage.CacheCreationInputTokens += result.Usage.CacheCreationInputTokens
-		s.result.Usage.ImageInputTokens += result.Usage.ImageInputTokens
-		s.result.Usage.ImageOutputTokens += result.Usage.ImageOutputTokens
-		s.result.Usage.CacheReadEstimated = s.result.Usage.CacheReadEstimated || result.Usage.CacheReadEstimated
-	}
+	addOpenAIUsage(&s.result.Usage, result.Usage)
 	s.result.ClientDisconnect = s.result.ClientDisconnect || result.ClientDisconnect
-	s.result.NonBillableUpstreamError = s.result.NonBillableUpstreamError && result.NonBillableUpstreamError
+	s.result.NonBillableUpstreamError = s.result.NonBillableUpstreamError || result.NonBillableUpstreamError
 	if result.RequestID != "" {
 		s.result.RequestID = result.RequestID
 	}
 }
 
 func (s *deepSeekHostedSearchState) finishResult() *OpenAIForwardResult {
-	if s.result == nil && (s.searchCount > 0 || s.clientDisconnected) {
+	if s.result == nil && (s.searchCount > 0 || s.fetchCount > 0 || s.clientDisconnected) {
 		s.result = &OpenAIForwardResult{Model: s.model, Stream: s.stream}
 	}
 	if s.result == nil {
 		return nil
 	}
 	s.result.SearchCount = s.searchCount
+	s.result.FetchCount = s.fetchCount
 	s.result.FixedToolBilling = true
 	s.result.WebSearchCalls = 0
 	s.result.ClientDisconnect = s.result.ClientDisconnect || s.clientDisconnected
-	if s.searchCount > 0 {
-		s.result.NonBillableUpstreamError = false
-	}
+	s.result.NonBillableUpstreamError = s.result.NonBillableUpstreamError || s.nonBillableUpstreamError
 	s.result.Duration = time.Since(s.started)
 	s.result.ResponseID = s.responseID
 	if s.firstTokenMs != nil {

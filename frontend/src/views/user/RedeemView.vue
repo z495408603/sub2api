@@ -2,6 +2,11 @@
   <AppLayout>
     <div class="signal-account-page mx-auto max-w-3xl space-y-6">
       <UserPageHeader flush :title="t('redeem.title')" />
+
+      <!-- 密钥轮换门禁：未完成整改时兑换全链路（含历史读取）被后端 403 拦截 -->
+      <KeyRotationGateNotice v-if="keyRotationRequired" :status="keyRotationStatus" />
+      <KeyRotationRiskAckBanner v-else-if="riskAckActive" :status="keyRotationStatus" />
+      <TwoFactorSuggestionBanner storage-key="redeem" />
       <div class="grid grid-cols-1 divide-y divide-default overflow-hidden rounded-lg bg-default shadow-xs ring ring-default sm:grid-cols-[1.4fr_1fr] sm:divide-x sm:divide-y-0 dark:shadow-none">
         <div class="px-5 py-4 sm:px-6">
           <p class="text-sm text-muted">{{ t('redeem.currentBalance') }}</p>
@@ -17,8 +22,20 @@
         </div>
       </div>
 
+      <!-- 负余额不是系统乱扣：临时入账被链上回滚 + 已消费才会为负，必须说清楚。
+           不引入欠款迁移，余额口径保持为负。 -->
+      <UAlert
+        v-if="isNegativeBalance"
+        color="error"
+        variant="subtle"
+        icon="i-lucide-triangle-alert"
+        :title="t('redeem.negativeBalanceTitle')"
+        :description="t('redeem.negativeBalanceNotice')"
+        data-testid="negative-balance-notice"
+      />
+
       <!-- Redeem Form -->
-      <section class="rounded-lg bg-default p-5 shadow-xs ring ring-default sm:p-6 dark:shadow-none">
+      <section v-if="!keyRotationRequired" class="rounded-lg bg-default p-5 shadow-xs ring ring-default sm:p-6 dark:shadow-none">
         <form @submit.prevent="handleRedeem" class="space-y-5">
           <div>
             <label for="code" class="mb-1.5 block text-sm font-medium text-default">
@@ -47,7 +64,7 @@
             block
             :loading="submitting"
             :icon="submitting ? 'i-lucide-loader-circle' : 'i-lucide-circle-check'"
-            :ui="{ leadingIcon: submitting ? 'animate-spin' : '' }"
+            :ui="{ leadingIcon: submitting ? 'animate-spin motion-reduce:animate-none' : '' }"
             :disabled="!redeemCode.trim() || submitting"
             data-testid="redeem-submit"
           >
@@ -69,7 +86,7 @@
       </div>
 
       <!-- Information Card -->
-      <UAlert color="neutral" variant="subtle" icon="i-lucide-info" class="dark:bg-primary/10 dark:text-primary dark:ring-primary/25" :title="t('redeem.aboutCodes')">
+      <UAlert color="neutral" variant="subtle" icon="i-lucide-info" :title="t('redeem.aboutCodes')">
         <template #description>
           <ul class="mt-1 list-inside list-disc space-y-1">
             <li>{{ t('redeem.codeRule1') }}</li>
@@ -86,7 +103,7 @@
       </UAlert>
 
       <!-- Recent Activity -->
-      <section class="overflow-hidden rounded-lg bg-default shadow-xs ring ring-default dark:shadow-none">
+      <section v-if="!keyRotationRequired" class="overflow-hidden rounded-lg bg-default shadow-xs ring ring-default dark:shadow-none">
         <header class="border-b border-default px-5 py-4 sm:px-6">
           <h2 class="text-base font-semibold text-highlighted">
             {{ t('redeem.recentActivity') }}
@@ -95,7 +112,7 @@
         <div class="px-5 py-4 sm:px-6" :aria-busy="loadingHistory" data-testid="redeem-history">
           <!-- Loading State -->
           <div v-if="loadingHistory && history.length === 0" class="flex items-center justify-center py-8">
-            <UIcon name="i-lucide-loader-circle" class="size-6 animate-spin text-muted" />
+            <UIcon name="i-lucide-loader-circle" class="size-6 animate-spin motion-reduce:animate-none text-muted" />
           </div>
 
           <!-- History List -->
@@ -103,7 +120,7 @@
             <li
               v-for="item in history"
               :key="item.id"
-              class="flex items-center justify-between gap-4 py-3"
+              class="flex items-start justify-between gap-4 py-3 sm:items-center"
             >
               <div class="flex min-w-0 items-center gap-3">
                 <div
@@ -127,7 +144,7 @@
                     size="md"
                     :class="
                       item.value >= 0
-                        ? 'text-emerald-600 dark:text-emerald-400'
+                        ? 'text-emerald-700 dark:text-emerald-400'
                         : 'text-red-600 dark:text-red-400'
                     "
                   />
@@ -146,7 +163,7 @@
                     :class="
                       item.value >= 0
                         ? 'text-blue-600 dark:text-blue-400'
-                        : 'text-orange-600 dark:text-orange-400'
+                        : 'text-orange-800 dark:text-orange-400'
                     "
                   />
                 </div>
@@ -165,24 +182,24 @@
                     'text-sm font-semibold tabular-nums',
                     isBalanceType(item.type)
                       ? item.value >= 0
-                        ? 'text-emerald-600 dark:text-emerald-400'
+                        ? 'text-emerald-700 dark:text-emerald-400'
                         : 'text-red-600 dark:text-red-400'
                       : isSubscriptionType(item.type)
                         ? 'text-purple-600 dark:text-purple-400'
                         : item.value >= 0
                           ? 'text-blue-600 dark:text-blue-400'
-                          : 'text-orange-600 dark:text-orange-400'
+                          : 'text-orange-800 dark:text-orange-400'
                   ]"
                 >
                   {{ formatHistoryValue(item) }}
                 </p>
                 <p
-                  v-if="!isAdminAdjustment(item.type)"
-                  class="font-mono text-xs text-dimmed"
+                  v-if="!isAdminAdjustment(item.type) && !isRevokeType(item.type)"
+                  class="wrap-anywhere font-mono text-xs text-dimmed"
                 >
-                  {{ item.code.slice(0, 8) }}...
+                  {{ item.code }}
                 </p>
-                <p v-else class="text-xs text-dimmed">
+                <p v-else-if="isAdminAdjustment(item.type)" class="text-xs text-dimmed">
                   {{ t('redeem.adminAdjustment') }}
                 </p>
                 <!-- Display notes for admin adjustments -->
@@ -208,28 +225,33 @@
           </div>
         </div>
         <footer class="flex flex-wrap items-center justify-between gap-3 border-t border-default px-5 py-3 text-sm text-muted sm:px-6">
-          <span>{{ t('common.total') }}: {{ historyTotal }} {{ t('pagination.results') }}</span>
+          <span class="tabular-nums">{{ t('common.total') }}: {{ historyTotal }} {{ t('pagination.results') }}</span>
           <div class="flex flex-wrap items-center gap-2">
-            <label class="flex items-center gap-2">
-              {{ t('pagination.perPage') }}
-              <select
-                v-model="historyPageSize"
-                class="input w-20 py-1.5"
+            <div class="flex items-center gap-2">
+              <span>{{ t('pagination.perPage') }}</span>
+              <Select
+                :model-value="historyPageSize"
+                :options="historyPageSizeOptions"
+                :searchable="false"
                 :disabled="loadingHistory || submitting"
+                :aria-label="t('pagination.perPage')"
+                class="w-24"
+                data-testid="redeem-history-page-size"
+                @update:model-value="historyPageSize = Number($event ?? 20)"
                 @change="fetchHistory(1)"
-              >
-                <option v-for="size in [20, 50, 100]" :key="size" :value="size">{{ size }}</option>
-              </select>
-            </label>
+              />
+            </div>
             <UButton
               color="neutral"
               variant="outline"
+              class="min-h-11 sm:min-h-9"
               :disabled="loadingHistory || submitting || historyPage <= 1"
               @click="fetchHistory(historyPage - 1)"
             >{{ t('pagination.previous') }}</UButton>
             <UButton
               color="neutral"
               variant="outline"
+              class="min-h-11 sm:min-h-9"
               :disabled="loadingHistory || submitting || historyPage * historyPageSize >= historyTotal"
               @click="fetchHistory(historyPage + 1)"
             >{{ t('pagination.next') }}</UButton>
@@ -303,16 +325,28 @@ import { useSubscriptionStore } from '@/stores/subscriptions'
 import { redeemAPI, authAPI, type RedeemHistoryItem } from '@/api'
 import type { RedeemCode } from '@/types'
 import AppLayout from '@/components/layout/AppLayout.vue'
+import Select from '@/components/common/Select.vue'
 import Icon from '@/components/icons/Icon.vue'
+import KeyRotationGateNotice from '@/components/user/KeyRotationGateNotice.vue'
+import KeyRotationRiskAckBanner from '@/components/user/KeyRotationRiskAckBanner.vue'
 import UserPageHeader from '@/components/user/UserPageHeader.vue'
+import { isKeyRotationRequiredError } from '@/api/keyRotationGate'
+import { useKeyRotationGate } from '@/composables/useKeyRotationGate'
+import TwoFactorSuggestionBanner from '@/components/user/TwoFactorSuggestionBanner.vue'
 import { formatDateTime } from '@/utils/format'
 
 const { t } = useI18n()
 const authStore = useAuthStore()
 const appStore = useAppStore()
 const subscriptionStore = useSubscriptionStore()
+const { required: keyRotationRequired, status: keyRotationStatus } = useKeyRotationGate()
+const riskAckActive = computed(
+  () => !keyRotationRequired.value && Boolean(keyRotationStatus.value?.risk_ack_expires_at)
+)
 
 const user = computed(() => authStore.user)
+// 允许余额为负（临时入账被回滚后用户已消费的部分）；这里只负责解释，不改口径。
+const isNegativeBalance = computed(() => (user.value?.balance ?? 0) < 0)
 
 const redeemCode = ref('')
 const submitting = ref(false)
@@ -333,6 +367,11 @@ const history = ref<RedeemHistoryItem[]>([])
 const loadingHistory = ref(false)
 const historyPage = ref(1)
 const historyPageSize = ref(20)
+const historyPageSizeOptions = [
+  { value: 20, label: '20' },
+  { value: 50, label: '50' },
+  { value: 100, label: '100' }
+]
 const historyTotal = ref(0)
 let historyRequest = 0
 let loadedHistoryPageSize = 20
@@ -340,7 +379,8 @@ const contactInfo = ref('')
 
 // Helper functions for history display
 const isBalanceType = (type: string) => {
-  return type === 'balance' || type === 'admin_balance'
+  // crypto_revoke 是链上充值回滚时补写的负向余额流水，展示口径与余额一致。
+  return type === 'balance' || type === 'admin_balance' || type === 'payment_balance' || type === 'affiliate_balance' || type === 'crypto_revoke'
 }
 
 const isSubscriptionType = (type: string) => {
@@ -351,11 +391,19 @@ const isAdminAdjustment = (type: string) => {
   return type === 'admin_balance' || type === 'admin_concurrency'
 }
 
+const isRevokeType = (type: string) => type === 'crypto_revoke'
+
 const getHistoryItemTitle = (item: RedeemHistoryItem) => {
   if (item.type === 'balance') {
     return t('redeem.balanceAddedRedeem')
+  } else if (item.type === 'payment_balance') {
+    return t('redeem.balanceAddedCrypto')
+  } else if (item.type === 'affiliate_balance') {
+    return t('redeem.balanceAddedAffiliate')
   } else if (item.type === 'admin_balance') {
     return item.value >= 0 ? t('redeem.balanceAddedAdmin') : t('redeem.balanceDeductedAdmin')
+  } else if (item.type === 'crypto_revoke') {
+    return t('redeem.balanceRevokedCrypto')
   } else if (item.type === 'concurrency') {
     return t('redeem.concurrencyAddedRedeem')
   } else if (item.type === 'admin_concurrency') {
@@ -368,8 +416,9 @@ const getHistoryItemTitle = (item: RedeemHistoryItem) => {
 
 const formatHistoryValue = (item: RedeemHistoryItem) => {
   if (isBalanceType(item.type)) {
-    const sign = item.value >= 0 ? '+' : ''
-    return `${sign}$${item.value.toFixed(2)}`
+    // Negative rows (admin deduction / chain revoke) read as "-$4.70", never "$-4.70".
+    const sign = item.value >= 0 ? '+' : '-'
+    return `${sign}$${Math.abs(item.value).toFixed(2)}`
   } else if (isSubscriptionType(item.type)) {
     // 订阅类型显示有效天数和分组名称
     const days = item.validity_days || Math.round(item.value)
@@ -389,7 +438,7 @@ const formatSignedNumber = (value: number) => `${value >= 0 ? '+' : ''}${value}`
 // cached user would double count if an automatic profile refresh already saw it.
 const refreshAccountAfterRedeem = async (type: RedeemCode['type']) => {
   try {
-    const refreshed = await authStore.refreshUser()
+    const refreshed = await authStore.refreshUser({ force: true })
     if (type === 'balance' && Number.isFinite(refreshed.balance)) redeemBalanceAfter.value = refreshed.balance
     if (type === 'concurrency' && Number.isFinite(refreshed.concurrency)) redeemConcurrencyAfter.value = refreshed.concurrency
   } catch (error) {
@@ -413,8 +462,11 @@ const fetchHistory = async (page = 1) => {
   } catch (error) {
     if (request !== historyRequest) return
     historyPageSize.value = loadedHistoryPageSize
-    appStore.showError(t('redeem.historyLoadFailed'))
-    console.error('Failed to fetch history:', error)
+    // 门禁拦截由页面上的整改卡片表达，不再叠加“加载失败”的误导性提示。
+    if (!isKeyRotationRequiredError(error)) {
+      appStore.showError(t('redeem.historyLoadFailed'))
+      console.error('Failed to fetch history:', error)
+    }
   } finally {
     if (request === historyRequest) loadingHistory.value = false
   }
@@ -440,9 +492,12 @@ const handleRedeem = async () => {
   try {
     result = await redeemAPI.redeem(redeemCode.value.trim())
   } catch (error: any) {
+    submitting.value = false
+    // 403 KEY_ROTATION_REQUIRED：页面已展示整改卡片（由全局事件驱动），
+    // 不再弹“兑换失败”，否则会把安全要求说成业务错误。
+    if (isKeyRotationRequiredError(error)) return
     errorMessage.value = error.response?.data?.detail || t('redeem.failedToRedeem')
     appStore.showError(t('redeem.redeemFailed'))
-    submitting.value = false
     return
   }
 
@@ -483,14 +538,29 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.fade-enter-active,
+.fade-enter-active {
+  transition: opacity 180ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), transform 180ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
 .fade-leave-active {
-  transition: all 0.3s ease;
+  transition: opacity 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), transform 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .fade-enter-from,
 .fade-leave-to {
   opacity: 0;
   transform: translateY(-8px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-enter-active,
+  .fade-leave-active {
+    transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  }
+
+  .fade-enter-from,
+  .fade-leave-to {
+    transform: none;
+  }
 }
 </style>

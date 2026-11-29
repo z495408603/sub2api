@@ -32,6 +32,10 @@ func TestEasyPaySignedSuccessRequiresProviderSettlement(t *testing.T) {
 		{"upstream query unavailable", `{"code":1,"out_trade_no":"ORDER","status":1,"money":"80.0000","trade_no":"gateway-trade"}`, "gateway-trade", "query failed", 500, 1, false},
 		{"missing callback transaction", `{"code":1,"out_trade_no":"ORDER","status":1,"money":"80.0000","trade_no":"gateway-trade"}`, "", "missing callback trade_no", 200, 0, false},
 		{"paid order", `{"code":1,"out_trade_no":"ORDER","status":1,"money":"80.0000","trade_no":"gateway-trade"}`, "gateway-trade", "", 200, 1, true},
+		{"paid order with string status", `{"code":1,"out_trade_no":"ORDER","status":"1","money":"80.0000","trade_no":"gateway-trade"}`, "gateway-trade", "", 200, 1, true},
+		{"paid order with nested data string status", `{"code":"1","data":{"out_trade_no":"ORDER","status":"1","money":80,"trade_no":"gateway-trade"}}`, "gateway-trade", "", 200, 1, true},
+		{"unpaid order with string status", `{"code":1,"out_trade_no":"ORDER","status":"0","money":"80.0000","trade_no":"gateway-trade"}`, "gateway-trade", "not paid", 200, 1, false},
+		{"invalid string status fails closed", `{"code":1,"out_trade_no":"ORDER","status":"paid","money":"80.0000","trade_no":"gateway-trade"}`, "gateway-trade", "query failed", 200, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -41,13 +45,13 @@ func TestEasyPaySignedSuccessRequiresProviderSettlement(t *testing.T) {
 			queries := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				queries++
-				require.Equal(t, http.MethodPost, r.Method)
+				require.Equal(t, http.MethodGet, r.Method)
 				require.Equal(t, "/api.php", r.URL.Path)
 				require.NoError(t, r.ParseForm())
-				require.Equal(t, "order", r.PostForm.Get("act"))
-				require.Equal(t, "fixture-merchant", r.PostForm.Get("pid"))
-				require.Equal(t, "fixture-only-secret", r.PostForm.Get("key"))
-				require.Equal(t, order.OutTradeNo, r.PostForm.Get("out_trade_no"))
+				require.Equal(t, "order", r.URL.Query().Get("act"))
+				require.Equal(t, "fixture-merchant", r.URL.Query().Get("pid"))
+				require.Equal(t, "fixture-only-secret", r.URL.Query().Get("key"))
+				require.Equal(t, order.OutTradeNo, r.URL.Query().Get("out_trade_no"))
 				w.WriteHeader(tc.httpStatus)
 				_, _ = fmt.Fprint(w, strings.ReplaceAll(tc.queryBody, "ORDER", order.OutTradeNo))
 			}))
@@ -124,10 +128,11 @@ func TestEasyPaySignedSuccessRequiresProviderSettlement(t *testing.T) {
 				signed.Set("return_url", strings.SplitN(signed.Get("return_url"), marker, 2)[0])
 				signed.Set("trade_no", fakeTradeNo)
 				signed.Set("trade_status", "TRADE_SUCCESS")
-				// Upstream #7881: the provider now rejects any parameter outside the async
-				// notify set, so the replayed checkout signature dies before the service layer.
+				// Upstream #7881: the provider rejects the checkout-only carrier
+				// parameters, so the replayed checkout signature dies before the
+				// service layer.
 				_, createErr = checkoutProvider.VerifyNotification(ctx, signed.Encode(), nil)
-				require.ErrorContains(t, createErr, "unexpected notify param")
+				require.ErrorContains(t, createErr, "order-creation-only notify parameter")
 			}
 			err = svc.HandlePaymentNotification(ctx, notification, payment.TypeEasyPay)
 			require.Equal(t, tc.wantQueries, queries)

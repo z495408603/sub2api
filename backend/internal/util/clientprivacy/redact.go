@@ -37,7 +37,14 @@ var (
 )
 
 // Text sanitizes free-form error text without altering safe text or whitespace.
+// Every URL is redacted except official public vendor links (publicurl.go).
 func Text(input string) string {
+	return redactText(input, true)
+}
+
+// redactText is Text with the public-link exemption switchable: false redacts
+// every URL.
+func redactText(input string, keepPublicURLs bool) string {
 	if len(input) > maxInputBytes {
 		return redacted
 	}
@@ -48,8 +55,11 @@ func Text(input string) string {
 	if !ok {
 		return redacted
 	}
+	// Input that already carries placeholder runes could forge a kept link, so
+	// it gets the strict path.
+	keeper := urlKeeper{enabled: keepPublicURLs && !hasURLPlaceholder(decoded)}
 	out := privateKeyPattern.ReplaceAllString(decoded, redacted)
-	out = urlPattern.ReplaceAllString(out, redacted)
+	out = urlPattern.ReplaceAllStringFunc(out, keeper.replace)
 	out = credentialPattern.ReplaceAllString(out, redacted)
 	out = credentialContextPattern.ReplaceAllString(out, `${1}`+redacted)
 	out = accountContextPattern.ReplaceAllString(out, redacted)
@@ -79,6 +89,7 @@ func Text(input string) string {
 		return redacted
 	})
 	out = assignmentPattern.ReplaceAllString(out, `${1}`+redacted)
+	out = keeper.restore(out)
 	if out == decoded {
 		return input
 	}
@@ -111,6 +122,15 @@ func safeProtocolPath(value string) bool {
 		"response.output_text.delta", "response.function_call_arguments.delta", "response.error.message",
 		"error.message", "error.type", "error.code", "message.start", "message.stop",
 		"io.EOF", "net.Error", "url.Error", "http.Client", "context.Canceled", "context.DeadlineExceeded",
+		// Anthropic Messages 官方的参数路径与错误字段：这些是公开 API 文档里
+		// 的字段名，暴露给客户端不构成上游诊断泄漏，但被误判成域名后客户端
+		// 完全看不懂报错（曾把 thinking.type.enabled 打码成 [redacted]）。
+		"thinking.type.enabled", "thinking.type.adaptive", "thinking.type.disabled", "thinking.type",
+		"thinking.budget_tokens", "output_config.effort", "output_config.format",
+		"temperature", "max_tokens", "top_p", "top_k", "stop_sequences",
+		"tool_choice.type", "tool_choice.name", "content.type",
+		"messages.content", "messages.role", "system.content", "metadata.user_id",
+		"error.request_id", "error.docs",
 	} {
 		if value == known {
 			return true
@@ -205,12 +225,18 @@ func privateField(key string) bool {
 // cannot survive in the original bytes returned by the unchanged fast path.
 // Malformed JSON is treated as free-form diagnostic text.
 func JSON(input []byte) []byte {
+	return JSONWithStatus(input, 0)
+}
+
+// JSONWithStatus also supplies the HTTP status for relay-owned error types.
+// A stream without an error HTTP status uses the neutral upstream_error type.
+func JSONWithStatus(input []byte, status int) []byte {
 	if len(input) > maxInputBytes {
 		return []byte(fallbackJSON)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(input))
 	decoder.UseNumber()
-	value, changed, err := readJSONValue(decoder, 0)
+	value, changed, err := readJSONValue(decoder, 0, status)
 	if err != nil {
 		// JSON-valid but excessively nested diagnostics fail closed.
 		trimmed := bytes.TrimSpace(input)
@@ -232,7 +258,7 @@ func JSON(input []byte) []byte {
 	return result
 }
 
-func readJSONValue(decoder *json.Decoder, depth int) (any, bool, error) {
+func readJSONValue(decoder *json.Decoder, depth, status int) (any, bool, error) {
 	if depth > maxDepth {
 		return nil, true, errTooDeep
 	}
@@ -258,9 +284,19 @@ func readJSONValue(decoder *json.Decoder, depth int) (any, bool, error) {
 				if !ok {
 					return nil, changed, errInvalidJSON
 				}
-				item, itemChanged, err := readJSONValue(decoder, depth+1)
+				item, itemChanged, err := readJSONValue(decoder, depth+1, status)
 				if err != nil {
 					return nil, changed, err
+				}
+				if text, ok := item.(string); ok {
+					safe := text
+					switch key {
+					case "type":
+						safe = ErrorType(status, text)
+					case "message":
+						safe = ErrorMessage(text)
+					}
+					item, itemChanged = safe, itemChanged || safe != text
 				}
 				if privateField(key) {
 					item, itemChanged = redacted, true
@@ -278,7 +314,7 @@ func readJSONValue(decoder *json.Decoder, depth int) (any, bool, error) {
 			result := make([]any, 0)
 			changed := false
 			for decoder.More() {
-				item, itemChanged, err := readJSONValue(decoder, depth+1)
+				item, itemChanged, err := readJSONValue(decoder, depth+1, status)
 				if err != nil {
 					return nil, changed, err
 				}
@@ -307,17 +343,22 @@ const errInvalidJSON parseError = "invalid error JSON payload"
 // SSE sanitizes only error events in a mixed stream. Successful content,
 // including generated URLs and search results, remains byte-for-byte intact.
 func SSE(input string) string {
-	return sanitizeSSE(input, false)
+	return sanitizeSSE(input, false, 0)
 }
 
 // ErrorSSE sanitizes an already identified error stream/event. Callers handling
 // an HTTP non-2xx body or a protocol-confirmed error may use this variant when
 // its payload does not itself contain a named error event.
 func ErrorSSE(input string) string {
-	return sanitizeSSE(input, true)
+	return ErrorSSEWithStatus(input, 0)
 }
 
-func sanitizeSSE(input string, knownError bool) string {
+// ErrorSSEWithStatus supplies the HTTP status of an identified error stream.
+func ErrorSSEWithStatus(input string, status int) string {
+	return sanitizeSSE(input, true, status)
+}
+
+func sanitizeSSE(input string, knownError bool, status int) string {
 	if len(input) > maxInputBytes && knownError {
 		return "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"upstream_error\",\"message\":\"Upstream error details redacted\"}}\n\n"
 	}
@@ -326,17 +367,17 @@ func sanitizeSSE(input string, knownError bool) string {
 	for _, line := range strings.SplitAfter(input, "\n") {
 		event = append(event, line)
 		if strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r") == "" && line != "" {
-			_, _ = output.WriteString(sanitizeEvent(event, knownError))
+			_, _ = output.WriteString(sanitizeEvent(event, knownError, status))
 			event = event[:0]
 		}
 	}
 	if len(event) > 0 {
-		_, _ = output.WriteString(sanitizeEvent(event, knownError))
+		_, _ = output.WriteString(sanitizeEvent(event, knownError, status))
 	}
 	return output.String()
 }
 
-func sanitizeEvent(lines []string, knownError bool) string {
+func sanitizeEvent(lines []string, knownError bool, status int) string {
 	var data []string
 	for _, line := range lines {
 		content := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
@@ -370,14 +411,14 @@ func sanitizeEvent(lines []string, knownError bool) string {
 	if len(data) == 0 {
 		joined := strings.Join(lines, "")
 		trimmed := strings.TrimSpace(joined)
-		safe := string(JSON([]byte(trimmed)))
+		safe := string(JSONWithStatus([]byte(trimmed), status))
 		if safe != trimmed {
 			return strings.Replace(joined, trimmed, safe, 1)
 		}
 		return joined
 	}
 	originalData := strings.Join(data, "\n")
-	safeData := string(JSON([]byte(originalData)))
+	safeData := string(JSONWithStatus([]byte(originalData), status))
 	var output strings.Builder
 	wroteData := false
 	for _, line := range lines {

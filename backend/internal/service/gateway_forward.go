@@ -43,6 +43,24 @@ func (s *GatewayService) shouldRetryUpstreamError(account *Account, statusCode i
 	return !account.ShouldHandleErrorCode(statusCode)
 }
 
+// shouldRetryUpstreamErrorForResponse is the body-aware form of
+// shouldRetryUpstreamError. A supplier sub2api instance that exhausted its
+// request-body memory budget rejects on capacity, so replaying the same
+// account only deepens the deficit even when the status code is in the
+// account's configured retry set.
+func (s *GatewayService) shouldRetryUpstreamErrorForResponse(account *Account, resp *http.Response) bool {
+	if resp == nil || !s.shouldRetryUpstreamError(account, resp.StatusCode) {
+		return false
+	}
+	if resp.Body == nil {
+		return true
+	}
+	body, _ := s.readUpstreamErrorBody(resp)
+	_ = resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return !IsUpstreamRequestBodyBudgetExhausted(body)
+}
+
 // shouldFailoverUpstreamError is the status-only wrapper used by tests and
 // callers that have not yet read the body. 400/404/422 stay false without a body.
 func (s *GatewayService) shouldFailoverUpstreamError(statusCode int) bool {
@@ -112,23 +130,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	if account != nil && account.IsAnthropicAPIKeyPassthroughEnabled() {
-		passthroughBody := parsed.Body.Bytes()
-		passthroughModel := parsed.Model
-		if passthroughModel != "" {
-			if mappedModel := account.GetMappedModel(passthroughModel); mappedModel != passthroughModel {
-				passthroughBody = s.replaceModelInBody(passthroughBody, mappedModel)
-				logger.LegacyPrintf("service.gateway", "Passthrough model mapping: %s -> %s (account: %s)", parsed.Model, mappedModel, account.Name)
-				passthroughModel = mappedModel
-			}
-		}
-		return s.forwardAnthropicAPIKeyPassthroughWithInput(ctx, c, account, anthropicPassthroughForwardInput{
-			Body:          passthroughBody,
-			Parsed:        parsed,
-			RequestModel:  passthroughModel,
-			OriginalModel: parsed.Model,
-			RequestStream: parsed.Stream,
-			StartTime:     startTime,
-		})
+		return s.forwardAnthropicAPIKeyPassthroughFromParsed(ctx, c, account, parsed, startTime)
 	}
 
 	if account != nil && account.IsBedrock() {
@@ -157,7 +159,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		body = parsed.Body.Bytes()
 		return nil
 	}
-	reqModel := parsed.Model
+	reqModel := strings.Clone(parsed.Model)
 	reqStream := parsed.Stream
 	originalModel := reqModel
 
@@ -330,8 +332,13 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 	// Claude 5.x（opus/sonnet 5.5+、fable-5 全系）已不接受 thinking.type="enabled"，
 	// 客户端仍按老协议发 enabled 时上游直接 400。模型名此处已映射为出站值。
-	if err := replaceBody(sanitizeAnthropicThinkingForModel(body, reqModel)); err != nil {
-		return nil, err
+	//
+	// 「请求整流器 → Anthropic thinking 改写」默认关闭：关闭时整段跳过，不改 body、
+	// 也不重建 parsed ranges，thinking 参数一个字节都不动，与上游直连一致。
+	if s.settingService.IsAnthropicThinkingRewriteEnabled(ctx) {
+		if err := replaceBody(sanitizeAnthropicThinkingForModel(body, reqModel)); err != nil {
+			return nil, err
+		}
 	}
 
 	// 获取凭证
@@ -419,6 +426,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 		// 发送请求
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
+		releaseUpstreamRequestPayload(upstreamReq, resp)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -496,6 +504,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(upstream.attempt(), c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 					if buildErr == nil {
 						retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
+						releaseUpstreamRequestPayload(retryReq, retryResp)
 						if retryErr == nil {
 							if retryResp.StatusCode < 400 {
 								// 重试请求被上游接受后同步 ParsedRequest，保证 usage/日志看到真实请求体。
@@ -537,6 +546,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 									retryReq2, retryWireBody2, buildErr2 := s.buildUpstreamRequest(upstream.attempt(), c, account, filteredBody2, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 									if buildErr2 == nil {
 										retryResp2, retryErr2 := s.httpUpstream.DoWithTLS(retryReq2, proxyURL, account.ID, account.Concurrency, tlsProfile)
+										releaseUpstreamRequestPayload(retryReq2, retryResp2)
 										if retryErr2 == nil {
 											if retryResp2.StatusCode < 400 {
 												// 二阶段工具块降级成功时也必须更新当前 body。
@@ -623,6 +633,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 						budgetRetryReq, budgetWireBody, buildErr := s.buildUpstreamRequest(upstream.attempt(), c, account, rectifiedBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 						if buildErr == nil {
 							budgetRetryResp, retryErr := s.httpUpstream.DoWithTLS(budgetRetryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
+							releaseUpstreamRequestPayload(budgetRetryReq, budgetRetryResp)
 							if retryErr == nil {
 								if budgetRetryResp.StatusCode < 400 {
 									// budget 修正请求成功后，ParsedRequest 也要描述被接受的修正版。
@@ -650,7 +661,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 
 		// 检查是否需要通用重试（排除400，因为400已经在上面特殊处理过了）
-		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
+		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamErrorForResponse(account, resp) {
 			if resp.StatusCode == http.StatusNotFound {
 				respBody, _ := s.readUpstreamErrorBody(resp)
 				_ = resp.Body.Close()
@@ -713,6 +724,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				logger.LegacyPrintf("service.gateway", "[DEBUG]   %s: %v", k, v)
 			}
 		}
+		upstreamReq = nil
 		break
 	}
 	if resp == nil || resp.Body == nil {
@@ -725,7 +737,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
-		if s.shouldRetryUpstreamError(account, resp.StatusCode) {
+		if s.shouldRetryUpstreamErrorForResponse(account, resp) {
 			if s.shouldFailoverUpstreamResponse(resp.StatusCode, resp.Header, respBody) {
 				logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (retry exhausted, failover): Account=%d(%s) Status=%d RequestID=%s Body=%s",
 					account.ID, account.Name, resp.StatusCode, resp.Header.Get("x-request-id"), truncateString(string(respBody), 1000))
@@ -751,6 +763,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				return nil, &UpstreamFailoverError{
 					StatusCode:             resp.StatusCode,
 					ResponseBody:           respBody,
+					ResponseHeaders:        resp.Header.Clone(),
 					RetryableOnSameAccount: PoolModeSameAccountRetry(account, resp.StatusCode, resp.Header, respBody),
 				}
 			}
@@ -785,6 +798,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
+				ResponseHeaders:        resp.Header.Clone(),
 				RetryableOnSameAccount: PoolModeSameAccountRetry(account, resp.StatusCode, resp.Header, respBody),
 			}
 		}
@@ -799,6 +813,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			return nil, err
 		}
 	}
+	lastWireBody = nil
 
 	// 触发上游接受回调（提前释放串行锁，不等流完成）
 	if parsed.OnUpstreamAccepted != nil {
@@ -808,9 +823,24 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
+	var nonBillableUpstreamError bool
 	if reqStream {
 		writerSizeBeforeStream := c.Writer.Size()
+		var estimatedInputTokens int
+		var hasEstimatedInputTokens bool
+		var popRelease func()
+		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+			if !IsStreamInputUsageObserved(ctx, c) && len(body) > 0 {
+				estimatedInputTokens = estimateRequestInputTokens(body)
+				hasEstimatedInputTokens = true
+			}
+			body = nil
+			lastWireBody = nil
+			replaceBody = nil
+			parsed.ReleaseBody()
+		})
 		streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, reqModel, shouldMimicClaudeCode)
+		popRelease()
 		if err != nil {
 			var sseErr *sseStreamErrorEventError
 			if errors.As(err, &sseErr) {
@@ -868,7 +898,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			// 流中断（缺失 terminal 事件、读错误、数据间隔超时、客户端断开等）时保留已观测到的
 			// usage 与错误一起返回，handler 在错误处理完成后照常提交 usage 记录。
 			// 上游没有 usage 上报的部分按已产出内容和请求体估算。
-			applyIncompleteAnthropicStreamUsage(account, streamResult, body, originalModel, resp.Header.Get("x-request-id"), err)
+			applyIncompleteAnthropicStreamUsageWithEstimate(account, streamResult, body, estimatedInputTokens, hasEstimatedInputTokens, originalModel, resp.Header.Get("x-request-id"), err)
 			if partial := partialStreamUsageResult(c, resp, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
 				return partial, err
 			}
@@ -877,8 +907,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
+		nonBillableUpstreamError = streamResult.nonBillableUpstreamError
 	} else {
-		usage, err = s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
+		nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
 		if err != nil {
 			// 上游已受理，客户端在最终 JSON 读完前离开：没有 usage 可读，输入按估算计费。
 			if upstream.departedClient(err) {
@@ -886,10 +917,16 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			}
 			return nil, err
 		}
+		usage = nonStreamResult.ClaudeUsage
+		nonBillableUpstreamError = nonStreamResult.nonBillableUpstreamError
+	}
+	if reqStream && !clientDisconnect {
+		s.rateLimitService.observeModelTransientSuccess(ctx, c, account, reqModel)
 	}
 
 	return &ForwardResult{
 		RequestID:                     resp.Header.Get("x-request-id"),
+		ResponseMsgID:                 observedUpstreamResponseMessageID(c),
 		UpstreamHeaders:               resp.Header,
 		Usage:                         *usage,
 		Model:                         originalModel, // 使用原始模型用于计费和日志
@@ -901,7 +938,35 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
 		ClientDisconnect:              clientDisconnect,
+		NonBillableUpstreamError:      nonBillableUpstreamError,
+		SearchCount:                   usage.WebSearchRequests,
 	}, nil
+}
+
+func (s *GatewayService) forwardAnthropicAPIKeyPassthroughFromParsed(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	parsed *ParsedRequest,
+	startTime time.Time,
+) (*ForwardResult, error) {
+	passthroughBody := parsed.Body.Bytes()
+	passthroughModel := parsed.Model
+	if passthroughModel != "" {
+		if mappedModel := account.GetMappedModel(passthroughModel); mappedModel != passthroughModel {
+			passthroughBody = s.replaceModelInBody(passthroughBody, mappedModel)
+			logger.LegacyPrintf("service.gateway", "Passthrough model mapping: %s -> %s (account: %s)", parsed.Model, mappedModel, account.Name)
+			passthroughModel = mappedModel
+		}
+	}
+	return s.forwardAnthropicAPIKeyPassthroughWithInput(ctx, c, account, anthropicPassthroughForwardInput{
+		Body:          passthroughBody,
+		Parsed:        parsed,
+		RequestModel:  passthroughModel,
+		OriginalModel: parsed.Model,
+		RequestStream: parsed.Stream,
+		StartTime:     startTime,
+	})
 }
 
 func anthropicSpeedModel(parsed *ParsedRequest, result *ForwardResult) string {

@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -85,4 +86,56 @@ func TestEmailOAuthAuto_SnapshotsPlatformQuotaDefaults(t *testing.T) {
 	require.NotNil(t, geminiRecord, "expected gemini platform record")
 	require.NotNil(t, geminiRecord.MonthlyLimitUSD)
 	require.InDelta(t, 100.0, *geminiRecord.MonthlyLimitUSD, 0.0001)
+}
+
+// 第三方登录（OAuth/passkey）不得绕过已启用账号的登录二次验证：
+// 该判定必须与密码登录同口径（覆盖 TOTP / Passkey / 双因子），且功能总开关关闭/账号未开 2FA 时不能误伤正常登录。
+func TestLoginRequiresTOTPSharedAcrossLoginEntrypoints(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("totp开且账号已启用：必须挑战", func(t *testing.T) {
+		svc := newEmailOAuthAutoAuthService(
+			&userRepoStub{nextID: 1},
+			map[string]string{SettingKeyTotpEnabled: "true"},
+			nil,
+		)
+		factors, err := svc.loginRequiredFactors(ctx, &User{ID: 7, TotpEnabled: true})
+		require.NoError(t, err)
+		require.Equal(t, []Factor{FactorTOTP}, factors)
+	})
+
+	t.Run("账号未启用TOTP：不误伤", func(t *testing.T) {
+		svc := newEmailOAuthAutoAuthService(
+			&userRepoStub{nextID: 1},
+			map[string]string{SettingKeyTotpEnabled: "true"},
+			nil,
+		)
+		factors, err := svc.loginRequiredFactors(ctx, &User{ID: 7, TotpEnabled: false})
+		require.NoError(t, err)
+		require.Empty(t, factors)
+	})
+
+	t.Run("功能总开关关闭：不误伤", func(t *testing.T) {
+		svc := newEmailOAuthAutoAuthService(
+			&userRepoStub{nextID: 1},
+			map[string]string{SettingKeyTotpEnabled: "false"},
+			nil,
+		)
+		factors, err := svc.loginRequiredFactors(ctx, &User{ID: 7, TotpEnabled: true})
+		require.NoError(t, err)
+		require.Empty(t, factors)
+	})
+
+	t.Run("nil用户：fail-closed 返回错误", func(t *testing.T) {
+		svc := newEmailOAuthAutoAuthService(&userRepoStub{nextID: 1}, map[string]string{SettingKeyTotpEnabled: "true"}, nil)
+		factors, err := svc.loginRequiredFactors(ctx, nil)
+		require.ErrorIs(t, err, ErrTwoFactorPolicyUnavailable)
+		require.Empty(t, factors)
+	})
+
+	t.Run("设置读取失败：fail-closed 仍要求挑战", func(t *testing.T) {
+		repo := &settingRepoStub{values: map[string]string{}, err: errors.New("settings db down")}
+		svc := NewSettingService(repo, &config.Config{})
+		require.True(t, svc.LoginRequiresTOTP(ctx, &User{ID: 7, TotpEnabled: true}))
+	})
 }

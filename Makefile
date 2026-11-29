@@ -40,6 +40,8 @@ FRONTEND_CRITICAL_VITEST := \
 	src/views/user/__tests__/PaymentResultView.spec.ts \
 	src/views/user/__tests__/ChannelStatusView.mode.spec.ts \
 	src/views/user/__tests__/KeysView.spec.ts \
+	src/components/keys/__tests__/IpWhitelistAssist.spec.ts \
+	src/utils/__tests__/ipWhitelist.spec.ts \
 	src/views/user/__tests__/UsageView.spec.ts \
 	src/components/layout/__tests__/ConsoleSignal.spec.ts \
 	src/components/layout/__tests__/ConsoleAtmosphere.spec.ts \
@@ -53,6 +55,9 @@ FRONTEND_CRITICAL_VITEST := \
 	src/components/admin/account/__tests__/AccountTableFilters.spec.ts \
 	src/components/admin/account/__tests__/AccountBulkActionsBar.spec.ts \
 	src/components/user/dashboard/__tests__/signal-dashboard.spec.ts \
+	src/components/user/dashboard/__tests__/UserDashboardQuickActions.spec.ts \
+	src/components/dashboard/__tests__/DashboardQuickLinks.spec.ts \
+	src/router/__tests__/simpleMode.spec.ts \
 	src/components/charts/__tests__/TokenUsageTrend.spec.ts \
 	src/components/charts/__tests__/ModelDistributionChart.spec.ts \
 	src/components/charts/__tests__/GroupDistributionChart.spec.ts \
@@ -68,6 +73,8 @@ FRONTEND_CRITICAL_VITEST := \
 	src/components/admin/channel/__tests__/ModelTagInput.keyboard.spec.ts \
 	src/components/admin/payment/__tests__/AdminRefundDialog.balance.spec.ts \
 	src/components/admin/user/__tests__/UserPlatformQuotaModal.spec.ts \
+	src/components/admin/user/__tests__/UserReset2FAModal.spec.ts \
+	src/components/admin/user/__tests__/UserReset2FAModal.confirmGate.spec.ts \
 	src/components/user/profile/__tests__/Totp.errors.spec.ts \
 	src/components/user/profile/__tests__/TotpDisableDialog.required.spec.ts \
 	src/components/user/profile/__tests__/ProfileTotpCard.spec.ts \
@@ -81,6 +88,9 @@ FRONTEND_CRITICAL_VITEST := \
 	src/components/common/__tests__/TotpCodeInput.spec.ts \
 	src/components/auth/__tests__/TotpLoginModal.spec.ts \
 	src/components/auth/__tests__/TotpStepUpDialog.spec.ts \
+	src/components/auth/__tests__/TotpStepUpDialog.dualFactor.spec.ts \
+	src/views/admin/__tests__/RedeemView.stepUp.spec.ts \
+	src/views/admin/__tests__/RedeemView.onceOnly.spec.ts \
 	src/components/user/profile/__tests__/ProfileBarkCard.spec.ts \
 	src/components/crypto/__tests__/CryptoWalletSecurityPanel.spec.ts \
 	src/components/crypto/__tests__/CryptoGasWalletPanel.spec.ts \
@@ -96,6 +106,10 @@ FRONTEND_CRITICAL_VITEST := \
 	src/components/account/__tests__/AccountUsageCell.spec.ts \
 	src/views/admin/__tests__/SettingsView.spec.ts \
 	src/views/admin/__tests__/UsageView.spec.ts \
+	src/api/__tests__/client.stepUp.spec.ts \
+	src/api/__tests__/admin.stepUpCoverage.spec.ts \
+	src/composables/__tests__/useStepUp.spec.ts \
+	src/utils/__tests__/stepUpApiError.spec.ts \
 	src/features/channel-monitor-v2/__tests__/designSystem.structure.spec.ts \
 	src/features/channel-monitor-v2/__tests__/monitorFormat.spec.ts \
 	src/features/channel-monitor-v2/__tests__/monitorZoom.spec.ts

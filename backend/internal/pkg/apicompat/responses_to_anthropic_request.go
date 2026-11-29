@@ -6,11 +6,27 @@ import (
 	"strings"
 )
 
-// ResponsesToAnthropicOptions gates provider-specific reasoning replay.
+// ResponsesToAnthropicOptions gates provider-specific conversion behavior.
 // Callers must set PreserveReasoningText only after resolving the concrete target
 // platform (for example DeepSeek), not from a client model alias.
+//
+// PassthroughReasoning stops the converter from synthesizing Anthropic
+// thinking/output_config fields out of reasoning.effort (the gateway must not
+// rewrite user parameters such as `reasoning.effort="none"` into something the
+// client never asked for). The raw `reasoning` object is forwarded only together
+// with PassthroughUnmappedFields; on its own the switch just means the effort has
+// no effect on the upstream, because `reasoning` is not an Anthropic Messages field
+// and a strict upstream rejects it with 400 "reasoning: Extra inputs are not permitted".
+//
+// PassthroughUnmappedFields forwards every top-level field the bridge does not map
+// (store, include, prompt_cache_key, metadata, ...) instead of only the Anthropic
+// allow-list. Only set it for transparent accounts (accounts.extra.anthropic_passthrough,
+// "only swap the auth"): a strict upstream answers 400 and the gateway never
+// retries or fails over a 400, so it must not be the global default.
 type ResponsesToAnthropicOptions struct {
-	PreserveReasoningText bool
+	PreserveReasoningText     bool
+	PassthroughReasoning      bool
+	PassthroughUnmappedFields bool
 }
 
 // ResponsesToAnthropicRequest converts a Responses API request into an
@@ -19,6 +35,28 @@ type ResponsesToAnthropicOptions struct {
 // by converting them to the native /v1/messages format before forwarding upstream.
 func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, error) {
 	return ResponsesToAnthropicRequestWithOptions(req, nil)
+}
+
+// ResponsesToAnthropicRequestWithPassthrough converts a Responses request and
+// also reports the unmapped top-level fields that Anthropic Messages itself
+// defines (allow-list, see anthropicPassthroughTopLevelKeys), so callers can
+// forward them verbatim after marshaling the Anthropic request. All other
+// unmapped fields are dropped. rawBody is the client Responses body used to
+// parse req; it is only read for passthrough, the conversion itself follows
+// ResponsesToAnthropicRequestWithOptions semantics.
+func ResponsesToAnthropicRequestWithPassthrough(
+	req *ResponsesRequest,
+	rawBody []byte,
+	opts *ResponsesToAnthropicOptions,
+) (*AnthropicRequest, map[string]json.RawMessage, error) {
+	converted, err := ResponsesToAnthropicRequestWithOptions(req, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	if opts != nil && opts.PassthroughUnmappedFields {
+		return converted, collectResponsesPassthroughFields(rawBody, opts.PassthroughReasoning, true), nil
+	}
+	return converted, ResponsesUnsupportedPassthroughFields(rawBody), nil
 }
 
 // ResponsesToAnthropicRequestWithOptions is ResponsesToAnthropicRequest with
@@ -66,8 +104,9 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts *Respons
 		out.ToolChoice = tc
 	}
 
-	// reasoning.effort → output_config.effort + thinking
-	if req.Reasoning != nil && req.Reasoning.Effort != "" {
+	// reasoning.effort → output_config.effort + thinking。透传模式下不合成任何
+	// thinking/output_config：用户参数必须原样到达上游，不在网关层被改写。
+	if (opts == nil || !opts.PassthroughReasoning) && req.Reasoning != nil && req.Reasoning.Effort != "" {
 		effort := mapResponsesEffortToAnthropic(req.Reasoning.Effort)
 		switch effort {
 		case "none", "off", "disabled":

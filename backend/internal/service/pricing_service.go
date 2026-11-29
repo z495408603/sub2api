@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -168,6 +170,14 @@ var (
 		CacheReadInputTokenCost: 0.1e-6,
 		LiteLLMProvider:         "anthropic", Mode: "chat", SupportsPromptCaching: true,
 	}
+	// Claude Fable 5.2 / Mythos 5.2: $8/$40 per MTok, cache write $10 (5m) / $16 (1h),
+	// cache read $0.2. Must be intercepted before the fable-5 family match.
+	claude52FallbackPricing = &LiteLLMModelPricing{
+		InputCostPerToken: 8e-6, OutputCostPerToken: 40e-6,
+		CacheCreationInputTokenCost: 10e-6, CacheCreationInputTokenCostAbove1hr: 16e-6,
+		CacheReadInputTokenCost: 0.2e-6,
+		LiteLLMProvider:         "anthropic", Mode: "chat", SupportsPromptCaching: true,
+	}
 	openAIGPT56SolFallbackPricing = &LiteLLMModelPricing{
 		InputCostPerToken:                   5e-06,
 		InputCostPerTokenPriority:           1e-05,
@@ -293,17 +303,29 @@ type LiteLLMRawEntry struct {
 	CacheReadInputImageTokenCost        *float64 `json:"cache_read_input_image_token_cost"`
 }
 
+const maxLoggedOpenAIImageFallbacks = 512
+
+type openAIImageFallbackLogKey struct {
+	model     string
+	candidate string
+}
+
 // PricingService 动态价格服务
 type PricingService struct {
-	cfg          *config.Config
-	remoteClient PricingRemoteClient
-	mu           sync.RWMutex
-	pricingData  map[string]*LiteLLMModelPricing
-	lastUpdated  time.Time
-	localHash    string
+	cfg                    *config.Config
+	remoteClient           PricingRemoteClient
+	mu                     sync.RWMutex
+	pricingData            map[string]*LiteLLMModelPricing
+	baseNameIndex          map[string]*LiteLLMModelPricing
+	baseNameIndexSourceLen int
+	lastUpdated            time.Time
+	localHash              string
 	// fallback/override 文件在最近一次成功重建时的内容指纹，定时器据此判断是否
 	// 需要从本地目录缓存重建叠加层。
 	customFilesHash string
+	// 按 (model, candidate) 去重 OpenAI image fallback 调试日志，避免高频刷屏。
+	imageFallbackLogged      sync.Map
+	imageFallbackLoggedCount atomic.Int32
 
 	// 停止信号
 	stopCh chan struct{}
@@ -604,10 +626,15 @@ func (s *PricingService) reloadCustomPricingLayers() error {
 		}
 	}
 
+	baseNameIndex := s.buildBaseNameIndex(data)
+
 	s.mu.Lock()
 	warnDroppedLongContextLadders(s.pricingData, data)
 	s.pricingData = data
+	s.baseNameIndex = baseNameIndex
+	s.baseNameIndexSourceLen = len(data)
 	s.customFilesHash = fingerprint
+	s.resetImageFallbackLogCache()
 	s.mu.Unlock()
 
 	logger.LegacyPrintf("service.pricing", "[Pricing] Custom pricing files changed, reloaded %d models from %s", len(data), pricingFile)
@@ -670,13 +697,18 @@ func (s *PricingService) downloadPricingData() error {
 		logger.LegacyPrintf("service.pricing", "[Pricing] Failed to save hash: %v", err)
 	}
 
+	baseNameIndex := s.buildBaseNameIndex(data)
+
 	// 更新内存数据
 	s.mu.Lock()
 	warnDroppedLongContextLadders(s.pricingData, data)
 	s.pricingData = data
+	s.baseNameIndex = baseNameIndex
+	s.baseNameIndexSourceLen = len(data)
 	s.lastUpdated = time.Now()
 	s.localHash = syncHash
 	s.customFilesHash = customFilesHash
+	s.resetImageFallbackLogCache()
 	s.mu.Unlock()
 
 	logger.LegacyPrintf("service.pricing", "[Pricing] Downloaded %d models successfully", len(data))
@@ -1111,11 +1143,16 @@ func (s *PricingService) loadPricingData(filePath string) error {
 	hash := sha256.Sum256(data)
 	hashStr := hex.EncodeToString(hash[:])
 
+	baseNameIndex := s.buildBaseNameIndex(pricingData)
+
 	s.mu.Lock()
 	warnDroppedLongContextLadders(s.pricingData, pricingData)
 	s.pricingData = pricingData
+	s.baseNameIndex = baseNameIndex
+	s.baseNameIndexSourceLen = len(pricingData)
 	s.localHash = hashStr
 	s.customFilesHash = customFilesHash
+	s.resetImageFallbackLogCache()
 
 	info, _ := os.Stat(filePath)
 	if info != nil {
@@ -1133,11 +1170,20 @@ func (s *PricingService) mergeFallbackPricingData(data map[string]*LiteLLMModelP
 	if data == nil {
 		data = make(map[string]*LiteLLMModelPricing)
 	}
-	if s == nil || s.cfg == nil || strings.TrimSpace(s.cfg.Pricing.FallbackFile) == "" {
+	if s == nil || s.cfg == nil {
 		return data
 	}
-	fallbackBody, err := os.ReadFile(s.cfg.Pricing.FallbackFile)
+	fallbackPath := strings.TrimSpace(s.cfg.Pricing.FallbackFile)
+	if fallbackPath == "" {
+		return data
+	}
+	fallbackBody, err := os.ReadFile(fallbackPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && isDefaultPricingFallbackFile(fallbackPath) {
+			logger.With(zap.String("component", "service.pricing")).
+				Debug(fmt.Sprintf("[Pricing] Default fallback file not found, skipping merge: %v", err))
+			return data
+		}
 		logger.LegacyPrintf("service.pricing", "[Pricing] Fallback merge skipped: %v", err)
 		return data
 	}
@@ -1310,6 +1356,9 @@ func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []s
 	// 3. 尝试模糊匹配（去掉版本号后缀）
 	// claude-opus-4-5-20251101 -> claude-opus-4.5
 	baseName := s.extractBaseName(lookupCandidates[0])
+	if s.baseNameIndex != nil && s.baseNameIndexSourceLen == len(s.pricingData) {
+		return s.baseNameIndex[baseName]
+	}
 	for key, pricing := range s.pricingData {
 		keyBase := s.extractBaseName(strings.ToLower(key))
 		if keyBase == baseName {
@@ -1318,6 +1367,51 @@ func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []s
 	}
 
 	return nil
+}
+
+// buildBaseNameIndex precomputes a deterministic baseName -> pricing index when
+// pricing data is loaded so step 3 of lookupIdentifiedModelPricingLocked runs in
+// O(1) instead of scanning the entire pricing table on every cache/exact miss.
+// Tie-breaking prefers non-nil entries, then the canonical unversioned key
+// (keyLower == keyBase), then the lexicographically smallest lowercase key,
+// and finally the original key for case-only collisions.
+func (s *PricingService) buildBaseNameIndex(data map[string]*LiteLLMModelPricing) map[string]*LiteLLMModelPricing {
+	if len(data) == 0 {
+		return nil
+	}
+	type baseNameCandidate struct {
+		lower string
+		raw   string
+	}
+	index := make(map[string]*LiteLLMModelPricing, len(data))
+	chosenKey := make(map[string]baseNameCandidate, len(data))
+	for key, pricing := range data {
+		keyLower := strings.ToLower(key)
+		keyBase := s.extractBaseName(keyLower)
+		prev, exists := chosenKey[keyBase]
+		if !exists {
+			chosenKey[keyBase] = baseNameCandidate{lower: keyLower, raw: key}
+			index[keyBase] = pricing
+			continue
+		}
+		prevPricing := index[keyBase]
+		if (pricing == nil) != (prevPricing == nil) {
+			if pricing != nil {
+				chosenKey[keyBase] = baseNameCandidate{lower: keyLower, raw: key}
+				index[keyBase] = pricing
+			}
+			continue
+		}
+		prevExact := prev.lower == keyBase
+		currExact := keyLower == keyBase
+		better := (currExact && !prevExact) ||
+			(currExact == prevExact && (keyLower < prev.lower || (keyLower == prev.lower && key < prev.raw)))
+		if better {
+			chosenKey[keyBase] = baseNameCandidate{lower: keyLower, raw: key}
+			index[keyBase] = pricing
+		}
+	}
+	return index
 }
 
 // GetIdentifiedModelPricing 在价格表中确定性地识别模型，识别不到时返回 nil。
@@ -1358,11 +1452,22 @@ func (s *PricingService) buildModelLookupCandidates(modelLower string) []string 
 	normalized := normalizeModelNameForPricing(modelLower)
 
 	// A tier-specific entry should take precedence when the pricing catalog gains
-	// one later. Antigravity's Gemini Flash thinking tiers share the base rate,
+	// one later. Known Gemini thinking tiers share their base model's rate,
 	// so the normalized base remains the fallback after the exact aliases.
 	candidates := rawCandidates
-	if normalizeGeminiThinkingTierAlias(lastSegment(modelLower)) != lastSegment(modelLower) {
-		candidates = append(candidates, normalized)
+	modelID := lastSegment(modelLower)
+	if base := normalizeGeminiThinkingTierAlias(modelID); base != modelID {
+		namespace := strings.TrimSuffix(modelLower, modelID)
+		switch {
+		case namespace == "":
+			candidates = append(candidates, base)
+		case isGeminiModelResourceName(modelLower):
+			// Google resource URLs identify the public model without a provider alias.
+			candidates = []string{modelLower, modelID, base}
+		default:
+			// An explicit provider stays within its own price namespace.
+			candidates = []string{modelLower, namespace + base}
+		}
 	} else {
 		// Prefer canonical model names for all other aliases (including models/xxx).
 		candidates = append([]string{normalized}, candidates...)
@@ -1420,15 +1525,33 @@ func normalizeModelNameForPricing(model string) string {
 	return normalizeGeminiThinkingTierAlias(model)
 }
 
-// normalizeGeminiThinkingTierAlias maps Antigravity's Gemini Flash
-// thinking-tier model IDs to the public base model. The tier controls reasoning
-// behavior, not the published token rate, so this keeps -high/-low/-medium and
-// -tiered requests on the corresponding base model's price card.
+// normalizeGeminiThinkingTierAlias only strips known levels from the same
+// base model. Exact quotes retain priority over the base lookup.
+func isGeminiModelResourceName(model string) bool {
+	return strings.HasPrefix(model, "models/") ||
+		strings.HasPrefix(model, "publishers/google/models/") ||
+		(strings.HasPrefix(model, "projects/") && strings.Contains(model, "/publishers/google/models/"))
+}
+
 func normalizeGeminiThinkingTierAlias(model string) string {
-	for _, baseModel := range []string{"gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"} {
-		for _, tier := range []string{"-high", "-low", "-medium", "-tiered"} {
-			if model == baseModel+tier {
-				return baseModel
+	idx := strings.LastIndexByte(model, '-')
+	if idx < 0 {
+		return model
+	}
+	base, level := model[:idx], model[idx+1:]
+	switch base {
+	case "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash":
+		switch level {
+		case "high", "low", "medium", "tiered":
+			return base
+		}
+	case "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen":
+		switch level {
+		case "high", "low", "medium":
+			return base
+		case "sonar", "xhigh":
+			if base == "gemini-4-hydrogen" {
+				return base
 			}
 		}
 	}
@@ -1480,6 +1603,12 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 	// 系列会被 "4-5" 捕获，按 claude-sonnet-4-5（$3/$15）计费——50% 超收。
 	if claude.IsSonnet55(model) {
 		return claudeSonnet55FallbackPricing
+	}
+
+	// Fable/Mythos 5.2 精确拦截：前缀 "claude-fable-5"/"claude-mythos-5" 会把
+	// 5.2 归入 5.0/5.1 系列，按 $10/$50 计费（多收 25%）。
+	if claude.IsFable52(model) || claude.IsMythos52(model) {
+		return claude52FallbackPricing
 	}
 
 	// 按特异性降序排列：高版本号在前，避免 "claude-opus-4"（opus-4 系列）
@@ -1719,7 +1848,7 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 	if isOpenAIImageGenerationModel(model) {
 		for _, candidate := range []string{"gpt-image-2", "gpt-image-1.5", "gpt-image-1"} {
 			if pricing, ok := s.pricingData[candidate]; ok {
-				logger.LegacyPrintf("service.pricing", "[Pricing] OpenAI image fallback matched %s -> %s", model, candidate)
+				s.logOpenAIImageFallbackOnce(model, candidate)
 				return pricing
 			}
 		}
@@ -1734,6 +1863,39 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 	}
 
 	return nil
+}
+
+func isDefaultPricingFallbackFile(path string) bool {
+	cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(path)))
+	defaultCleaned := filepath.ToSlash(filepath.Clean(config.DefaultPricingFallbackFile))
+	return cleaned == defaultCleaned
+}
+
+func (s *PricingService) logOpenAIImageFallbackOnce(model, candidate string) {
+	key := openAIImageFallbackLogKey{model: model, candidate: candidate}
+	if _, loaded := s.imageFallbackLogged.Load(key); loaded {
+		return
+	}
+	for {
+		cur := s.imageFallbackLoggedCount.Load()
+		if cur >= maxLoggedOpenAIImageFallbacks {
+			return
+		}
+		if s.imageFallbackLoggedCount.CompareAndSwap(cur, cur+1) {
+			break
+		}
+	}
+	if _, loaded := s.imageFallbackLogged.LoadOrStore(key, struct{}{}); loaded {
+		s.imageFallbackLoggedCount.Add(-1)
+		return
+	}
+	logger.With(zap.String("component", "service.pricing")).
+		Debug(fmt.Sprintf("[Pricing] OpenAI image fallback matched %s -> %s", model, candidate))
+}
+
+func (s *PricingService) resetImageFallbackLogCache() {
+	s.imageFallbackLogged.Clear()
+	s.imageFallbackLoggedCount.Store(0)
 }
 
 // generateOpenAIModelVariants 生成 OpenAI 模型的回退变体列表

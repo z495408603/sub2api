@@ -2,16 +2,19 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/handler/quotaview"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -38,6 +41,10 @@ type UserHandler struct {
 	totpService           *service.TotpService                // 角色提升为管理员的 step-up 门控
 	userService           *service.UserService
 	settingService        *service.SettingService // step-up 功能开关
+	// admin2FAReset 是破玻璃重置 2FA 的装配点。用 SetAdmin2FAResetService 注入，
+	// 不塞构造函数参数：这是低频管理功能，不该让所有 NewUserHandler 调用方
+	// （含大量测试）都跟着改签名。
+	admin2FAReset *service.Admin2FAResetService
 }
 
 // NewUserHandler creates a new admin user handler
@@ -59,6 +66,14 @@ func NewUserHandler(
 		userService:           userService,
 		settingService:        settingService,
 	}
+}
+
+// SetAdmin2FAResetService 注入破玻璃重置 2FA 服务（装配见 handler.ProvideAdminHandlers）。
+func (h *UserHandler) SetAdmin2FAResetService(reset *service.Admin2FAResetService) {
+	if h == nil {
+		return
+	}
+	h.admin2FAReset = reset
 }
 
 // CreateUserRequest represents admin create user request
@@ -154,6 +169,12 @@ func (h *UserHandler) List(c *gin.Context) {
 		includeSubscriptions := parseBoolQueryWithDefault(raw, true)
 		filters.IncludeSubscriptions = &includeSubscriptions
 	}
+	// 受限管理密钥不隐式获得订阅/配额等整页关联数据。
+	principal := adminaccess.FromContext(c.Request.Context())
+	if principal != nil {
+		includeSubscriptions := false
+		filters.IncludeSubscriptions = &includeSubscriptions
+	}
 	if raw, ok := c.GetQuery("include_allowed_groups"); ok {
 		includeAllowedGroups := parseBoolQueryWithDefault(raw, true)
 		filters.IncludeAllowedGroups = &includeAllowedGroups
@@ -175,6 +196,15 @@ func (h *UserHandler) List(c *gin.Context) {
 	users, total, err := h.adminService.ListUsers(c.Request.Context(), page, pageSize, filters, sortBy, sortOrder)
 	if err != nil {
 		response.ErrorFrom(c, err)
+		return
+	}
+
+	if principal != nil {
+		out := make([]any, len(users))
+		for i := range users {
+			out[i] = adminUserResponse(c, &users[i])
+		}
+		response.Paginated(c, out, total, page, pageSize)
 		return
 	}
 
@@ -285,7 +315,7 @@ func (h *UserHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, dto.UserFromServiceAdmin(user))
+	response.Success(c, adminUserResponse(c, user))
 }
 
 // UserGroupLoad is one group row in the admin user load hover payload.
@@ -402,8 +432,11 @@ func (h *UserHandler) Create(c *gin.Context) {
 		return
 	}
 
-	// 创建管理员账号属权限敏感操作：需最近完成 step-up 2FA 验证。
-	if req.Role == service.RoleAdmin {
+	// 建号属敏感操作：请求体携带非零余额或授权分组时，即使目标只是普通用户，
+	// 也要求最近完成 step-up 2FA（否则建号即绕过 step-up 发钱/授权）。
+	// 路由层集中注册表已对 POST /admin/users 统一要求 step-up（fail-closed），
+	// 这里按请求内容再做一层，避免将来绕过注册表直接挂 handler。
+	if req.Role == service.RoleAdmin || createUserWritesSensitiveFields(&req) {
 		if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
 			return
 		}
@@ -430,6 +463,19 @@ func (h *UserHandler) Create(c *gin.Context) {
 	response.Success(c, dto.UserFromServiceAdmin(user))
 }
 
+// createUserWritesSensitiveFields 判断建号请求是否携带权限/资金敏感字段。
+// 余额只允许显式 0（覆盖系统默认初始余额，不产生金额）；非零余额必须走
+// POST /admin/users/:id/balance（step-up + 余额流水），service 会直接拒绝。
+func createUserWritesSensitiveFields(req *CreateUserRequest) bool {
+	if req == nil {
+		return false
+	}
+	if req.Balance != nil && *req.Balance != 0 {
+		return true
+	}
+	return len(req.AllowedGroups) > 0
+}
+
 // Update handles updating a user
 // PUT /api/v1/admin/users/:id
 func (h *UserHandler) Update(c *gin.Context) {
@@ -445,6 +491,14 @@ func (h *UserHandler) Update(c *gin.Context) {
 		return
 	}
 
+	// 修改他人密码等同于账号接管：必须完成 step-up 二次验证。
+	// 未携带 password 的常规资料编辑不触发，避免日常维护被打断。
+	if strings.TrimSpace(req.Password) != "" {
+		if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
+			return
+		}
+	}
+
 	// 防锁死保护：管理员不能把自己降级为普通用户(单管理员场景下会失去后台访问权)。
 	// 与既有"不能禁用/删除 admin"保护一致。降级其他管理员仍然允许。
 	if req.Role == service.RoleUser && userID == getAdminIDFromContext(c) {
@@ -452,35 +506,53 @@ func (h *UserHandler) Update(c *gin.Context) {
 		return
 	}
 
+	// 加载目标用户用于“字段是否真的变更”判断：前端编辑表单会回传未修改的
+	// email/role/concurrency/rpm_limit，只有真实变更的敏感字段才触发 step-up。
+	target, err := h.adminService.GetUser(c.Request.Context(), userID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	// 邮箱是登录身份与密码找回的接收地址：改它等于把账号控制权转移到新邮箱，
+	// 攻击者「改邮箱 → 忘记密码」即可接管账号。管理员账号一律要求 step-up；
+	// 普通真人账号（真实邮箱）同样要求。第三方 OAuth 合成邮箱（@*-connect.invalid）
+	// 没有真实收件箱，改邮箱属于补全登录身份，不触发，避免打断首次绑定。
+	stepUpEnforced := false
+	if userEmailChangeRequested(target, req.Email) &&
+		(target.Role == service.RoleAdmin || !service.IsSyntheticConnectEmail(target.Email)) {
+		if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
+			return
+		}
+		stepUpEnforced = true
+	}
+
 	// 降级管理员会移除其管理员 TOTP 保护，必须校验操作者的动态码授权。
 	// 不受全局 step-up 开关影响；批准标记只由此处设置，不接受请求绑定。
 	totpDemotionApproved := false
-	if req.Role == service.RoleUser {
-		target, err := h.adminService.GetUser(c.Request.Context(), userID)
-		if err != nil {
-			response.ErrorFrom(c, err)
+	if req.Role == service.RoleUser && target.Role == service.RoleAdmin {
+		if !middleware.EnforceStepUpAlways(c, h.totpService, h.userService) {
 			return
 		}
-		if target.Role == service.RoleAdmin {
-			if !middleware.EnforceStepUpAlways(c, h.totpService, h.userService) {
-				return
-			}
-			totpDemotionApproved = true
-		}
+		totpDemotionApproved = true
+		stepUpEnforced = true
 	}
 
 	// 把普通用户提升为管理员属权限敏感操作：需最近完成 step-up 2FA 验证。
 	// 目标已是管理员时（前端编辑表单总是携带 role）不触发，避免日常编辑被打断。
-	if req.Role == service.RoleAdmin {
-		target, err := h.adminService.GetUser(c.Request.Context(), userID)
-		if err != nil {
-			response.ErrorFrom(c, err)
+	if req.Role == service.RoleAdmin && target.Role != service.RoleAdmin {
+		if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
 			return
 		}
-		if target.Role != service.RoleAdmin {
-			if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
-				return
-			}
+		stepUpEnforced = true
+	}
+
+	// 启停账号、分组授权（allowed_groups / restrict_public_groups）、用户专属倍率、
+	// 并发与 RPM 上限均属账号安全或权限敏感操作，统一要求 step-up 二次验证。
+	// 普通资料字段（username/notes）以及前端回传但未变更的字段不触发。
+	if !stepUpEnforced && updateUserRequiresStepUp(target, req) {
+		if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
+			return
 		}
 	}
 
@@ -506,7 +578,225 @@ func (h *UserHandler) Update(c *gin.Context) {
 		return
 	}
 
+	// 分组配置（专属倍率 / 可用分组 / 限制公开分组）变更属改钱改权限：审计里
+	// 必须能回溯旧值与新值。只记分组 ID 与倍率数字；SetAuditExtra 走键白名单，
+	// 请求体里的密码、邮箱等敏感值不会进入这条摘要。
+	setUserGroupConfigAuditExtra(c, target, req)
+
+	// 管理员改密 / 启停账号 / 改角色后，目标的 5 分钟 2FA 凭证必须立即作废，
+	// 否则旧凭证能在安全状态已变更后继续跳过动态码（最多 5 分钟窗口）。
+	if req.Password != "" ||
+		(req.Status != "" && req.Status != target.Status) ||
+		(req.Role != "" && req.Role != target.Role) {
+		h.revokeTwoFactorGrants(c, userID)
+	}
+
 	response.Success(c, dto.UserFromServiceAdmin(user))
+}
+
+// userEmailChangeRequested 判断请求是否真的要把目标账号邮箱改成另一个地址。
+// 前端编辑表单会回传未修改的 email，因此必须按「值是否变化」判断。
+func userEmailChangeRequested(target *service.User, requestedEmail string) bool {
+	email := strings.TrimSpace(requestedEmail)
+	if email == "" {
+		return false
+	}
+	if target == nil {
+		return true
+	}
+	return !strings.EqualFold(email, strings.TrimSpace(target.Email))
+}
+
+// updateUserRequiresStepUp 判断一次管理员用户更新是否改动了敏感字段。
+// 前端编辑表单会回传未修改的 concurrency/rpm_limit 等字段，因此逐项与当前值
+// 比较；只有真实变更才返回 true。密码/邮箱/角色由 Update 内独立门控处理。
+func updateUserRequiresStepUp(target *service.User, req UpdateUserRequest) bool {
+	if target == nil {
+		return true
+	}
+	if req.Status != "" && req.Status != target.Status {
+		return true
+	}
+	if req.AllowedGroups != nil && !sameInt64SetForStepUp(*req.AllowedGroups, target.AllowedGroups) {
+		return true
+	}
+	if req.RestrictPublicGroups != nil && *req.RestrictPublicGroups != target.RestrictPublicGroups {
+		return true
+	}
+	if req.Concurrency != nil && *req.Concurrency != target.Concurrency {
+		return true
+	}
+	if req.RPMLimit != nil && *req.RPMLimit != target.RPMLimit {
+		return true
+	}
+	return groupRatesChangedForStepUp(target.GroupRates, req.GroupRates)
+}
+
+func sameInt64SetForStepUp(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	counts := make(map[int64]int, len(a))
+	for _, v := range a {
+		counts[v]++
+	}
+	for _, v := range b {
+		if counts[v] == 0 {
+			return false
+		}
+		counts[v]--
+	}
+	return true
+}
+
+// groupRatesChangedForStepUp 复刻 SyncUserGroupRates 的语义：nil 表示不修改；
+// 空 map 表示清空该用户全部专属倍率；非空 map 只处理列出的分组（nil 值=删除）。
+func groupRatesChangedForStepUp(current map[int64]float64, next map[int64]*float64) bool {
+	if next == nil {
+		return false
+	}
+	if len(next) == 0 {
+		// 空集合会清空全部专属倍率，属资金敏感变更。
+		return true
+	}
+	for groupID, rate := range next {
+		currentRate, exists := current[groupID]
+		if rate == nil {
+			if exists {
+				return true
+			}
+			continue
+		}
+		if !exists || currentRate != *rate {
+			return true
+		}
+	}
+	return false
+}
+
+// setUserGroupConfigAuditExtra 把本次用户更新里真实发生的分组配置变更写进审计摘要。
+//
+// 用户分组配置弹窗同时能改「专属倍率」（直接决定实付价格）与「可用分组/限制公开
+// 分组」（直接改变访问权限）。只有 step-up 门控、不落旧/新值时，事后无法对账
+// 「这次保存到底把谁的价格改成了多少」，所以这里补一份前后值摘要：只含分组 ID、
+// 倍率数字与开关，均为非敏感标量；请求体（可能含密码/邮箱）不经过这里。
+func setUserGroupConfigAuditExtra(c *gin.Context, target *service.User, req UpdateUserRequest) {
+	if c == nil || target == nil {
+		return
+	}
+	fields := map[string]any{"target_user_id": target.ID}
+
+	if req.GroupRates != nil {
+		nextRates := effectiveUserGroupRates(target.GroupRates, req.GroupRates)
+		oldChanged, newChanged := changedUserGroupRates(target.GroupRates, nextRates)
+		if len(newChanged) > 0 {
+			fields["user_group_rates_old"] = marshalAuditJSON(oldChanged)
+			fields["user_group_rates_new"] = marshalAuditJSON(newChanged)
+			fields["user_group_rates_changed"] = len(newChanged)
+		}
+	}
+
+	if req.AllowedGroups != nil && !sameInt64SetForStepUp(*req.AllowedGroups, target.AllowedGroups) {
+		fields["user_allowed_groups_old"] = compactAuditGroupIDs(target.AllowedGroups)
+		fields["user_allowed_groups_new"] = compactAuditGroupIDs(*req.AllowedGroups)
+		fields["user_allowed_groups_changed"] = true
+	}
+
+	if req.RestrictPublicGroups != nil && *req.RestrictPublicGroups != target.RestrictPublicGroups {
+		fields["user_restrict_public_groups_old"] = target.RestrictPublicGroups
+		fields["user_restrict_public_groups_new"] = *req.RestrictPublicGroups
+		fields["user_restrict_public_groups_changed"] = true
+	}
+
+	// target_user_id 之外的键都只在真实变更时写入；没有变更就不留噪声。
+	if len(fields) > 1 {
+		middleware.SetAuditExtra(c, fields)
+	}
+}
+
+// effectiveUserGroupRates 复刻 SyncUserGroupRates 的语义计算保存后的倍率表：
+// nil 表示不修改；空 map 表示清空该用户全部专属倍率；非空 map 逐分组写入或删除。
+func effectiveUserGroupRates(current map[int64]float64, next map[int64]*float64) map[int64]float64 {
+	out := make(map[int64]float64, len(current))
+	for groupID, rate := range current {
+		out[groupID] = rate
+	}
+	if next == nil {
+		return out
+	}
+	if len(next) == 0 {
+		return map[int64]float64{}
+	}
+	for groupID, rate := range next {
+		if rate == nil {
+			delete(out, groupID)
+			continue
+		}
+		out[groupID] = *rate
+	}
+	return out
+}
+
+// changedUserGroupRates 返回新旧倍率表之间真实变化的条目。
+// old 只含原本有旧值的分组；new 中 nil 表示该分组的专属倍率被删除。
+func changedUserGroupRates(current, next map[int64]float64) (oldChanged map[int64]float64, newChanged map[int64]*float64) {
+	oldChanged = map[int64]float64{}
+	newChanged = map[int64]*float64{}
+	for groupID, rate := range next {
+		oldRate, existed := current[groupID]
+		if existed && oldRate == rate {
+			continue
+		}
+		value := rate
+		newChanged[groupID] = &value
+		if existed {
+			oldChanged[groupID] = oldRate
+		}
+	}
+	for groupID, oldRate := range current {
+		if _, exists := next[groupID]; exists {
+			continue
+		}
+		oldChanged[groupID] = oldRate
+		newChanged[groupID] = nil
+	}
+	return oldChanged, newChanged
+}
+
+// marshalAuditJSON 把变更摘要压成稳定 JSON 字符串（encoding/json 对 map key
+// 排序）。审计 extra 只接受标量，不能直接塞 map。
+func marshalAuditJSON(value any) string {
+	if value == nil {
+		return ""
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+// compactAuditGroupIDs 把分组 ID 列表压成 "2,3,7" 形式的稳定字符串（去重、
+// 升序、跳过非法 ID）。审计只记分组 ID，不记分组名和用户可读信息。
+func compactAuditGroupIDs(ids []int64) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	sorted := append([]int64(nil), ids...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	parts := make([]string, 0, len(sorted))
+	var last int64 = -1
+	for _, id := range sorted {
+		if id <= 0 || id == last {
+			continue
+		}
+		last = id
+		parts = append(parts, strconv.FormatInt(id, 10))
+	}
+	return strings.Join(parts, ",")
 }
 
 // Delete handles deleting a user
@@ -523,8 +813,22 @@ func (h *UserHandler) Delete(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	// 删除账号等同于永久下线：清掉全部 5 分钟 2FA 凭证。
+	h.revokeTwoFactorGrants(c, userID)
 
 	response.Success(c, gin.H{"message": "User deleted successfully"})
+}
+
+// revokeTwoFactorGrants 撤销目标用户全部未过期的 5 分钟 2FA 凭证。
+// 撤销失败不回滚已完成的安全状态变更，但必须留日志（窗口最多 5 分钟）。
+func (h *UserHandler) revokeTwoFactorGrants(c *gin.Context, userID int64) {
+	if h == nil || h.totpService == nil || userID <= 0 || c == nil {
+		return
+	}
+	if err := h.totpService.RevokeTwoFactorGrantsForUser(c.Request.Context(), userID); err != nil {
+		slog.Warn("revoke two-factor grants after admin security change failed",
+			"user_id", userID, "error", err)
+	}
 }
 
 // UpdateBalance handles updating user balance
@@ -549,12 +853,18 @@ func (h *UserHandler) UpdateBalance(c *gin.Context) {
 		UserID: userID,
 		Body:   req,
 	}
-	executeAdminIdempotentJSON(c, "admin.users.balance.update", idempotencyPayload, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+	executeAdminIdempotentJSONWithResponse(c, "admin.users.balance.update", idempotencyPayload, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
 		user, execErr := h.adminService.UpdateUserBalance(ctx, userID, req.Balance, req.Operation, req.Notes)
 		if execErr != nil {
 			return nil, execErr
 		}
 		return dto.UserFromServiceAdmin(user), nil
+	}, func(data any) any {
+		// 成功确认不隐式授予用户资料或余额读取权限；缓存重放也必须经过此边界。
+		if adminaccess.FromContext(c.Request.Context()) != nil {
+			return gin.H{"id": userID}
+		}
+		return data
 	})
 }
 
@@ -1019,6 +1329,10 @@ func (h *UserHandler) UpdateUserPlatformQuotas(c *gin.Context) {
 	}
 
 	// 返回最新状态
+	if scopedAdminWriteOnly(c, "users.quotas.read") {
+		response.Success(c, gin.H{"id": userID})
+		return
+	}
 	now := time.Now().UTC()
 	records2, err := h.userPlatformQuotaRepo.ListByUser(ctx, userID)
 	if err != nil {
@@ -1099,6 +1413,11 @@ func (h *UserHandler) ResetUserPlatformQuotaWindow(c *gin.Context) {
 		if err := h.billingCache.DeleteUserPlatformQuotaCache(ctx, userID, req.Platform); err != nil {
 			slog.Error("ALERT: quota cache invalidation failed after ResetExpiredWindow; 窗口重置可能延迟至 sentinel TTL(最长 1h)", "user_id", userID, "platform", req.Platform, "err", err)
 		}
+	}
+
+	if scopedAdminWriteOnly(c, "users.quotas.read") {
+		response.Success(c, gin.H{"id": userID})
+		return
 	}
 
 	records, err := h.userPlatformQuotaRepo.ListByUser(ctx, userID)

@@ -48,6 +48,7 @@ func ProvideAdminHandlers(
 	complianceHandler *admin.ComplianceHandler,
 	auditLogHandler *admin.AuditLogHandler,
 	groupQualityCheckHandler *admin.GroupQualityCheckHandler,
+	subsiteHandler *admin.SubsiteHandler,
 	upstreamBillingProbe *service.UpstreamBillingProbeService,
 	ollamaCloudUsage *service.OllamaCloudUsageService,
 	settingService *service.SettingService,
@@ -57,12 +58,19 @@ func ProvideAdminHandlers(
 	credentialGuard *admin.CredentialGuardHandler,
 	opsAutomation *admin.OpsAutomationHandler,
 	excelGrant *admin.ExcelGrantHandler,
+	totpService *service.TotpService,
+	userService *service.UserService,
+	admin2FAReset *service.Admin2FAResetService,
 ) *AdminHandlers {
 	accountHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
 	accountHandler.SetOllamaCloudUsageService(ollamaCloudUsage)
 	accountHandler.SetCodexTicketSettings(settingService)
 	accountHandler.SetClaudeResetCreditService(claudeResetCredits)
+	accountHandler.SetStepUpDependencies(totpService, userService, settingService)
+	// 破玻璃重置 2FA：装配在用户 handler 上，路由 POST /users/:id/reset-2fa。
+	userHandler.SetAdmin2FAResetService(admin2FAReset)
 	return &AdminHandlers{
+		DebugDump:              admin.NewDebugDumpHandler(),
 		ExcelGrant:             excelGrant,
 		OpsAutomation:          opsAutomation,
 		CredentialGuard:        credentialGuard,
@@ -105,6 +113,7 @@ func ProvideAdminHandlers(
 		Compliance:             complianceHandler,
 		AuditLog:               auditLogHandler,
 		GroupQualityCheck:      groupQualityCheckHandler,
+		Subsite:                subsiteHandler,
 	}
 }
 
@@ -135,6 +144,7 @@ func ProvideGatewayHandler(
 	// Public model discovery merges catalogue metadata (description, limits,
 	// modalities, capabilities, prices) through the gateway service.
 	if gatewayService != nil {
+		gatewayService.SetAuthCacheInvalidator(apiKeyService)
 		h.modelMetadata = gatewayService
 	}
 	return h
@@ -156,6 +166,9 @@ func ProvideOpenAIGatewayHandler(
 	coordinator *securityaudit.Coordinator,
 ) *OpenAIGatewayHandler {
 	gatewayService.SetPluginManager(pluginManager)
+	if gatewayService != nil {
+		gatewayService.SetAuthCacheInvalidator(apiKeyService)
+	}
 	h := NewOpenAIGatewayHandler(gatewayService, concurrencyService, billingCacheService, apiKeyService,
 		usageRecordWorkerPool, errorPassthroughService, contentModerationService, opsService, cfg)
 	h.balancePreauthorizer = balancePreauthorizationService
@@ -182,6 +195,15 @@ func ProvideSystemHandler(updateService *service.UpdateService, lockService *ser
 
 // ProvideSettingHandler creates SettingHandler with version from BuildInfo
 func ProvideSettingHandler(settingService *service.SettingService, buildInfo BuildInfo, notificationEmailService *service.NotificationEmailService, userService *service.UserService) *SettingHandler {
+	// The entry HTML embeds window.__APP_CONFIG__ built by the settings service,
+	// while /settings/public answers from this handler. Nothing ever told the
+	// service which release it belongs to, so the embedded copy always said "" and
+	// a browser could not tell which release its page came from (the stale-page
+	// check in the frontend stays off without it). This is the one place that has
+	// both the service and the version.
+	if settingService != nil {
+		settingService.SetVersion(buildInfo.Version)
+	}
 	h := NewSettingHandler(settingService, buildInfo.Version)
 	h.SetUserService(userService)
 	h.SetNotificationEmailService(notificationEmailService)
@@ -197,6 +219,35 @@ func ProvideAdminSettingHandler(settingService *service.SettingService, emailSer
 	return h
 }
 
+// ProvideAdminAnnouncementHandler creates the admin announcement handler and
+// injects step-up dependencies (publishing an announcement requires 2FA).
+func ProvideAdminAnnouncementHandler(
+	announcementService *service.AnnouncementService,
+	totpService *service.TotpService,
+	userService *service.UserService,
+	settingService *service.SettingService,
+) *admin.AnnouncementHandler {
+	h := admin.NewAnnouncementHandler(announcementService)
+	h.SetStepUpDependencies(totpService, userService, settingService)
+	return h
+}
+
+// ProvideAdminGroupHandler creates the admin group handler and injects step-up
+// dependencies (分组改价 / search_provider_api_key 写入需要 2FA)。
+func ProvideAdminGroupHandler(
+	adminService service.AdminService,
+	dashboardService *service.DashboardService,
+	groupCapacityService *service.GroupCapacityService,
+	cfg *config.Config,
+	totpService *service.TotpService,
+	userService *service.UserService,
+	settingService *service.SettingService,
+) *admin.GroupHandler {
+	h := admin.NewGroupHandlerWithConfig(adminService, dashboardService, groupCapacityService, cfg)
+	h.SetStepUpDependencies(totpService, userService, settingService)
+	return h
+}
+
 // ProvideHandlers creates the Handlers struct
 func ProvideHandlers(
 	authHandler *AuthHandler,
@@ -209,6 +260,7 @@ func ProvideHandlers(
 	ticketHandler *TicketHandler,
 	channelMonitorUserHandler *ChannelMonitorUserHandler,
 	channelMonitorV2Handler *ChannelMonitorV2Handler,
+	groupWatchHandler *GroupWatchHandler,
 	adminHandlers *AdminHandlers,
 	gatewayHandler *GatewayHandler,
 	openaiGatewayHandler *OpenAIGatewayHandler,
@@ -224,45 +276,155 @@ func ProvideHandlers(
 	cryptoHandler *CryptoHandler,
 	cryptoDepositHandler *CryptoDepositHandler,
 	barkHandler *UserBarkHandler,
+	keyRotationHandler *KeyRotationHandler,
+	ipWhitelistAssistHandler *IPWhitelistAssistHandler,
+	subsiteHandler *SubsiteHandler,
+	subsiteAdminHandler *SubsiteAdminHandler,
 	_ *service.IdempotencyCoordinator,
 	_ *service.IdempotencyCleanupService,
 	_ *service.OpenAIQuotaAutoResetService,
 ) *Handlers {
 	return &Handlers{
-		Auth:             authHandler,
-		User:             userHandler,
-		APIKey:           apiKeyHandler,
-		Usage:            usageHandler,
-		Redeem:           redeemHandler,
-		Subscription:     subscriptionHandler,
-		Announcement:     announcementHandler,
-		Ticket:           ticketHandler,
-		ChannelMonitor:   channelMonitorUserHandler,
-		ChannelMonitorV2: channelMonitorV2Handler,
-		Admin:            adminHandlers,
-		Gateway:          gatewayHandler,
-		OpenAIGateway:    openaiGatewayHandler,
-		Setting:          settingHandler,
-		Totp:             totpHandler,
-		Passkey:          passkeyHandler,
-		Payment:          paymentHandler,
-		PaymentWebhook:   paymentWebhookHandler,
-		AvailableChannel: availableChannelHandler,
-		ModelPlaza:       modelPlazaHandler,
-		AsyncImage:       asyncImageHandler,
-		BatchImage:       batchImageHandler,
-		Crypto:           cryptoHandler,
-		CryptoDeposit:    cryptoDepositHandler,
-		Bark:             barkHandler,
+		Auth:              authHandler,
+		User:              userHandler,
+		APIKey:            apiKeyHandler,
+		Usage:             usageHandler,
+		Redeem:            redeemHandler,
+		Subscription:      subscriptionHandler,
+		Announcement:      announcementHandler,
+		Ticket:            ticketHandler,
+		ChannelMonitor:    channelMonitorUserHandler,
+		ChannelMonitorV2:  channelMonitorV2Handler,
+		GroupWatch:        groupWatchHandler,
+		Admin:             adminHandlers,
+		Gateway:           gatewayHandler,
+		OpenAIGateway:     openaiGatewayHandler,
+		Setting:           settingHandler,
+		Totp:              totpHandler,
+		Passkey:           passkeyHandler,
+		Payment:           paymentHandler,
+		PaymentWebhook:    paymentWebhookHandler,
+		AvailableChannel:  availableChannelHandler,
+		ModelPlaza:        modelPlazaHandler,
+		AsyncImage:        asyncImageHandler,
+		BatchImage:        batchImageHandler,
+		Crypto:            cryptoHandler,
+		CryptoDeposit:     cryptoDepositHandler,
+		Bark:              barkHandler,
+		KeyRotation:       keyRotationHandler,
+		IPWhitelistAssist: ipWhitelistAssistHandler,
+		Subsite:           subsiteHandler,
+		SubsiteAdmin:      subsiteAdminHandler,
 	}
+}
+
+// ProvideUserHandler creates the user handler and injects the five-minute
+// two-factor grant gate used by password-verification entries (change password /
+// bind email). Keeping NewUserHandler's signature unchanged preserves the many
+// tests that construct it directly.
+func ProvideUserHandler(
+	userService *service.UserService,
+	authService *service.AuthService,
+	emailService *service.EmailService,
+	emailCache service.EmailCache,
+	affiliateService *service.AffiliateService,
+	userPlatformQuotaRepo service.UserPlatformQuotaRepository,
+	totpService *service.TotpService,
+) *UserHandler {
+	h := NewUserHandler(userService, authService, emailService, emailCache, affiliateService, userPlatformQuotaRepo)
+	h.SetTotpService(totpService)
+	return h
+}
+
+// ProvideAuthHandler 在原有构造之后注入 Passkey 服务：密码登录的双因子
+// 编排需要 Passkey assertion 挑战/校验。NewAuthHandler 的签名保持不变，
+// 避免大量既有测试构造点改动。
+func ProvideAuthHandler(
+	cfg *config.Config,
+	authService *service.AuthService,
+	userService *service.UserService,
+	settingService *service.SettingService,
+	promoService *service.PromoService,
+	redeemService *service.RedeemService,
+	totpService *service.TotpService,
+	userAttributeService *service.UserAttributeService,
+	passkeys *service.PasskeyService,
+	subsiteService *service.SubsiteService,
+	subsiteOAuthBroker *service.SubsiteOAuthBrokerService,
+) *AuthHandler {
+	h := NewAuthHandler(cfg, authService, userService, settingService, promoService, redeemService, totpService, userAttributeService)
+	h.SetPasskeyService(passkeys)
+	h.SetSubsiteServices(subsiteService, subsiteOAuthBroker)
+	return h
+}
+
+// ProvidePasskeyHandler 在原有构造之后注入 TotpService/UserService：
+//   - Passkey step-up 需要写入 Passkey 因子的 5 分钟授权并签发同格式不透明凭证；
+//   - Passkey 创建/删除需要 5 分钟双因子门禁（账号未绑定 2FA 因子时不受影响）。
+//
+// NewPasskeyHandler 的签名保持不变，避免大量既有测试构造点改动。
+func ProvidePasskeyHandler(
+	passkeys *service.PasskeyService,
+	authService *service.AuthService,
+	settingService *service.SettingService,
+	totpService *service.TotpService,
+	userService *service.UserService,
+) *PasskeyHandler {
+	h := NewPasskeyHandler(passkeys, authService, settingService)
+	h.SetStepUpDependencies(totpService, userService)
+	h.SetTotpService(totpService)
+	return h
+}
+
+// ProvideAPIKeyHandler 在原有构造之后注入三选一身份校验服务：
+//   - 创建 Key 前必须完成 密码 / TOTP / Passkey 之一；
+//   - 二次查看封存密文前的 reveal-authorize 与 grant 校验；
+//   - Passkey 校验挑战与一次性票据。
+//
+// NewAPIKeyHandler 的签名保持不变，避免大量既有测试构造点改动。
+func ProvideAPIKeyHandler(
+	apiKeyService *service.APIKeyService,
+	secretService *service.APIKeySecretService,
+	verificationService *service.APIKeyVerificationService,
+	personalAPIKeyService *service.UserPersonalAPIKeyService,
+) *APIKeyHandler {
+	h := NewAPIKeyHandler(apiKeyService, secretService)
+	h.SetVerificationService(verificationService)
+	h.SetPersonalAPIKeyService(personalAPIKeyService)
+	return h
+}
+
+// ProvidePaymentHandler attaches runtime server config (trusted proxy policy)
+// while keeping NewPaymentHandler's constructor signature unchanged for tests.
+func ProvidePaymentHandler(
+	paymentService *service.PaymentService,
+	configService *service.PaymentConfigService,
+	cfg *config.Config,
+) *PaymentHandler {
+	h := NewPaymentHandler(paymentService, configService)
+	h.SetConfig(cfg)
+	return h
+}
+
+// ProvideGeminiOAuthHandler attaches server config and settings so OAuth
+// callback origin resolution prefers server-authoritative configuration.
+func ProvideGeminiOAuthHandler(
+	geminiOAuthService *service.GeminiOAuthService,
+	cfg *config.Config,
+	settingService *service.SettingService,
+) *admin.GeminiOAuthHandler {
+	h := admin.NewGeminiOAuthHandler(geminiOAuthService)
+	h.SetConfig(cfg)
+	h.SetSettingService(settingService)
+	return h
 }
 
 // ProviderSet is the Wire provider set for all handlers
 var ProviderSet = wire.NewSet(
 	// Top-level handlers
-	NewAuthHandler,
-	NewUserHandler,
-	NewAPIKeyHandler,
+	ProvideAuthHandler,
+	ProvideUserHandler,
+	ProvideAPIKeyHandler,
 	NewUsageHandler,
 	NewRedeemHandler,
 	NewSubscriptionHandler,
@@ -270,30 +432,35 @@ var ProviderSet = wire.NewSet(
 	NewTicketHandler,
 	NewChannelMonitorUserHandler,
 	NewChannelMonitorV2Handler,
+	NewGroupWatchHandler,
 	ProvideGatewayHandler,
 	ProvideOpenAIGatewayHandler,
 	NewTotpHandler,
-	NewPasskeyHandler,
+	ProvidePasskeyHandler,
 	ProvideSettingHandler,
-	NewPaymentHandler,
+	ProvidePaymentHandler,
 	NewPaymentWebhookHandler,
-	NewCryptoHandler,
+	NewUserBarkHandler,
+	NewKeyRotationHandler,
+	NewIPWhitelistAssistHandler,
 	NewAvailableChannelHandler,
 	NewModelPlazaHandler,
 	NewAsyncImageHandler,
 	ProvideBatchImageHandler,
+	NewSubsiteHandler,
+	NewSubsiteAdminHandler,
 
 	// Admin handlers
 	admin.NewDashboardHandler,
 	admin.NewUserHandler,
-	admin.NewGroupHandlerWithConfig,
+	ProvideAdminGroupHandler,
 	admin.ProvideAccountHandler,
-	admin.NewAnnouncementHandler,
+	ProvideAdminAnnouncementHandler,
 	admin.NewDataManagementHandler,
 	admin.NewBackupHandler,
 	admin.NewOAuthHandler,
 	admin.NewOpenAIOAuthHandler,
-	admin.NewGeminiOAuthHandler,
+	ProvideGeminiOAuthHandler,
 	admin.NewAntigravityOAuthHandler,
 	admin.NewGrokOAuthHandler,
 	admin.NewCNProviderHandler,
@@ -325,6 +492,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewComplianceHandler,
 	admin.NewAuditLogHandler,
 	admin.NewGroupQualityCheckHandler,
+	admin.NewSubsiteHandler,
 
 	// AdminHandlers and Handlers constructors
 	ProvideAdminHandlers,

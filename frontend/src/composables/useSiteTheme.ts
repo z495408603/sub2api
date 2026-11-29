@@ -70,23 +70,33 @@ function scale(prefix: string, palette: PaletteName, value: (palette: PaletteNam
 
 /**
  * Builds the theme stylesheet from allowlisted settings. Default values for
- * radius and font are optional overrides. The shipped primary is sakura. If an
- * administrator selects black for daytime, dark mode still keeps sakura as
- * the night accent unless another chromatic palette is explicitly selected.
+ * radius and font are optional overrides. The shipped primary is Studio Blue
+ * (gently chroma-tempered via oklab color-mix so accents stay calm and ergonomic).
+ * Selecting `black` keeps a refined monochrome charcoal/silver accent in light
+ * and dark modes without stark pitch-black or blinding-white glare.
  */
 export function buildSiteThemeCss(input: unknown): string {
   const theme = normalizeSiteTheme(input)
   const neutral = theme.theme_neutral
   const chromatic: ChromaticPaletteName | null = theme.theme_primary === 'black' ? null : theme.theme_primary
   const primary: PaletteName = chromatic ?? neutral
-  const darkChromatic: ChromaticPaletteName = chromatic ?? 'sakura'
   const neutralScale = scale('--ui-color-neutral', neutral, paletteColor)
+  const lightPrimary = chromatic
+    ? 'color-mix(in oklab, var(--ui-color-primary-600) 84%, var(--ui-color-neutral-600))'
+    : paletteColor(neutral, 800)
+  const darkPrimary = chromatic
+    ? 'color-mix(in oklab, var(--ui-color-primary-400) 84%, var(--ui-color-neutral-400))'
+    : '#cfd6e2'
   const light: Vars = {
     ...scale('--ui-color-primary', primary, paletteColor),
     ...neutralScale,
-    '--ui-primary': chromatic ? 'var(--ui-color-primary-500)' : paletteColor(neutral, 900)
+    '--ui-primary': lightPrimary
   }
-  const dark: Vars = { ...scale('--ui-color-primary', darkChromatic, paletteColor), ...neutralScale, '--ui-primary': 'var(--ui-color-primary-400)' }
+  const dark: Vars = {
+    ...scale('--ui-color-primary', primary, paletteColor),
+    ...neutralScale,
+    '--ui-primary': darkPrimary
+  }
   if (theme.theme_radius !== DEFAULT_SITE_THEME.theme_radius) {
     light['--ui-radius'] = dark['--ui-radius'] = `${theme.theme_radius}rem`
   }
@@ -94,39 +104,60 @@ export function buildSiteThemeCss(input: unknown): string {
   if (fontStack) light['--font-sans'] = dark['--font-sans'] = fontStack
 
   const rules: string[] = []
-  {
-    const darkHex = (shade: PaletteShade) => paletteHex(darkChromatic, shade)
-    const darkRgb = (shade: PaletteShade, alpha: number) => `rgb(${paletteRgbChannels(darkChromatic, shade)} / ${alpha})`
-    Object.assign(dark, scale('--c-primary', darkChromatic, paletteRgbChannels))
-    if (chromatic) {
-      const lightHex = (shade: PaletteShade) => paletteHex(chromatic, shade)
-      const lightRgb = (shade: PaletteShade, alpha: number) => `rgb(${paletteRgbChannels(chromatic, shade)} / ${alpha})`
-      Object.assign(light, scale('--c-primary', chromatic, paletteRgbChannels), {
-        '--ui-sakura': lightHex(400),
-        '--ui-halo': `0 0 0 3px ${lightRgb(400, 0.5)}`,
-        '--ui-btn': `linear-gradient(180deg, ${lightHex(600)} 0%, ${lightHex(700)} 100%)`,
-        '--ui-btn-hover': `linear-gradient(180deg, ${lightHex(500)} 0%, ${lightHex(600)} 100%)`
-      })
-      rules.push(rule(`${LIGHT} ${CONSOLE_SCOPE}`, {
-        '--signal-accent': lightHex(600),
-        '--signal-command': lightHex(600),
-        '--signal-command-hover': lightHex(700),
-        '--signal-sakura': lightHex(400),
-        '--signal-hero-mark': lightHex(500)
-      }))
-    }
+  if (chromatic) {
+    const lightHex = (shade: PaletteShade) => paletteHex(chromatic, shade)
+    const lightRgb = (shade: PaletteShade, alpha: number) => `rgb(${paletteRgbChannels(chromatic, shade)} / ${alpha})`
+    const darkHex = (shade: PaletteShade) => paletteHex(chromatic, shade)
+    const darkRgb = (shade: PaletteShade, alpha: number) => `rgb(${paletteRgbChannels(chromatic, shade)} / ${alpha})`
+    Object.assign(dark, scale('--c-primary', chromatic, paletteRgbChannels))
+    Object.assign(light, scale('--c-primary', chromatic, paletteRgbChannels), {
+      '--ui-sakura': lightHex(500),
+      '--ui-halo': `0 0 0 3px ${lightRgb(500, 0.2)}`,
+      '--ui-btn': `linear-gradient(180deg, ${lightHex(600)} 0%, ${lightHex(700)} 100%)`,
+      '--ui-btn-hover': `linear-gradient(180deg, ${lightHex(500)} 0%, ${lightHex(600)} 100%)`
+    })
+    rules.push(rule(`${LIGHT} ${CONSOLE_SCOPE}`, {
+      '--signal-accent': lightPrimary,
+      '--signal-command': lightPrimary,
+      '--signal-command-hover': lightHex(700),
+      '--signal-sakura': lightHex(500),
+      '--signal-hero-mark': lightPrimary
+    }))
     rules.push(rule(`${DARK} ${CONSOLE_SCOPE}`, {
-      '--signal-accent': darkHex(400),
-      '--signal-on-accent': darkHex(950),
-      '--signal-accent-soft': darkRgb(400, 0.16),
-      '--signal-command': darkHex(400),
-      '--signal-command-text': darkHex(950),
+      '--signal-accent': darkPrimary,
+      '--signal-on-accent': '#15181f',
+      '--signal-accent-soft': darkRgb(400, 0.13),
+      '--signal-command': darkPrimary,
+      '--signal-command-text': '#15181f',
       '--signal-command-hover': darkHex(300),
-      '--signal-nav-active': darkRgb(400, 0.16),
-      '--signal-nav-active-text': darkHex(200),
-      '--signal-nav-brand': darkHex(200),
-      '--signal-hero-mark': darkHex(300),
-      '--signal-sakura': darkHex(400)
+      '--signal-nav-active': '#272d3a',
+      '--signal-nav-active-text': '#d9dfe9',
+      '--signal-nav-brand': '#d9dfe9',
+      '--signal-hero-mark': darkPrimary,
+      '--signal-sakura': darkPrimary
+    }))
+  } else {
+    Object.assign(light, scale('--c-primary', neutral, paletteRgbChannels))
+    Object.assign(dark, scale('--c-primary', neutral, paletteRgbChannels))
+    rules.push(rule(`${LIGHT} ${CONSOLE_SCOPE}`, {
+      '--signal-accent': paletteHex(neutral, 800),
+      '--signal-command': paletteHex(neutral, 800),
+      '--signal-command-hover': paletteHex(neutral, 700),
+      '--signal-sakura': paletteHex(neutral, 500),
+      '--signal-hero-mark': paletteHex(neutral, 800)
+    }))
+    rules.push(rule(`${DARK} ${CONSOLE_SCOPE}`, {
+      '--signal-accent': '#cfd6e2',
+      '--signal-on-accent': '#15181f',
+      '--signal-accent-soft': 'rgb(207 214 226 / 0.11)',
+      '--signal-command': '#cfd6e2',
+      '--signal-command-text': '#15181f',
+      '--signal-command-hover': '#d9dfe9',
+      '--signal-nav-active': '#272d3a',
+      '--signal-nav-active-text': '#d9dfe9',
+      '--signal-nav-brand': '#d9dfe9',
+      '--signal-hero-mark': '#cfd6e2',
+      '--signal-sakura': '#c4cbd7'
     }))
   }
   rules.unshift(rule(LIGHT, light), rule(DARK, dark))
@@ -178,8 +209,8 @@ const DARK_QUERY = '(prefers-color-scheme: dark)'
  * the top of the page is the frame surface, i.e. --app-page-bg in nuxt-ui-theme.css. Both tags
  * get the same value because the class, not the media query, decides what is on screen.
  */
-const DEFAULT_THEME_COLOR_LIGHT = '#ffffff'
-const DEFAULT_THEME_COLOR_DARK = '#1b181f'
+const DEFAULT_THEME_COLOR_LIGHT = '#f6f6f7'
+const DEFAULT_THEME_COLOR_DARK = '#15181f'
 
 export function syncThemeColor(darkMode?: boolean): void {
   if (typeof document === 'undefined') return

@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
@@ -42,7 +43,7 @@ type Pool struct {
 
 // NewPool builds a pool from a comma-separated endpoint list.
 func NewPool(endpoints string) *Pool {
-	p := &Pool{client: NewPublicHTTPClient(15 * time.Second)}
+	p := &Pool{client: NewPublicHTTPClient(perEndpointCallTimeout)}
 	p.SetEndpoints(endpoints)
 	return p
 }
@@ -61,10 +62,12 @@ func NewPoolWithHTTPClient(endpoints string, client *http.Client) *Pool {
 // Snapshot atomically captures endpoints and their verification provenance.
 // In-flight work cannot combine an automatic list with a newer manual policy.
 func (p *Pool) Snapshot() *Pool {
+	health := p.healthTracker() // before the read lock: it takes the write lock
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	snapshot := NewPoolWithHTTPClient(strings.Join(p.endpoints, ","), p.client)
 	snapshot.verification = p.verification
+	snapshot.health = health
 	snapshot.chainID.Store(p.chainID.Load())
 	return snapshot
 }
@@ -72,11 +75,17 @@ func (p *Pool) Snapshot() *Pool {
 // WithEndpoints takes an independent endpoint snapshot while retaining the
 // original transport, including public-address validation and DNS pinning.
 func (p *Pool) WithEndpoints(endpoints string) *Pool {
+	health := p.healthTracker()
 	p.mu.RLock()
 	policy := p.verification
 	p.mu.RUnlock()
 	snapshot := NewPoolWithHTTPClient(endpoints, p.client)
 	snapshot.verification = policy // immutable policy, including for single-node verification
+	// One health record per endpoint for the life of the worker. Every scan pass
+	// derives its own pool; with a tracker per derived pool a node that just said
+	// "daily limit reached" was forgotten at the next pass (five seconds later)
+	// and asked again, and so were the span limits the pool had learned.
+	snapshot.health = health
 	snapshot.chainID.Store(p.chainID.Load())
 	return snapshot
 }
@@ -97,14 +106,10 @@ func (p *Pool) ChainID() uint64 { return p.chainID.Load() }
 
 // SetEndpoints replaces the endpoint list (admin config change).
 func (p *Pool) SetEndpoints(endpoints string) {
-	var list []string
-	for _, raw := range strings.Split(endpoints, ",") {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
-			list = append(list, trimmed)
-		}
-	}
+	// Denied hosts are dropped here so every path — the operator's configured
+	// list, automatic chainlist discovery and any reload — obeys one rule.
 	p.mu.Lock()
-	p.endpoints = list
+	p.endpoints = filterRPCList(endpoints)
 	p.mu.Unlock()
 }
 
@@ -259,21 +264,70 @@ func (p *Pool) CallEndpoint(ctx context.Context, method string, params any) (jso
 		return nil, "", fmt.Errorf("no rpc endpoints configured")
 	}
 	health := p.healthTracker()
-	var lastErr error
+	// An eth_getLogs span some endpoints are known to refuse. Public providers cap
+	// it differently (50, 100, 1000 blocks) and answer with HTTP 400 or a JSON-RPC
+	// error; sending the same oversized query to each of them in turn costs a
+	// full round-trip per node and, once the healthy ones are rate limited, ends
+	// the call on whichever refused last. Remember the limits, route around them.
+	span, hasSpan := getLogsSpan(method, params)
+	// lastHardErr is the last failure that is not a range rejection: an outage, a
+	// rate limit, a quota. It is what the caller must see when the call fails, so
+	// a node's "range too wide" can never mask the real reason nobody answered.
+	var lastErr, lastHardErr error
+	sawRangeLimit := false
 	for round := 0; round < maxCallRounds; round++ {
-		candidates := health.eligible(endpoints)
+		candidates := health.candidatesFor(endpoints, method)
+		if hasSpan {
+			capable := health.capableOfSpan(endpoints, span)
+			if len(capable) == 0 {
+				// Every configured endpoint is known to refuse a query this wide.
+				// Say so as the splittable failure it is rather than burning a
+				// request on each of them to hear it again.
+				return nil, "", fmt.Errorf("all rpc endpoints failed: %w", rangeLimitFailure(health.widestLimit(endpoints)))
+			}
+			if narrowed := intersectEndpoints(candidates, capable); len(narrowed) > 0 {
+				candidates = narrowed
+			} else {
+				// Every node that can serve a query this wide is cooling down (a rate
+				// limit, a spent quota) while the healthy ones only take narrower ones.
+				// (When the whole pool is cooling, eligible() already returned all of it,
+				// so the capable nodes would have been kept above.) Do not probe the
+				// cooling nodes: that returns their hard error, which the scanner cannot
+				// act on, keeps them rate limited and defeats the quota cooldown. Say the
+				// query is too wide instead; the scanner splits it into pieces the
+				// healthy nodes accept, which is what happened before limits were learned.
+				return nil, "", fmt.Errorf("all rpc endpoints failed: %w", rangeLimitFailure(health.widestLimit(candidates)))
+			}
+		}
 		start := int(p.next.Add(1)-1) % len(candidates)
 		for i := 0; i < len(candidates); i++ {
 			endpoint := candidates[(start+i)%len(candidates)]
-			result, err := p.callOne(ctx, endpoint, method, params)
+			// While another endpoint is left to try, a busy one is skipped rather
+			// than waited for: the pacing of one throttled endpoint must not set
+			// the pace of the whole pool. The last candidate waits its full turn.
+			var maxWait time.Duration
+			if i < len(candidates)-1 {
+				maxWait = rotationMaxWait
+			}
+			result, err := p.callOneBounded(ctx, endpoint, method, params, maxWait)
 			if err == nil && policy != nil && needsIndependentEvidence(method) {
 				result, err = p.verifyIndependentEvidence(ctx, policy, endpoint, method, params, result)
 			}
 			if err == nil {
 				health.succeed(endpoint)
+				health.noteMethodSuccess(endpoint, method)
 				return result, endpoint, nil
 			}
 			health.fail(endpoint, err)
+			health.noteMethodFailure(endpoint, method, err)
+			if isRangeLimitFailure(err) {
+				sawRangeLimit = true
+				if limit := SpanLimitOf(err); hasSpan && limit > 0 && limit < span {
+					health.learnSpan(endpoint, limit)
+				}
+			} else {
+				lastHardErr = err
+			}
 			lastErr = err
 			if ctx.Err() != nil {
 				return nil, "", fmt.Errorf("all rpc endpoints failed: %w", lastErr)
@@ -286,7 +340,66 @@ func (p *Pool) CallEndpoint(ctx context.Context, method string, params any) (jso
 			break
 		}
 	}
+	switch {
+	case lastHardErr != nil:
+		return nil, "", fmt.Errorf("all rpc endpoints failed: %w", lastHardErr)
+	case sawRangeLimit && hasSpan:
+		// Nobody answered and every refusal was about the query's size: a
+		// narrower query can succeed, so report the splittable cause.
+		return nil, "", fmt.Errorf("all rpc endpoints failed: %w", rangeLimitFailure(health.widestLimit(endpoints)))
+	}
 	return nil, "", fmt.Errorf("all rpc endpoints failed: %w", lastErr)
+}
+
+// isRangeLimitFailure reports a node refusing a query because of its size.
+func isRangeLimitFailure(err error) bool {
+	var failure *Failure
+	return errors.As(err, &failure) && (failure.SpanLimit > 0 || failure.Reason == ReasonRangeLimit)
+}
+
+// rangeLimitFailure is what a pool reports when only a narrower query can
+// succeed. It carries no node text, so it is safe for every durable record.
+func rangeLimitFailure(limit uint64) *Failure {
+	return &Failure{Kind: "remote", RPCCode: -32602, Reason: ReasonRangeLimit, SpanLimit: limit}
+}
+
+// intersectEndpoints keeps the members of a, in a's order, that are also in b.
+func intersectEndpoints(a, b []string) []string {
+	in := make(map[string]struct{}, len(b))
+	for _, endpoint := range b {
+		in[endpoint] = struct{}{}
+	}
+	out := make([]string, 0, len(a))
+	for _, endpoint := range a {
+		if _, ok := in[endpoint]; ok {
+			out = append(out, endpoint)
+		}
+	}
+	return out
+}
+
+// getLogsSpan returns the block span of an eth_getLogs request.
+func getLogsSpan(method string, params any) (uint64, bool) {
+	if method != "eth_getLogs" {
+		return 0, false
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return 0, false
+	}
+	var args []struct {
+		FromBlock string `json:"fromBlock"`
+		ToBlock   string `json:"toBlock"`
+	}
+	if json.Unmarshal(raw, &args) != nil || len(args) == 0 {
+		return 0, false
+	}
+	from, fromErr := hexutil.DecodeUint64(args[0].FromBlock)
+	to, toErr := hexutil.DecodeUint64(args[0].ToBlock)
+	if fromErr != nil || toErr != nil || to < from {
+		return 0, false
+	}
+	return to - from + 1, true
 }
 
 // EndpointHead reads eth_blockNumber from exactly one endpoint, without
@@ -346,6 +459,12 @@ type rpcResponse struct {
 }
 
 func (p *Pool) callOne(ctx context.Context, endpoint, method string, params any) (json.RawMessage, error) {
+	return p.callOneBounded(ctx, endpoint, method, params, 0)
+}
+
+// callOneBounded is callOne with a limit on how long the endpoint's pacing may hold
+// the call (zero: the default, limiterMaxWait).
+func (p *Pool) callOneBounded(ctx context.Context, endpoint, method string, params any, maxWait time.Duration) (json.RawMessage, error) {
 	// Every caller (rotation, EndpointHead, ConfirmedNonce, GasPrice, receipts)
 	// must be bounded: a node that accepts the connection but never answers
 	// otherwise holds the sweep and its advisory lock for the whole run budget.
@@ -367,36 +486,116 @@ func (p *Pool) callOne(ctx context.Context, endpoint, method string, params any)
 	if err != nil {
 		return nil, &Failure{Kind: "request", Host: host}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
+	resp, err := p.post(ctx, endpoint, body, method, maxWait)
+	switch {
+	case err == nil:
+	case errors.Is(err, errBuildRequest):
 		return nil, &Failure{Kind: "request", Host: host}
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := p.client.Do(req)
-	if err != nil {
+	case errors.Is(err, errLocalRateLimit):
+		// The adaptive limiter refused the call; the node was not asked.
+		return nil, &Failure{Kind: "http", HTTPStatus: http.StatusTooManyRequests, Host: host, Throttled: true}
+	default:
 		failure := NewTransportFailure(err)
 		failure.Host = host
 		return nil, failure
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, &Failure{Kind: "http", HTTPStatus: resp.StatusCode, Host: host}
+		failure := &Failure{Kind: "http", HTTPStatus: resp.StatusCode, Host: host}
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		// Providers refuse an oversized eth_getLogs with HTTP 400/413/422 and say
+		// the limit in the body ("ranges over 100 blocks are not supported on
+		// free plan"), and answer 402/429/503 when the daily allowance or the
+		// prepaid balance is gone ("daily request limit reached", "Insufficient RU
+		// balance"). Keep what they said: the pool learns limits and quota from it.
+		switch resp.StatusCode {
+		case http.StatusBadRequest, http.StatusPaymentRequired, http.StatusRequestEntityTooLarge,
+			http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+			annotateFromErrorBody(failure, errBody)
+		}
+		if resp.StatusCode == http.StatusPaymentRequired {
+			// 402 is "payment required": the plan's allowance or the prepaid balance
+			// is spent, whatever the body (some providers send none). Waiting seconds
+			// cannot help, so it gets the long quota cooldown and the rotation moves
+			// on, instead of asking again at the next call.
+			failure.Quota = true
+		}
+		return nil, failure
 	}
 	var decoded rpcResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&decoded); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&decoded); err != nil {
 		return nil, &Failure{Kind: "response", Host: host}
 	}
 	if decoded.Error != nil {
 		// Keep the node's text only as a sanitised diagnostic: Error() stays a
 		// fixed phrase so a durable record can never carry endpoint credentials.
+		// The node controls this text: bound it before anything runs over it.
+		message := truncateNodeMessage(decoded.Error.Message)
+		reason, limit := classifyRemoteDetail(message)
 		return nil, &Failure{Kind: "remote", RPCCode: decoded.Error.Code,
-			Reason: classifyRemote(decoded.Error.Message), Message: decoded.Error.Message, Host: host}
+			Reason: reason, Message: message, Host: host, SpanLimit: limit}
 	}
 	if method == "eth_getLogs" && !validLogsResult(decoded.Result) {
 		return nil, &Failure{Kind: "response", Host: host}
 	}
 	return decoded.Result, nil
+}
+
+// maxResponseBytes bounds what one answer is read as. It applies to the
+// DECOMPRESSED stream (the client asks for gzip), so a small body on the wire
+// cannot expand into more memory than this. An answer that does not fit fails as
+// "response", which the scanner answers by splitting the query: that is how an
+// unfiltered eth_getLogs over a busy range (tens of MB) is meant to end.
+const maxResponseBytes = 8 << 20
+
+// maxDrainBytes is how much of an unread answer is discarded so its connection
+// can be reused. Go keeps a connection only when the body was read to its end;
+// a JSON decoder stops at the closing brace, before a chunked body's terminator.
+const maxDrainBytes = 64 << 10
+
+func closeBody(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBytes))
+	_ = body.Close()
+}
+
+// errBuildRequest is post's report that the request could not even be built.
+var errBuildRequest = errors.New("rpc request could not be built")
+
+// post sends one JSON-RPC request.
+//
+// A method that is not on the read-only list goes on a fresh connection and is
+// never sent a second time here: it may change chain state, and "the connection
+// failed" does not say whether the node saw it (that stays a question for the
+// receipt check, exactly as before connections were reused).
+//
+// A read-only method that fails on a REUSED connection with the signature of a
+// connection the server closed while it sat idle is sent once more on a new one.
+// Repeating a read cannot change anything, and without it every idle-timeout race
+// would surface as a failed scan batch. A failure on a connection that was new
+// proves nothing about staleness and is not retried; neither is a timeout.
+func (p *Pool) post(ctx context.Context, endpoint string, body []byte, method string, maxWait time.Duration) (*http.Response, error) {
+	readOnly := isReadOnlyMethod(method)
+	resp, reused, err := p.postOnce(ctx, endpoint, body, callHint{fresh: !readOnly, maxWait: maxWait})
+	if err == nil || !readOnly || !reused || ctx.Err() != nil || !isStaleConnError(err) {
+		return resp, err
+	}
+	resp, _, err = p.postOnce(ctx, endpoint, body, callHint{fresh: true, staleRetry: true, maxWait: maxWait})
+	return resp, err
+}
+
+// postOnce is one attempt; it reports whether the attempt rode a reused connection.
+func (p *Pool) postOnce(ctx context.Context, endpoint string, body []byte, hint callHint) (*http.Response, bool, error) {
+	var reused atomic.Bool
+	reqCtx := httptrace.WithClientTrace(context.WithValue(ctx, callHintKey{}, hint), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
+	})
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, false, errBuildRequest
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.client.Do(req)
+	return resp, reused.Load(), err
 }
 
 // endpointHost extracts the hostname of a configured endpoint for safe logging.

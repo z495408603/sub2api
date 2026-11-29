@@ -10,10 +10,13 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"filippo.io/age"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/spf13/viper"
 	"golang.org/x/net/http/httpguts"
 )
@@ -27,6 +30,49 @@ const (
 	DatabaseMigrationModeApply    = "apply"
 	DatabaseMigrationModeValidate = "validate"
 )
+
+// 会话绑定指纹（security.session_binding_mode）允许的取值。
+// 绑定指纹用于把会话限制在签发时的客户端网络环境上：
+//   - off: 不计算也不校验绑定（仅作为回滚开关）；
+//   - loose: IPv4 按 /24、IPv6 按 /64 归一后与 User-Agent 一起哈希（默认，容忍同一网段内的 IP 漂移）；
+//   - strict: 完整 IP 与 User-Agent 一起哈希（任意变化即失效）。
+const (
+	SessionBindingModeOff    = "off"
+	SessionBindingModeLoose  = "loose"
+	SessionBindingModeStrict = "strict"
+)
+
+// 会话指纹不一致时的处置方式（security.session_binding_on_mismatch）：
+//   - rebind: 只放行「浏览器家族 + 系统家族没变、只是 IP 变了」的刷新，并用当前指纹重新绑定新令牌
+//     （默认；换网段/浏览器升级不掉线）；家族变了仍撤销。只对首次出示的当前令牌生效——
+//     已被轮换掉的旧令牌在宽限窗口内再次出现，指纹不一致一律按重放处理。access token 校验仍返回 401，
+//     由前端刷新后重绑；
+//   - revoke: 撤销整个会话家族，必须重新登录（升级前的旧行为，要严格的用这个）。
+const (
+	SessionBindingOnMismatchRebind = "rebind"
+	SessionBindingOnMismatchRevoke = "revoke"
+)
+
+// refresh token / 登录会话寿命的默认值。配置默认值与服务层对「手写 Config」的
+// 防御性回退共用同一组常量，避免两处各写一个数字。
+const (
+	// DefaultRefreshTokenExpireDays 是每枚 refresh token 的滑动有效期（天）。
+	DefaultRefreshTokenExpireDays = 14
+	// DefaultSessionMaxLifetimeDays 是登录会话从首次登录起的绝对寿命上限（天）。
+	DefaultSessionMaxLifetimeDays = 90
+	// DefaultRefreshTokenReuseLeewaySeconds 是已轮换 refresh token 的「重试宽限」（秒）。
+	// 窗口越长越容易被踩点（偷到令牌的人抢在受害者之前换一次，受害者随后带着旧令牌回来仍落在窗口内），
+	// 所以取 30 秒：覆盖「响应丢失后立刻重试」，不覆盖「过一会儿再试」。
+	DefaultRefreshTokenReuseLeewaySeconds = 30
+	// MaxRefreshTokenReuseLeewaySeconds 是宽限的上限：再大就等于关掉重放检测。
+	MaxRefreshTokenReuseLeewaySeconds = 120
+)
+
+// DefaultKeyRotationCutoff is the default value of security.key_rotation_cutoff.
+// Active API keys created before this instant are treated as potentially leaked
+// by the key-rotation gate and must be rotated (or put behind an IP allowlist)
+// before the user may redeem codes or top up.
+const DefaultKeyRotationCutoff = "2026-11-21T00:00:00+08:00"
 
 // 使用量记录队列溢出策略
 const (
@@ -111,7 +157,18 @@ type Config struct {
 	Idempotency             IdempotencyConfig             `mapstructure:"idempotency"`
 	BatchImage              BatchImageConfig              `mapstructure:"batch_image"`
 	ImageStorage            ImageStorageConfig            `mapstructure:"image_storage"`
+	Backup                  BackupConfig                  `mapstructure:"backup"`
 	Plugins                 PluginConfig                  `mapstructure:"plugins"`
+	Subsite                 SubsiteConfig                 `mapstructure:"subsite"`
+}
+
+// SubsiteConfig 控制分站边缘层认证、DNS CNAME 目标、保留域名与 On-Demand TLS 签发限流。
+type SubsiteConfig struct {
+	EdgeSecret                 string   `mapstructure:"edge_secret"`
+	CnameTarget                string   `mapstructure:"cname_target"`
+	ReservedDomains            []string `mapstructure:"reserved_domains"`
+	TLSCertRatePerDomainPerDay int      `mapstructure:"tls_cert_rate_per_domain_per_day"`
+	TLSCertGlobalPerMinute     int      `mapstructure:"tls_cert_global_per_minute"`
 }
 
 // PluginConfig 控制管理员手动上传的本地进程插件。
@@ -296,6 +353,68 @@ func (c *ImageStorageConfig) MissingCredentialKeys() []string {
 		missing = append(missing, "image_storage.secret_access_key")
 	}
 	return missing
+}
+
+// BackupConfig tunes the built-in database backup. Every field defaults to its
+// zero value, which keeps the original behaviour: a full pg_dump --clean
+// --if-exists, default gzip, no encryption, no size limit.
+type BackupConfig struct {
+	// PgDumpPath overrides the pg_dump executable; empty resolves "pg_dump" via PATH.
+	PgDumpPath string `mapstructure:"pg_dump_path"`
+	// ExcludeTableData lists tables (name or schema.name) whose rows are not
+	// dumped while their schema still is. A non-empty list switches the backup to
+	// the partial "critical snapshot" mode.
+	ExcludeTableData []string `mapstructure:"exclude_table_data"`
+	// AgeRecipients are age X25519 public keys (age1...). When set, the archive is
+	// encrypted to them before it leaves the host; when unset nothing is encrypted.
+	AgeRecipients []string `mapstructure:"age_recipients"`
+	// MaxArchiveBytes aborts a backup whose archive on disk (after compression and
+	// encryption) grows past this size. 0 means no limit.
+	MaxArchiveBytes int64 `mapstructure:"max_archive_bytes"`
+}
+
+// backupExcludeTablePattern only admits "table" or "schema.table" made of plain
+// identifier characters: no wildcards, quotes, dashes or spaces. pg_dump still
+// folds an unquoted name to lower case and silently ignores an entry that matches
+// no table (a partitioned table's children included), so a size limit, not this
+// pattern, is what bounds a snapshot whose exclude list is wrong.
+var backupExcludeTablePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
+
+// normalizeAndValidate trims the values and rejects anything unsafe. Error
+// messages carry only the key and entry index, never the offending value: an
+// age private key pasted into age_recipients must not end up in a log.
+func (b *BackupConfig) normalizeAndValidate() error {
+	b.PgDumpPath = strings.TrimSpace(b.PgDumpPath)
+	b.ExcludeTableData = normalizeStringSlice(b.ExcludeTableData)
+	b.AgeRecipients = normalizeStringSlice(b.AgeRecipients)
+
+	// The path becomes an argument of nice(1) in partial mode, so a leading dash
+	// would be parsed as a nice option.
+	if strings.HasPrefix(b.PgDumpPath, "-") {
+		return fmt.Errorf("backup.pg_dump_path must not start with '-'")
+	}
+	for i, table := range b.ExcludeTableData {
+		if !backupExcludeTablePattern.MatchString(table) {
+			return fmt.Errorf("backup.exclude_table_data[%d] must be a table or schema.table name using only letters, digits and underscores", i)
+		}
+	}
+	for i, recipient := range b.AgeRecipients {
+		if _, err := age.ParseX25519Recipient(recipient); err != nil {
+			return fmt.Errorf("backup.age_recipients[%d] is not a valid age X25519 public key", i)
+		}
+	}
+	if b.MaxArchiveBytes < 0 {
+		return fmt.Errorf("backup.max_archive_bytes must be non-negative")
+	}
+	// A critical snapshot carries users, API keys and upstream credentials, so it
+	// must never be uploaded as plaintext. An empty list (a misspelt variable name,
+	// a secret injected as an empty string, only blanks and separators) is refused
+	// here instead of being read as "encryption off"; the backup service checks it
+	// again right before pg_dump starts.
+	if len(b.ExcludeTableData) > 0 && len(b.AgeRecipients) == 0 {
+		return fmt.Errorf("backup.age_recipients must hold at least one age X25519 public key when backup.exclude_table_data is set")
+	}
+	return nil
 }
 
 type LinuxDoConnectConfig struct {
@@ -666,6 +785,9 @@ type TokenRefreshConfig struct {
 	CycleTimeoutSeconds int `mapstructure:"cycle_timeout_seconds"`
 }
 
+// DefaultPricingFallbackFile 是模型定价回退文件的默认相对路径。
+const DefaultPricingFallbackFile = "./resources/model-pricing/model_prices_and_context_window.json"
+
 type PricingConfig struct {
 	// 价格数据远程URL（默认使用LiteLLM镜像）
 	RemoteURL string `mapstructure:"remote_url"`
@@ -684,18 +806,26 @@ type PricingConfig struct {
 }
 
 type ServerConfig struct {
-	Host                     string    `mapstructure:"host"`
-	Port                     int       `mapstructure:"port"`
-	Mode                     string    `mapstructure:"mode"`                  // debug/release
-	EnableServerTiming       bool      `mapstructure:"enable_server_timing"`  // Admin UI Server-Timing response header
-	FrontendURL              string    `mapstructure:"frontend_url"`          // 前端基础 URL，用于生成邮件中的外部链接
-	ReadHeaderTimeout        int       `mapstructure:"read_header_timeout"`   // 读取请求头超时（秒）
-	MaxHeaderBytes           int       `mapstructure:"max_header_bytes"`      // 请求头最大字节数（HTTP/2 映射为 header-list 上限）
-	IdleTimeout              int       `mapstructure:"idle_timeout"`          // 空闲连接超时（秒）
-	TrustedProxies           []string  `mapstructure:"trusted_proxies"`       // 可信代理列表（CIDR/IP）
-	TrustedProxiesConfigured bool      `mapstructure:"-" json:"-" yaml:"-"`   // 是否显式配置了可信代理列表
-	MaxRequestBodySize       int64     `mapstructure:"max_request_body_size"` // 全局最大请求体限制
-	H2C                      H2CConfig `mapstructure:"h2c"`                   // HTTP/2 Cleartext 配置
+	// DelegatePayments leaves payment and wallet operations to a separate backend.
+	DelegatePayments         bool     `mapstructure:"delegate_payments"`
+	Host                     string   `mapstructure:"host"`
+	Port                     int      `mapstructure:"port"`
+	Mode                     string   `mapstructure:"mode"`                  // debug/release
+	EnableServerTiming       bool     `mapstructure:"enable_server_timing"`  // Admin UI Server-Timing response header
+	FrontendURL              string   `mapstructure:"frontend_url"`          // 前端基础 URL，用于生成邮件中的外部链接
+	ReadHeaderTimeout        int      `mapstructure:"read_header_timeout"`   // 读取请求头超时（秒）
+	MaxHeaderBytes           int      `mapstructure:"max_header_bytes"`      // 请求头最大字节数（HTTP/2 映射为 header-list 上限）
+	IdleTimeout              int      `mapstructure:"idle_timeout"`          // 空闲连接超时（秒）
+	TrustedProxies           []string `mapstructure:"trusted_proxies"`       // 可信代理列表（CIDR/IP）
+	TrustedProxiesConfigured bool     `mapstructure:"-" json:"-" yaml:"-"`   // 是否显式配置了可信代理列表
+	MaxRequestBodySize       int64    `mapstructure:"max_request_body_size"` // 全局最大请求体限制
+	// SettingsInjectionCacheTTLSeconds bounds how long a replica may serve the
+	// rendered index.html (which embeds window.__APP_CONFIG__) without re-reading
+	// settings. It is the fallback for a lost cross-instance invalidation, so keep
+	// it short: two replicas injecting different flags for the same site is a
+	// production incident, not a cosmetic delay.
+	SettingsInjectionCacheTTLSeconds int       `mapstructure:"settings_injection_cache_ttl_seconds"`
+	H2C                              H2CConfig `mapstructure:"h2c"` // HTTP/2 Cleartext 配置
 }
 
 // H2CConfig HTTP/2 Cleartext 配置
@@ -739,15 +869,94 @@ type SecurityConfig struct {
 	CSP                    CSPConfig            `mapstructure:"csp"`
 	ProxyFallback          ProxyFallbackConfig  `mapstructure:"proxy_fallback"`
 	ProxyProbe             ProxyProbeConfig     `mapstructure:"proxy_probe"`
-	// TrustForwardedIPForAPIKeyACL enables legacy raw forwarded-header takeover.
-	// When disabled, server.trusted_proxies is authoritative for all client-IP consumers.
+	// TrustForwardedIPForAPIKeyACL enables the legacy forwarded-header
+	// compatibility mode. Headers are only trusted when the TCP peer is in
+	// server.trusted_proxies, and X-Forwarded-For is read right-to-left.
+	// When disabled, server.trusted_proxies is authoritative for all client-IP
+	// consumers.
 	TrustForwardedIPForAPIKeyACL bool `mapstructure:"trust_forwarded_ip_for_api_key_acl"`
+	// KeyRotationGateEnabled forces a user whose active API keys may all be
+	// leaked (created before KeyRotationCutoff and without an IP allowlist) to
+	// rotate a key or configure an IP allowlist before redeeming codes or
+	// topping up. Defaults to true; set false to roll the gate back.
+	KeyRotationGateEnabled bool `mapstructure:"key_rotation_gate_enabled"`
+	// KeyRotationCutoff is the RFC3339 instant that separates "possibly leaked"
+	// API keys from rotated ones. Defaults to config.DefaultKeyRotationCutoff.
+	KeyRotationCutoff string `mapstructure:"key_rotation_cutoff"`
+	// SessionBindingMode controls how the session binding fingerprint is
+	// computed and whether it is enforced at all. See SessionBindingMode*
+	// constants. Defaults to "loose"; set "off" to roll the binding back.
+	SessionBindingMode string `mapstructure:"session_binding_mode"`
+	// SessionBindingOnMismatch decides what a fingerprint mismatch does: "rebind"
+	// (default) lets a refresh through when only the IP changed (browser family and OS
+	// family unchanged) and re-binds the freshly issued tokens to the current fingerprint;
+	// "revoke" revokes the whole session family and forces a new login (the behaviour
+	// before rebind existed). See SessionBindingOnMismatch*.
+	SessionBindingOnMismatch string `mapstructure:"session_binding_on_mismatch"`
+	// OAuthCodeExchangeEnabled makes the GitHub / Google OAuth callbacks
+	// redirect the browser with a single-use, 60-second code instead of
+	// putting the access / refresh tokens in the URL fragment. The frontend
+	// exchanges the code through POST /api/v1/auth/oauth/exchange. Defaults to
+	// true; set false to fall back to the legacy fragment flow for one release.
+	OAuthCodeExchangeEnabled bool `mapstructure:"oauth_code_exchange_enabled"`
+	// AuthSubjectPlaintextDualWrite keeps writing the legacy plaintext subject
+	// columns (auth_identities.provider_subject, auth_identity_channels.channel_subject,
+	// pending_auth_sessions.provider_subject) next to the keyed blind index.
+	// Default false: new rows only persist provider_subject_hash / prefix, so a
+	// database dump cannot be reversed into third-party subjects (email included).
+	// Reads keep the hash-first + plaintext fallback path, so rows written before
+	// the backfill still resolve. Set true only as a transitional switch while
+	// older binaries are still running, or to roll the default back.
+	AuthSubjectPlaintextDualWrite bool `mapstructure:"auth_subject_plaintext_dual_write"`
 	// HoneypotExemptNets lists CIDRs/IPs belonging to the operator's own edge.
 	// They are never banned by the scanner trap. Kept in config so real
 	// addresses never land in this public repository.
 	HoneypotExemptNets            []string                                   `mapstructure:"honeypot_exempt_nets" json:"-" yaml:"-"`
 	ForwardedClientIPHeaders      []string                                   `mapstructure:"forwarded_client_ip_headers" json:"forwarded_client_ip_headers" yaml:"forwarded_client_ip_headers"`
 	forwardedClientIPSettingsLive *atomic.Pointer[ForwardedClientIPSettings] `mapstructure:"-" json:"-" yaml:"-"`
+}
+
+// NormalizeSessionBindingMode 归一化并校验 security.session_binding_mode。
+func NormalizeSessionBindingMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", SessionBindingModeLoose:
+		return SessionBindingModeLoose, nil
+	case SessionBindingModeOff:
+		return SessionBindingModeOff, nil
+	case SessionBindingModeStrict:
+		return SessionBindingModeStrict, nil
+	default:
+		return "", fmt.Errorf("security.session_binding_mode must be one of: off, loose, strict")
+	}
+}
+
+// SessionBindingLoose 报告会话指纹是否按网段归一（loose 模式）。
+func (c *Config) SessionBindingLoose() bool {
+	return c != nil && strings.EqualFold(strings.TrimSpace(c.Security.SessionBindingMode), SessionBindingModeLoose)
+}
+
+// NormalizeSessionBindingOnMismatch 归一化并校验 security.session_binding_on_mismatch；
+// 空值取默认的 rebind。
+func NormalizeSessionBindingOnMismatch(action string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "", SessionBindingOnMismatchRebind:
+		return SessionBindingOnMismatchRebind, nil
+	case SessionBindingOnMismatchRevoke:
+		return SessionBindingOnMismatchRevoke, nil
+	default:
+		return "", fmt.Errorf("security.session_binding_on_mismatch must be one of: rebind, revoke")
+	}
+}
+
+// SessionBindingRevokeOnMismatch 报告指纹不一致时是否撤销整个会话家族（仅显式配置 revoke 时为 true；
+// 空值与未知值都按默认的 rebind 处理，手写 Config 的测试与旧部署因此不会被意外踢下线）。
+func (c *Config) SessionBindingRevokeOnMismatch() bool {
+	return c != nil && strings.EqualFold(strings.TrimSpace(c.Security.SessionBindingOnMismatch), SessionBindingOnMismatchRevoke)
+}
+
+// SessionBindingDisabled 报告会话绑定是否被显式关闭。
+func (c *Config) SessionBindingDisabled() bool {
+	return c != nil && strings.EqualFold(strings.TrimSpace(c.Security.SessionBindingMode), SessionBindingModeOff)
 }
 
 func NormalizeForwardedClientIPHeaders(headers []string) ([]string, error) {
@@ -808,6 +1017,32 @@ func (c *Config) ForwardedClientIPTrustEnabled() bool {
 	return c != nil && c.TrustForwardedIPForAPIKeyACL()
 }
 
+// KeyRotationGateSettings returns the effective key-rotation gate switch and
+// cutoff. An empty or unparsable cutoff falls back to
+// DefaultKeyRotationCutoff so a typo cannot silently switch the gate off for
+// every API key. Validate() rejects an unparsable value at startup; the
+// fallback only covers programmatically constructed configs (tests, embedders).
+func (c *Config) KeyRotationGateSettings() (enabled bool, cutoff time.Time) {
+	if c == nil {
+		return true, DefaultKeyRotationCutoffTime()
+	}
+	enabled = c.Security.KeyRotationGateEnabled
+	if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(c.Security.KeyRotationCutoff)); err == nil {
+		return enabled, parsed
+	}
+	return enabled, DefaultKeyRotationCutoffTime()
+}
+
+// DefaultKeyRotationCutoffTime returns DefaultKeyRotationCutoff as a time value.
+func DefaultKeyRotationCutoffTime() time.Time {
+	parsed, err := time.Parse(time.RFC3339, DefaultKeyRotationCutoff)
+	if err != nil {
+		// The constant is compile-time data; a failure here is a programming error.
+		panic(fmt.Sprintf("invalid DefaultKeyRotationCutoff %q: %v", DefaultKeyRotationCutoff, err))
+	}
+	return parsed
+}
+
 func (c *Config) SetForwardedClientIPSettings(enabled bool, headers []string) {
 	if c == nil {
 		return
@@ -837,6 +1072,11 @@ type URLAllowlistConfig struct {
 	AllowPrivateHosts bool     `mapstructure:"allow_private_hosts"`
 	// 关闭 URL 白名单校验时，是否允许 http URL（默认只允许 https）
 	AllowInsecureHTTP bool `mapstructure:"allow_insecure_http"`
+	// UpstreamChannelAllowPrivateHosts 显式允许管理员把「上游渠道站点地址」
+	// 与验证码节点填成私网/环回地址（默认 false）。
+	// 上游渠道会被服务端主动请求，允许内网地址等于开了一个内网探测/请求原语；
+	// 只有确实在内网部署中转站点时才应打开。
+	UpstreamChannelAllowPrivateHosts bool `mapstructure:"upstream_channel_allow_private_hosts"`
 }
 
 type ResponseHeaderConfig struct {
@@ -917,10 +1157,55 @@ type BillingConfig struct {
 	// BalancePreauthorizationEnabled controls request-time balance holds. When
 	// disabled, completed usage is still charged by the normal settlement path.
 	BalancePreauthorizationEnabled bool `mapstructure:"balance_preauthorization_enabled"`
+	// BalanceMergeSettlementEnabled routes completed balance charges through the
+	// durable billing_balance_settlements queue instead of issuing one
+	// UPDATE users SET balance per request. The queue worker coalesces all pending
+	// charges of the same user into a single balance update, which removes the
+	// users.balance row-lock queue that serialises a single user's concurrent
+	// requests. Off (default) keeps the legacy per-request synchronous UPDATE.
+	//
+	// Amounts, the final balance and failure behaviour are identical in both
+	// modes; only the moment at which users.balance becomes visible moves from
+	// "inside the request's billing transaction" to "the next settlement flush"
+	// (bounded by the worker poll interval). Roll back by setting the env to
+	// false and restarting: the worker keeps running, so queued charges still
+	// drain.
+	BalanceMergeSettlementEnabled bool `mapstructure:"balance_merge_settlement_enabled"`
+	// BalanceMergeSettlementMaxBacklog caps the number of charges waiting in the
+	// merge-settlement queue. Only meaningful while BalanceMergeSettlementEnabled
+	// is true: once the pending row count exceeds it, new requests on this process
+	// are charged synchronously again (the exact code path used when the switch is
+	// off) until the backlog drops below half of it. Rows already queued keep
+	// being settled by the worker, none is lost or charged twice. 0 disables the
+	// row-count trigger.
+	BalanceMergeSettlementMaxBacklog int `mapstructure:"balance_merge_settlement_max_backlog"`
+	// BalanceMergeSettlementMaxAgeSeconds is the age trigger of the same guard:
+	// when the oldest pending charge has waited longer than this, new requests are
+	// charged synchronously until it drops below half of it. 0 disables the age
+	// trigger.
+	BalanceMergeSettlementMaxAgeSeconds int `mapstructure:"balance_merge_settlement_max_age_seconds"`
 	// MinimumBalanceReserve is the conservative preflight floor for balance billing.
 	// Requests in balance mode are rejected when the cached balance is below this
 	// amount, even if it is still positive. Set to 0 to keep the legacy balance > 0 gate.
 	MinimumBalanceReserve float64 `mapstructure:"minimum_balance_reserve"`
+	// OpenAIIncompleteInputCacheReadPercent is the share (0-100) of an estimated
+	// input that is priced as a cache read when an OpenAI-family stream ends
+	// without a usage report (client disconnect, upstream EOF, mid-stream break).
+	// The default is 0: an estimate never invents a cache discount. That matches
+	// the upstream new-api abnormal-end fallback, which bills the whole prompt
+	// (including cache hits) at the plain input price, so the operator no longer
+	// absorbs the difference (issue #456). Set 95 to restore the pre-#456
+	// heuristic. Reported usage is never re-split; this only affects estimates.
+	OpenAIIncompleteInputCacheReadPercent int `mapstructure:"openai_incomplete_input_cache_read_percent"`
+	// AnthropicIncompleteInputCacheReadPercent is the share (0-100) of an estimated
+	// input priced as cache read when an Anthropic-family request ends without a usage
+	// report (client disconnect or mid-stream break). Default is 0 (plain input price)
+	// so estimates do not invent a ~7-10x cache discount before message_start arrives.
+	AnthropicIncompleteInputCacheReadPercent int `mapstructure:"anthropic_incomplete_input_cache_read_percent"`
+	// GeminiIncompleteInputCacheReadPercent is the share (0-100) of an estimated
+	// input priced as cache read when a Gemini/Antigravity request ends without a usage
+	// report. Default is 0 (plain input price).
+	GeminiIncompleteInputCacheReadPercent int `mapstructure:"gemini_incomplete_input_cache_read_percent"`
 	// UserPlatformQuotaCacheTTLSeconds 用户 × 平台 quota 缓存 TTL（秒），默认 86400=1天，覆盖典型 daily 窗口。
 	// 消费点：
 	//   - billing_cache_service.cacheWriteWorker 异步累加
@@ -1006,7 +1291,8 @@ type GatewayConfig struct {
 	ResponseHeaderTimeout int `mapstructure:"response_header_timeout"`
 	// OpenAIResponseHeaderTimeout: OpenAI/Codex 上游等待响应头的超时时间（秒），0表示无超时
 	// OpenAI/Codex 请求可能在上游排队较久；默认不使用通用响应头超时截断。
-	OpenAIResponseHeaderTimeout int `mapstructure:"openai_response_header_timeout"`
+	OpenAIResponseHeaderTimeout         int  `mapstructure:"openai_response_header_timeout"`
+	DisableOpenAITransportErrorCooldown bool `mapstructure:"disable_openai_transport_error_cooldown"`
 	// GrokResponseHeaderTimeout bounds the pre-first-byte wait for xAI/Grok.
 	// A zero value uses the provider-safe default instead of the generic gateway timeout.
 	GrokResponseHeaderTimeout int `mapstructure:"grok_response_header_timeout"`
@@ -1015,8 +1301,15 @@ type GatewayConfig struct {
 	// OpenAIHighEffortFirstOutputTimeoutSeconds: high/xhigh/max 推理的首个语义输出超时（秒）。
 	// 0 表示回退到 OpenAIFirstOutputTimeoutSeconds。
 	OpenAIHighEffortFirstOutputTimeoutSeconds int `mapstructure:"openai_high_effort_first_output_timeout_seconds"`
+	// MinOutputTokens 是协议转换时 max_output_tokens 的下限。太小的值会让上游
+	// 直接 400，所以转换层不会发出比这个更小的 cap。默认 128，最低 16。
+	MinOutputTokens int `mapstructure:"min_output_tokens"`
 	// 请求体最大字节数，用于网关请求体大小限制
 	MaxBodySize int64 `mapstructure:"max_body_size"`
+	// MaxSameAccountRetriesGemini 是 Gemini 三条转发路径对可重试上游错误
+	// （429/5xx 等）在同一账号上的重试次数，不含首次请求。默认 4（即每号最多 5 次
+	// 请求），范围 0-10；调小可以让调度更快换号，代价是单号容忍瞬时报错的能力下降。
+	MaxSameAccountRetriesGemini int `mapstructure:"max_same_account_retries_gemini"`
 	// TextMaxBodySize limits endpoints that cannot carry inline image/video payloads.
 	TextMaxBodySize int64 `mapstructure:"text_max_body_size"`
 	// 非流式上游响应体读取上限（字节），用于防止无界读取导致内存放大
@@ -1160,6 +1453,14 @@ type GatewayConfig struct {
 	// Gemini 账户切换最大次数（Gemini 平台单独配置，因 API 限制更严格）
 	MaxAccountSwitchesGemini int `mapstructure:"max_account_switches_gemini"`
 
+	// AccountCircuitBreaker: 账号错误率断路器。每个账号维护一个进程内滑动窗口，
+	// 窗口内上游尝试的失败率过高时把该账号临时停止调度一小段时间，到期自动恢复。
+	AccountCircuitBreaker AccountCircuitBreakerConfig `mapstructure:"account_circuit_breaker"`
+
+	// RetryGuard: 单个客户端请求的重试/故障转移硬上限（总尝试次数、总耗时、同账号退避）
+	// 以及网关自身 503/429 的 Retry-After 区间。
+	RetryGuard GatewayRetryGuardConfig `mapstructure:"retry_guard"`
+
 	// Antigravity 429 fallback 限流时间（分钟），解析重置时间失败时使用
 	AntigravityFallbackCooldownMinutes int `mapstructure:"antigravity_fallback_cooldown_minutes"`
 
@@ -1187,6 +1488,63 @@ type GatewayConfig struct {
 	// CNProviders: 国产 OpenAI 兼容供应商（kimi/zhipu/deepseek）的余额检测配置。
 	// 仅作用于 payg（按量付费）账号：周期探测余额，低于阈值则临时停调。
 	CNProviders GatewayCNProvidersConfig `mapstructure:"cn_providers"`
+}
+
+// AccountCircuitBreakerConfig 控制账号错误率断路器（gateway.account_circuit_breaker.*）。
+//
+// 口径：窗口内「对该账号发起的上游尝试」数 >= MinRequests，且失败数/尝试数 严格大于 ErrorRate
+// 时熔断：账号被写成临时不可调度 CooldownSeconds 秒，到期自动恢复。每个进程只看自己的流量。
+// 失败 = 连接/传输错误、上游响应超时、上游 5xx、429、401/402/403/407；客户端断开、
+// 本地 ctx 取消/超时、Grok 内容安全 403、Antigravity 容量不足 503 不计入失败。
+// 同一个客户端请求在同一账号上无论重试几次只算一个样本（最后一次的结果）。
+// 环境变量形如 GATEWAY_ACCOUNT_CIRCUIT_BREAKER_ENABLED；enabled 只接受 true/false
+// （viper 不认 yes/no/on/off，写了会让配置加载失败）。
+type AccountCircuitBreakerConfig struct {
+	// Enabled 总开关；false 时不记录、不熔断。
+	Enabled bool `mapstructure:"enabled"`
+	// WindowSeconds 滑动窗口长度（秒），内部切成 10 个桶。
+	WindowSeconds int `mapstructure:"window_seconds"`
+	// ErrorRate 触发熔断的失败率阈值，取值 (0,1)，严格大于才触发（恰好等于不触发）。
+	// 写成 (1,100) 之间的数会被按百分数解释（95 -> 0.95）并在启动日志里告警。
+	ErrorRate float64 `mapstructure:"error_rate"`
+	// MinRequests 窗口内至少这么多次尝试才允许熔断（样本不足不熔断）；低于 5 的值会被提到 5。
+	MinRequests int `mapstructure:"min_requests"`
+	// CooldownSeconds 熔断后临时不可调度的秒数。
+	CooldownSeconds int `mapstructure:"cooldown_seconds"`
+	// BackoffEnabled 打开后，同一账号在窗口内连续再次熔断时冷却时间按 2 倍递增，
+	// 上限 MaxCooldownSeconds。默认关闭（每次都是 CooldownSeconds）。
+	BackoffEnabled     bool `mapstructure:"backoff_enabled"`
+	MaxCooldownSeconds int  `mapstructure:"max_cooldown_seconds"`
+	// ValveMinAccounts 是安全阀的参与账号门槛：同一平台参与统计的账号（含本账号、含 1 分钟内已被熔断的）
+	// 不少于这个数，并且没有任何一个健康账号（仍在接流量、样本数达标、自己不满足熔断条件、最近 2 个桶里
+	// 至少有一次成功）时，视为本机/网络问题而不是上游问题，不再继续熔断并打 ERROR 日志。
+	// 只要还有健康账号就照常熔断。
+	ValveMinAccounts int `mapstructure:"valve_min_accounts"`
+	// FastTripMinRequests 是快速熔断门槛：最近 2 个桶（约 30–60 秒）里样本数不少于该值且一次成功都没有，
+	// 就不等失败率在整个窗口里越线直接熔断（长期健康的账号突然全坏时，窗口会被旧的成功样本稀释）。0 = 关闭。
+	FastTripMinRequests int `mapstructure:"fast_trip_min_requests"`
+}
+
+// GatewayRetryGuardConfig 控制单个客户端请求的重试硬上限（gateway.retry_guard.*）。
+type GatewayRetryGuardConfig struct {
+	// MaxAttempts 单个请求最多向上游发起的尝试次数（同账号重试与换号都算）。
+	// 默认 30：填充调度要求候选账号都试过才把错误还给用户，上限要容得下这个预算。
+	// 想要等同于改动之前几乎不设限的行为，设成 1024。
+	MaxAttempts int `mapstructure:"max_attempts"`
+	// MaxElapsedSeconds 单个请求从「第一次上游失败」起，超过该秒数后不再发起新的尝试（默认 120）。
+	// 计时不含排队等并发槽位的时间，也不含第一次尝试本身的耗时（慢请求不会还没重试就被判超时）。
+	MaxElapsedSeconds int `mapstructure:"max_elapsed_seconds"`
+	// BackoffBaseMs / BackoffMaxMs 同账号重试的带抖动指数退避：base、2*base、4*base…，上限 max。
+	BackoffBaseMs int `mapstructure:"backoff_base_ms"`
+	BackoffMaxMs  int `mapstructure:"backoff_max_ms"`
+	// RetryAfterEnabled 关闭后网关自己生成的 503/429 一律不带 Retry-After（状态码与响应体始终不变）。
+	RetryAfterEnabled bool `mapstructure:"retry_after_enabled"`
+	// RetryAfterMinSeconds / RetryAfterMaxSeconds 是「没有可用账号」的 503 在拿不到熔断剩余冷却时的
+	// Retry-After 取值区间（秒，随机）；能拿到时用「剩余冷却 + 1–5 秒随机」（最多 30 秒）。
+	// 用户并发/队列已满的 429 固定 1–3 秒，重试预算用尽后透传上游 5xx 固定 5–10 秒；
+	// 额度/余额/Key 限流类 429 不带 Retry-After（等多久都不会好）。
+	RetryAfterMinSeconds int `mapstructure:"retry_after_min_seconds"`
+	RetryAfterMaxSeconds int `mapstructure:"retry_after_max_seconds"`
 }
 
 // APIKeyQueueConfig applies only to keys with a positive concurrency limit.
@@ -1696,10 +2054,30 @@ type RedisConfig struct {
 	ReadTimeoutSeconds int `mapstructure:"read_timeout_seconds"`
 	// WriteTimeoutSeconds: 写入超时，避免慢写入阻塞连接池
 	WriteTimeoutSeconds int `mapstructure:"write_timeout_seconds"`
-	// PoolSize: 连接池大小，控制最大并发连接数
+	// PoolSize: 连接池大小，控制最大并发连接数。
+	// 这也是背压阀：Redis 变慢时池子到顶后新请求在 PoolTimeoutMS 内取不到连接就快速失败，
+	// 而不是继续新建连接把已经很慢的 Redis 拖得更慢。
 	PoolSize int `mapstructure:"pool_size"`
-	// MinIdleConns: 最小空闲连接数，保持热连接减少冷启动延迟
+	// MinIdleConns: 最小空闲连接数，保持热连接减少冷启动延迟。
+	// 池会一直把空闲连接补足到这个数量（连接被回收后立刻补建），哪怕根本没有流量，所以保持小值（建议 <=16）。
 	MinIdleConns int `mapstructure:"min_idle_conns"`
+	// MaxIdleConns: 空闲连接上限；0 表示不限制。
+	// 连接用完归还时若空闲数已达上限，该连接会被直接关闭，所以突发期撑大的连接池会很快缩回来
+	// （多个请求同时归还时上限可能被多放过几条，后续请求每取放一次就会再关掉一条超限的）。
+	// go-redis 没有后台回收线程，ConnMaxIdleTime 只在取连接时惰性检查，流量大时 FIFO 轮转会让所有连接都保持“刚用过”，
+	// 因此 MaxIdleConns 是唯一不依赖流量的收缩手段。小于 MinIdleConns 时按 MinIdleConns 处理。
+	MaxIdleConns int `mapstructure:"max_idle_conns"`
+	// PoolFIFO: 空闲连接先进先出。默认 LIFO 下压在栈底的连接永远不会被取到，也就永远不会被 ConnMaxIdleTime/ConnMaxLifetime 检查到。
+	PoolFIFO bool `mapstructure:"pool_fifo"`
+	// PoolTimeoutMS: 连接池耗尽时等待空闲连接的最长时间（毫秒）。
+	// go-redis 对池超时默认重试 MaxRetries(3) 次，单条命令最坏等待约 (1+3)×该值。
+	PoolTimeoutMS int `mapstructure:"pool_timeout_ms"`
+	// ConnMaxIdleTimeSeconds: 空闲连接最长存活时间（秒），0 表示不按空闲时间回收；应小于 Redis 服务端的 timeout。
+	ConnMaxIdleTimeSeconds int `mapstructure:"conn_max_idle_time_seconds"`
+	// ConnMaxLifetimeSeconds: 连接最长存活时间（秒），0 表示不限制；实际到期时间带 ±10% 抖动，避免连接同一时刻集中重建。
+	ConnMaxLifetimeSeconds int `mapstructure:"conn_max_lifetime_seconds"`
+	// PoolStatsIntervalSeconds: 连接池状态日志间隔（秒），0 表示关闭。
+	PoolStatsIntervalSeconds int `mapstructure:"pool_stats_interval_seconds"`
 	// EnableTLS: 是否启用 TLS/SSL 连接
 	EnableTLS bool `mapstructure:"enable_tls"`
 }
@@ -1751,21 +2129,42 @@ type OpsMetricsCollectorCacheConfig struct {
 
 // UsageStatsCacheConfig controls the Redis cache in front of the dashboard and
 // usage aggregation queries. TTL is intentionally short: cached numbers may lag
-// freshly written usage logs by at most TTL.
+// freshly written usage logs by at most TTL. The one exception is one API key's
+// multi-day aggregate (/v1/usage reports, key usage panels), which is kept for a fixed
+// 15 minutes whenever TTL is shorter (repository.usageStatsKeyWindowTTL).
 type UsageStatsCacheConfig struct {
 	Enabled bool          `mapstructure:"enabled"`
 	TTL     time.Duration `mapstructure:"ttl"`
+	// MaxConcurrentLoads caps how many cache-miss aggregates of one user or API key (the usage page, the key
+	// list, /v1/usage) one process runs on the database at once; 0 means no cap. The surplus waits up to
+	// LoadQueueTimeout for a slot and is then answered 429 USAGE_STATS_BUSY (Retry-After: 2) instead of piling
+	// connections on. One user / API key holds at most max(2, MaxConcurrentLoads/4) slots at once.
+	MaxConcurrentLoads int `mapstructure:"max_concurrent_loads"`
+	// LoadQueueTimeout is how long a miss waits for one of those slots; 0 turns the surplus away at once.
+	LoadQueueTimeout time.Duration `mapstructure:"load_queue_timeout"`
 }
 
 type JWTConfig struct {
 	Secret     string `mapstructure:"secret"`
 	ExpireHour int    `mapstructure:"expire_hour"`
 	// AccessTokenExpireMinutes: Access Token有效期（分钟）
-	// - >0: 使用分钟配置（优先级高于 ExpireHour）
-	// - =0: 回退使用 ExpireHour（向后兼容旧配置）
+	// - >0: 使用分钟配置（优先级高于 ExpireHour），默认 60 分钟
+	// - =0: 回退使用 ExpireHour（仅用于显式回退的旧配置）
 	AccessTokenExpireMinutes int `mapstructure:"access_token_expire_minutes"`
-	// RefreshTokenExpireDays: Refresh Token有效期（天），默认30天
+	// RefreshTokenExpireDays: 每枚 Refresh Token 的滑动有效期（天），默认 14 天。
+	// 每次轮换都从「现在」起重新计算，所以只要 14 天内用过一次就一直保持登录，
+	// 闲置超过该天数才需要重新登录。会话的绝对寿命上限见 SessionMaxLifetimeDays。
 	RefreshTokenExpireDays int `mapstructure:"refresh_token_expire_days"`
+	// SessionMaxLifetimeDays: 登录会话从首次登录起的绝对寿命上限（天），默认 90。
+	// 轮换不会延长它，到期必须重新登录；不能小于 RefreshTokenExpireDays——小于时启动会自动抬高
+	// 到相等并打一条警告（不让升级后启动失败：旧版本把 refresh_token_expire_days 同时当绝对上限，
+	// 老部署可能只把它调大过）。
+	SessionMaxLifetimeDays int `mapstructure:"session_max_lifetime_days"`
+	// RefreshTokenReuseLeewaySeconds: 已轮换（已消费）的 Refresh Token 在被消费后的这段
+	// 时间内、由消费它的那个客户端（指纹一致）再次出示，视为「响应丢失后的合法重试」——
+	// 不撤销会话，再签发一对新令牌；别的客户端出示、超过宽限或名额用完的重放仍撤销整个会话家族。
+	// 默认 30 秒，0 = 关闭（旧行为：任何重放都撤销），上限 120 秒。
+	RefreshTokenReuseLeewaySeconds int `mapstructure:"refresh_token_reuse_leeway_seconds"`
 	// RefreshWindowMinutes: 刷新窗口（分钟），在Access Token过期前多久开始允许刷新
 	RefreshWindowMinutes int `mapstructure:"refresh_window_minutes"`
 }
@@ -1780,6 +2179,24 @@ type TotpConfig struct {
 	// EncryptionKeyPersistent marks an installation key loaded or persisted by
 	// database bootstrap. Process-local configuration defaults never set it.
 	EncryptionKeyPersistent bool `mapstructure:"-"`
+	// EncryptionKeySource records where the effective installation key came
+	// from after database bootstrap. Deployments should converge on
+	// TotpEncryptionKeySourceEnv; TotpEncryptionKeySourceDatabase is the
+	// transitional fallback for a key that still lives in security_secrets.
+	EncryptionKeySource string `mapstructure:"-"`
+}
+
+// TOTP installation key provenance. The database value is a migration
+// fallback only: the deployment environment is authoritative.
+const (
+	TotpEncryptionKeySourceEnv      = "env"
+	TotpEncryptionKeySourceDatabase = "database"
+)
+
+// EncryptionKeyUsesEnvironment reports whether the active key came from the
+// deployment environment (config file or TOTP_ENCRYPTION_KEY).
+func (c TotpConfig) EncryptionKeyUsesEnvironment() bool {
+	return c.EncryptionKeySource == TotpEncryptionKeySourceEnv
 }
 
 // HasPersistentEncryptionKey distinguishes a stable installation key from the
@@ -1883,13 +2300,14 @@ type DashboardAggregationConfig struct {
 	BackfillMaxDays int `mapstructure:"backfill_max_days"`
 	// Retention: 各表保留窗口（天）
 	Retention DashboardAggregationRetentionConfig `mapstructure:"retention"`
-	// RecomputeDays: 启动时重算最近 N 天
+	// RecomputeDays: 启动时重算最近 N 天；大于 0 时同时开启每小时一次的「最近 3 小时」迟到行自愈
 	RecomputeDays int `mapstructure:"recompute_days"`
 	// DimensionRollupsEnabled controls writing dimension-level usage rollups.
 	DimensionRollupsEnabled bool `mapstructure:"dimension_rollups_enabled"`
 	// ReadRollupsEnabled controls reading dimension-level usage rollups.
 	ReadRollupsEnabled bool `mapstructure:"read_rollups_enabled"`
-	// RollupStalenessSeconds is the maximum tolerated rollup lag before falling back to raw logs.
+	// RollupStalenessSeconds caps lag for a watermark from an earlier hour.
+	// Within the open hour, readers use covered closed hours and read the live tail from usage_logs.
 	RollupStalenessSeconds int `mapstructure:"rollup_staleness_seconds"`
 	// BackfillBatchHours bounds each dimension-rollup backfill query.
 	BackfillBatchHours int `mapstructure:"backfill_batch_hours"`
@@ -2157,12 +2575,17 @@ func setDefaults() {
 	viper.SetDefault("server.host", "0.0.0.0")
 	viper.SetDefault("server.port", 8080)
 	viper.SetDefault("server.mode", "release")
+	viper.SetDefault("server.delegate_payments", false)
 	viper.SetDefault("server.enable_server_timing", false)
 	viper.SetDefault("server.frontend_url", "")
 	viper.SetDefault("server.read_header_timeout", 10) // 10秒读取请求头
 	viper.SetDefault("server.max_header_bytes", 64*1024)
 	viper.SetDefault("server.idle_timeout", 120) // 120秒空闲超时
 	viper.SetDefault("server.max_request_body_size", int64(256*1024*1024))
+	// Rendered index.html cache TTL (seconds). Short on purpose: it caps how long
+	// a replica can keep injecting stale window.__APP_CONFIG__ when a settings
+	// invalidation broadcast never arrives.
+	viper.SetDefault("server.settings_injection_cache_ttl_seconds", 45)
 	// H2C 默认配置
 	viper.SetDefault("server.h2c.enabled", false)
 	viper.SetDefault("server.h2c.max_concurrent_streams", uint32(50))      // 50 个并发流
@@ -2222,6 +2645,9 @@ func setDefaults() {
 	})
 	viper.SetDefault("security.url_allowlist.crs_hosts", []string{})
 	viper.SetDefault("security.url_allowlist.allow_private_hosts", true)
+	// 上游渠道站点地址默认禁止私网：老部署若确实指向内网，需显式打开
+	// security.url_allowlist.upstream_channel_allow_private_hosts。
+	viper.SetDefault("security.url_allowlist.upstream_channel_allow_private_hosts", false)
 	viper.SetDefault("security.url_allowlist.allow_insecure_http", true)
 	viper.SetDefault("security.response_headers.enabled", true)
 	viper.SetDefault("security.response_headers.additional_allowed", []string{})
@@ -2230,6 +2656,14 @@ func setDefaults() {
 	viper.SetDefault("security.csp.policy", DefaultCSPPolicy)
 	viper.SetDefault("security.proxy_probe.insecure_skip_verify", false)
 	viper.SetDefault("security.trust_forwarded_ip_for_api_key_acl", true)
+	viper.SetDefault("security.key_rotation_gate_enabled", true)
+	viper.SetDefault("security.session_binding_mode", SessionBindingModeLoose)
+	viper.SetDefault("security.session_binding_on_mismatch", SessionBindingOnMismatchRebind)
+	viper.SetDefault("security.oauth_code_exchange_enabled", true)
+	// 第三方身份 subject 明文双写默认关闭：新行只落 keyed 盲索引 + 前缀。
+	// 读取路径仍保留明文回退，回填前的历史行不受影响。
+	viper.SetDefault("security.auth_subject_plaintext_dual_write", false)
+	viper.SetDefault("security.key_rotation_cutoff", DefaultKeyRotationCutoff)
 
 	// Security - disable direct fallback on proxy error
 	viper.SetDefault("security.proxy_fallback.allow_direct_on_error", false)
@@ -2240,7 +2674,24 @@ func setDefaults() {
 	viper.SetDefault("billing.circuit_breaker.reset_timeout_seconds", 30)
 	viper.SetDefault("billing.circuit_breaker.half_open_requests", 3)
 	viper.SetDefault("billing.balance_preauthorization_enabled", false)
+	// 余额扣费合并结算默认关闭。开启后扣费先落持久化队列（billing_balance_settlements，
+	// status=settlement_pending），由 UsageBalanceSettlementWorker 按用户合并成一次
+	// users.balance 更新。回滚：环境变量置 false 重启即可，worker 始终运行，队列里的
+	// 扣费照常结算，不会丢。
+	viper.SetDefault("billing.balance_merge_settlement_enabled", false)
+	// 合并结算的积压保护（仅在上面的开关为 true 时才有意义）：待结算行数超过
+	// max_backlog 或最老一笔等待超过 max_age_seconds，本进程新请求退回逐请求同步扣费，
+	// 回落到阈值的一半以下才恢复入队；队列里已有的扣费继续结算，不丢、不重复。
+	// 默认值只在队列明显失控时才触发（正常稳态只有几百行、不到 1 秒），0 表示不按该维度退回。
+	viper.SetDefault("billing.balance_merge_settlement_max_backlog", 20000)
+	viper.SetDefault("billing.balance_merge_settlement_max_age_seconds", 30)
 	viper.SetDefault("billing.minimum_balance_reserve", 0.000001)
+	// 无 usage 的 OpenAI 流式异常结束按请求体估算输入时，缓存读占比（0-100）。
+	// 0 = 不臆造缓存折扣，与上游 new-api 异常结束回退（整段 prompt 按普通输入计）
+	// 对齐；95 = #456 之前的旧口径。仅影响估算，绝不改写上游真实上报的 usage。
+	viper.SetDefault("billing.openai_incomplete_input_cache_read_percent", 0)
+	viper.SetDefault("billing.anthropic_incomplete_input_cache_read_percent", 0)
+	viper.SetDefault("billing.gemini_incomplete_input_cache_read_percent", 0)
 	viper.SetDefault("billing.user_platform_quota_cache_ttl_seconds", 86400)
 	viper.SetDefault("billing.user_platform_quota_sentinel_ttl_seconds", 3600)
 	// 在途预留默认关闭。开启后会在准入时按估算费用占用余额，生产保持关，需要时显式打开。
@@ -2357,8 +2808,14 @@ func setDefaults() {
 	viper.SetDefault("redis.dial_timeout_seconds", 5)
 	viper.SetDefault("redis.read_timeout_seconds", 3)
 	viper.SetDefault("redis.write_timeout_seconds", 3)
-	viper.SetDefault("redis.pool_size", 1024)
-	viper.SetDefault("redis.min_idle_conns", 128)
+	viper.SetDefault("redis.pool_size", 512)
+	viper.SetDefault("redis.min_idle_conns", 8)
+	viper.SetDefault("redis.max_idle_conns", 64)
+	viper.SetDefault("redis.pool_fifo", true)
+	viper.SetDefault("redis.pool_timeout_ms", 1000)
+	viper.SetDefault("redis.conn_max_idle_time_seconds", 300)
+	viper.SetDefault("redis.conn_max_lifetime_seconds", 1800)
+	viper.SetDefault("redis.pool_stats_interval_seconds", 60)
 	viper.SetDefault("redis.enable_tls", false)
 
 	// Batch Image queue
@@ -2425,6 +2882,13 @@ func setDefaults() {
 	viper.SetDefault("image_storage.secret_access_key", "")
 	viper.SetDefault("image_storage.public_base_url", "")
 
+	// Built-in backup. All zero = original behaviour. Every key must be registered
+	// here or BACKUP_* environment variables are silently ignored by viper.
+	viper.SetDefault("backup.pg_dump_path", "")
+	viper.SetDefault("backup.exclude_table_data", []string{})
+	viper.SetDefault("backup.age_recipients", []string{})
+	viper.SetDefault("backup.max_archive_bytes", int64(0))
+
 	// Ops (vNext)
 	viper.SetDefault("ops.enabled", true)
 	viper.SetDefault("ops.use_preaggregated_tables", true)
@@ -2444,13 +2908,21 @@ func setDefaults() {
 	// write path never invalidates it, so TTL is the maximum staleness.
 	viper.SetDefault("usage_stats_cache.enabled", true)
 	viper.SetDefault("usage_stats_cache.ttl", 60*time.Second)
+	// At most 8 user/API-key aggregates scan usage_logs at once per process; the rest queue for up to 8 s.
+	viper.SetDefault("usage_stats_cache.max_concurrent_loads", 8)
+	viper.SetDefault("usage_stats_cache.load_queue_timeout", 8*time.Second)
 
 	// JWT
 	viper.SetDefault("jwt.secret", "")
 	viper.SetDefault("jwt.expire_hour", 24)
-	viper.SetDefault("jwt.access_token_expire_minutes", 0) // 0 表示回退到 expire_hour
-	viper.SetDefault("jwt.refresh_token_expire_days", 30)  // 30天Refresh Token有效期
-	viper.SetDefault("jwt.refresh_window_minutes", 2)      // 过期前2分钟开始允许刷新
+	viper.SetDefault("jwt.access_token_expire_minutes", 60) // 默认 60 分钟；显式设为 0 才回退到 expire_hour
+	// 每枚 Refresh Token 的滑动有效期；每次轮换重新计时，闲置这么久才需要重新登录
+	viper.SetDefault("jwt.refresh_token_expire_days", DefaultRefreshTokenExpireDays)
+	// 会话从首次登录起的绝对上限（天），必须 >= refresh_token_expire_days
+	viper.SetDefault("jwt.session_max_lifetime_days", DefaultSessionMaxLifetimeDays)
+	// 已轮换 Refresh Token 的重试宽限（秒）；0 = 关闭
+	viper.SetDefault("jwt.refresh_token_reuse_leeway_seconds", DefaultRefreshTokenReuseLeewaySeconds)
+	viper.SetDefault("jwt.refresh_window_minutes", 2) // 过期前2分钟开始允许刷新
 
 	// TOTP
 	viper.SetDefault("totp.encryption_key", "")
@@ -2473,7 +2945,7 @@ func setDefaults() {
 	viper.SetDefault("pricing.remote_url", "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json")
 	viper.SetDefault("pricing.hash_url", "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.sha256")
 	viper.SetDefault("pricing.data_dir", "./data")
-	viper.SetDefault("pricing.fallback_file", "./resources/model-pricing/model_prices_and_context_window.json")
+	viper.SetDefault("pricing.fallback_file", DefaultPricingFallbackFile)
 	viper.SetDefault("pricing.override_file", "")
 	viper.SetDefault("pricing.update_interval_hours", 24)
 	viper.SetDefault("pricing.hash_check_interval_minutes", 10)
@@ -2557,6 +3029,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.api_key_queue.timeout_seconds", 30)
 	viper.SetDefault("gateway.gemini_cached_content_max_ttl_seconds", 86400)
 	viper.SetDefault("gateway.openai_response_header_timeout", 0)
+	viper.SetDefault("gateway.disable_openai_transport_error_cooldown", false)
 	viper.SetDefault("gateway.grok_response_header_timeout", 120)
 	viper.SetDefault("gateway.openai_first_output_timeout_seconds", 0)
 	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", 0)
@@ -2566,6 +3039,22 @@ func setDefaults() {
 	viper.SetDefault("gateway.failover_on_400", false)
 	viper.SetDefault("gateway.max_account_switches", 10)
 	viper.SetDefault("gateway.max_account_switches_gemini", 3)
+	viper.SetDefault("gateway.account_circuit_breaker.enabled", true)
+	viper.SetDefault("gateway.account_circuit_breaker.window_seconds", 300)
+	viper.SetDefault("gateway.account_circuit_breaker.error_rate", 0.95)
+	viper.SetDefault("gateway.account_circuit_breaker.min_requests", 20)
+	viper.SetDefault("gateway.account_circuit_breaker.cooldown_seconds", 60)
+	viper.SetDefault("gateway.account_circuit_breaker.backoff_enabled", false)
+	viper.SetDefault("gateway.account_circuit_breaker.max_cooldown_seconds", 300)
+	viper.SetDefault("gateway.account_circuit_breaker.valve_min_accounts", 3)
+	viper.SetDefault("gateway.account_circuit_breaker.fast_trip_min_requests", 100)
+	viper.SetDefault("gateway.retry_guard.max_attempts", 30)
+	viper.SetDefault("gateway.retry_guard.max_elapsed_seconds", 120)
+	viper.SetDefault("gateway.retry_guard.backoff_base_ms", 100)
+	viper.SetDefault("gateway.retry_guard.backoff_max_ms", 1000)
+	viper.SetDefault("gateway.retry_guard.retry_after_enabled", true)
+	viper.SetDefault("gateway.retry_guard.retry_after_min_seconds", 5)
+	viper.SetDefault("gateway.retry_guard.retry_after_max_seconds", 15)
 	viper.SetDefault("gateway.force_codex_cli", false)
 	viper.SetDefault("gateway.codex_quota_overdraft_enabled", true)
 	viper.SetDefault("gateway.codex_quota_overdraft_business_injection_enabled", false)
@@ -2671,6 +3160,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.image_concurrency.max_waiting_requests", 100)
 	viper.SetDefault("gateway.antigravity_fallback_cooldown_minutes", 1)
 	viper.SetDefault("gateway.antigravity_extra_retries", 10)
+	viper.SetDefault("gateway.min_output_tokens", 128)
+	viper.SetDefault("gateway.max_same_account_retries_gemini", 4)
 	viper.SetDefault("gateway.max_body_size", int64(256*1024*1024))
 	viper.SetDefault("gateway.text_max_body_size", int64(32*1024*1024))
 	viper.SetDefault("gateway.upstream_response_read_max_bytes", DefaultUpstreamResponseReadMaxBytes)
@@ -2862,6 +3353,13 @@ func setEnvReachableDefaults() {
 	viper.SetDefault("dingtalk_connect.sync_corp_email", false)
 	viper.SetDefault("dingtalk_connect.sync_corp_email_attr_key", "")
 	viper.SetDefault("dingtalk_connect.sync_corp_email_attr_name", "")
+
+	// Subsite edge / TLS / DNS configuration (SUBSITE_* env vars).
+	viper.SetDefault("subsite.edge_secret", "")
+	viper.SetDefault("subsite.cname_target", "")
+	viper.SetDefault("subsite.reserved_domains", []string{})
+	viper.SetDefault("subsite.tls_cert_rate_per_domain_per_day", 5)
+	viper.SetDefault("subsite.tls_cert_global_per_minute", 10)
 }
 
 func (c *Config) Validate() error {
@@ -2871,6 +3369,24 @@ func (c *Config) Validate() error {
 	if c.Security.AccountPoolOwnerUserID < 0 {
 		return fmt.Errorf("security.account_pool_owner_user_id must be non-negative")
 	}
+	keyRotationCutoff := strings.TrimSpace(c.Security.KeyRotationCutoff)
+	if keyRotationCutoff == "" {
+		keyRotationCutoff = DefaultKeyRotationCutoff
+	}
+	if _, err := time.Parse(time.RFC3339, keyRotationCutoff); err != nil {
+		return fmt.Errorf("security.key_rotation_cutoff must be an RFC3339 timestamp: %w", err)
+	}
+	c.Security.KeyRotationCutoff = keyRotationCutoff
+	sessionBindingMode, err := NormalizeSessionBindingMode(c.Security.SessionBindingMode)
+	if err != nil {
+		return err
+	}
+	c.Security.SessionBindingMode = sessionBindingMode
+	sessionBindingOnMismatch, err := NormalizeSessionBindingOnMismatch(c.Security.SessionBindingOnMismatch)
+	if err != nil {
+		return err
+	}
+	c.Security.SessionBindingOnMismatch = sessionBindingOnMismatch
 	forwardedClientIPHeaders, err := NormalizeForwardedClientIPHeaders(c.Security.ForwardedClientIPHeaders)
 	if err != nil {
 		return fmt.Errorf("security.forwarded_client_ip_headers: %w", err)
@@ -2882,6 +3398,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("security.proxy_probe.urls: %w", err)
 	}
 	c.Security.ProxyProbe.URLs = proxyProbeURLs
+	if err := c.Backup.normalizeAndValidate(); err != nil {
+		return err
+	}
 	if c.Plugins.MaxUploadBytes <= 0 || c.Plugins.MaxUploadBytes > 1024*1024*1024 {
 		return fmt.Errorf("plugins.max_upload_bytes must be between 1 and 1073741824")
 	}
@@ -2891,6 +3410,14 @@ func (c *Config) Validate() error {
 	if c.Plugins.StartTimeoutSeconds < 1 || c.Plugins.StartTimeoutSeconds > 120 {
 		return fmt.Errorf("plugins.start_timeout_seconds must be between 1 and 120")
 	}
+	if c.Subsite.TLSCertRatePerDomainPerDay < 0 || c.Subsite.TLSCertRatePerDomainPerDay > 1000 {
+		return fmt.Errorf("subsite.tls_cert_rate_per_domain_per_day must be between 0 and 1000")
+	}
+	if c.Subsite.TLSCertGlobalPerMinute < 0 || c.Subsite.TLSCertGlobalPerMinute > 10000 {
+		return fmt.Errorf("subsite.tls_cert_global_per_minute must be between 0 and 10000")
+	}
+	c.Subsite.EdgeSecret = strings.TrimSpace(c.Subsite.EdgeSecret)
+	c.Subsite.CnameTarget = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Subsite.CnameTarget), "."))
 	if c.Server.ReadHeaderTimeout < 1 || c.Server.ReadHeaderTimeout > 60 {
 		return fmt.Errorf("server.read_header_timeout must be between 1 and 60 seconds")
 	}
@@ -3086,7 +3613,26 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("jwt.refresh_token_expire_days must be positive")
 	}
 	if c.JWT.RefreshTokenExpireDays > 90 {
-		slog.Warn("jwt.refresh_token_expire_days is high; consider shorter expiration for security", "refresh_token_expire_days", c.JWT.RefreshTokenExpireDays)
+		slog.Warn("jwt.refresh_token_expire_days is high; it is the idle (sliding) validity of every refresh token, consider a shorter value for security", "refresh_token_expire_days", c.JWT.RefreshTokenExpireDays)
+	}
+	if c.JWT.SessionMaxLifetimeDays <= 0 {
+		return fmt.Errorf("jwt.session_max_lifetime_days must be positive")
+	}
+	if c.JWT.SessionMaxLifetimeDays < c.JWT.RefreshTokenExpireDays {
+		// 不让升级后启动失败：旧版本把 refresh_token_expire_days 同时当会话绝对上限，老部署可能只把它调大过
+		// （例如 120 天）而不知道有 session_max_lifetime_days。会话上限不能短于一枚令牌的有效期，抬高到相等并提示。
+		slog.Warn("jwt.session_max_lifetime_days is shorter than jwt.refresh_token_expire_days; raising it to match (set jwt.session_max_lifetime_days explicitly to silence this)",
+			"session_max_lifetime_days", c.JWT.SessionMaxLifetimeDays, "refresh_token_expire_days", c.JWT.RefreshTokenExpireDays)
+		c.JWT.SessionMaxLifetimeDays = c.JWT.RefreshTokenExpireDays
+	}
+	if c.JWT.SessionMaxLifetimeDays > 365 {
+		slog.Warn("jwt.session_max_lifetime_days is above one year; users could stay signed in indefinitely, consider a shorter cap", "session_max_lifetime_days", c.JWT.SessionMaxLifetimeDays)
+	}
+	if c.JWT.RefreshTokenReuseLeewaySeconds < 0 {
+		return fmt.Errorf("jwt.refresh_token_reuse_leeway_seconds must be non-negative (0 disables the leeway)")
+	}
+	if c.JWT.RefreshTokenReuseLeewaySeconds > MaxRefreshTokenReuseLeewaySeconds {
+		return fmt.Errorf("jwt.refresh_token_reuse_leeway_seconds must be <= %d (a longer leeway would defeat refresh token replay detection); use 0 to disable", MaxRefreshTokenReuseLeewaySeconds)
 	}
 	if c.JWT.RefreshWindowMinutes < 0 {
 		return fmt.Errorf("jwt.refresh_window_minutes must be non-negative")
@@ -3277,6 +3823,21 @@ func (c *Config) Validate() error {
 	if c.Billing.MinimumBalanceReserve < 0 {
 		return fmt.Errorf("billing.minimum_balance_reserve must be non-negative")
 	}
+	if c.Billing.BalanceMergeSettlementMaxBacklog < 0 || c.Billing.BalanceMergeSettlementMaxBacklog > 1_000_000 {
+		return fmt.Errorf("billing.balance_merge_settlement_max_backlog must be between 0 and 1000000")
+	}
+	if c.Billing.BalanceMergeSettlementMaxAgeSeconds < 0 || c.Billing.BalanceMergeSettlementMaxAgeSeconds > 86400 {
+		return fmt.Errorf("billing.balance_merge_settlement_max_age_seconds must be between 0 and 86400")
+	}
+	if c.Billing.OpenAIIncompleteInputCacheReadPercent < 0 || c.Billing.OpenAIIncompleteInputCacheReadPercent > 100 {
+		return fmt.Errorf("billing.openai_incomplete_input_cache_read_percent must be between 0 and 100")
+	}
+	if c.Billing.AnthropicIncompleteInputCacheReadPercent < 0 || c.Billing.AnthropicIncompleteInputCacheReadPercent > 100 {
+		return fmt.Errorf("billing.anthropic_incomplete_input_cache_read_percent must be between 0 and 100")
+	}
+	if c.Billing.GeminiIncompleteInputCacheReadPercent < 0 || c.Billing.GeminiIncompleteInputCacheReadPercent > 100 {
+		return fmt.Errorf("billing.gemini_incomplete_input_cache_read_percent must be between 0 and 100")
+	}
 	if c.Billing.InflightReservation.TTLSeconds < 0 || c.Billing.InflightReservation.DefaultMaxTokens < 0 ||
 		c.Billing.InflightReservation.MaxOutputTokens < 0 || c.Billing.InflightReservation.MaxInputTokens < 0 ||
 		c.Billing.InflightReservation.MaxReservationUSD < 0 {
@@ -3322,6 +3883,23 @@ func (c *Config) Validate() error {
 	}
 	if c.Redis.MinIdleConns > c.Redis.PoolSize {
 		return fmt.Errorf("redis.min_idle_conns cannot exceed redis.pool_size")
+	}
+	// max_idle_conns 不与 pool_size / min_idle_conns 做交叉校验：旧配置（例如 pool_size=32）
+	// 加上新的默认值不能因此启动失败，buildRedisOptions 会把它规整到合理范围。
+	if c.Redis.MaxIdleConns < 0 {
+		return fmt.Errorf("redis.max_idle_conns must be non-negative")
+	}
+	if c.Redis.PoolTimeoutMS <= 0 {
+		return fmt.Errorf("redis.pool_timeout_ms must be positive")
+	}
+	if c.Redis.ConnMaxIdleTimeSeconds < 0 {
+		return fmt.Errorf("redis.conn_max_idle_time_seconds must be non-negative")
+	}
+	if c.Redis.ConnMaxLifetimeSeconds < 0 {
+		return fmt.Errorf("redis.conn_max_lifetime_seconds must be non-negative")
+	}
+	if c.Redis.PoolStatsIntervalSeconds < 0 {
+		return fmt.Errorf("redis.pool_stats_interval_seconds must be non-negative")
 	}
 	if c.BatchImage.QueueEnabled {
 		if strings.TrimSpace(c.BatchImage.QueueReadyKey) == "" {
@@ -3529,6 +4107,15 @@ func (c *Config) Validate() error {
 	}
 	if c.Idempotency.CleanupBatchSize <= 0 {
 		return fmt.Errorf("idempotency.cleanup_batch_size must be positive")
+	}
+	if c.Gateway.MinOutputTokens < 0 {
+		return fmt.Errorf("gateway.min_output_tokens must not be negative")
+	}
+	if c.Gateway.MinOutputTokens > 0 && c.Gateway.MinOutputTokens < 16 {
+		return fmt.Errorf("gateway.min_output_tokens must be at least 16 when set")
+	}
+	if c.Gateway.MaxSameAccountRetriesGemini < 0 || c.Gateway.MaxSameAccountRetriesGemini > 10 {
+		return fmt.Errorf("gateway.max_same_account_retries_gemini must be between 0-10")
 	}
 	if c.Gateway.MaxBodySize <= 0 {
 		return fmt.Errorf("gateway.max_body_size must be positive")
@@ -3937,6 +4524,12 @@ func (c *Config) Validate() error {
 	if c.UsageStatsCache.TTL < 0 {
 		return fmt.Errorf("usage_stats_cache.ttl must be non-negative")
 	}
+	if c.UsageStatsCache.MaxConcurrentLoads < 0 {
+		return fmt.Errorf("usage_stats_cache.max_concurrent_loads must be non-negative")
+	}
+	if c.UsageStatsCache.LoadQueueTimeout < 0 {
+		return fmt.Errorf("usage_stats_cache.load_queue_timeout must be non-negative")
+	}
 	if c.Ops.Cleanup.ErrorLogRetentionDays < 0 {
 		return fmt.Errorf("ops.cleanup.error_log_retention_days must be non-negative")
 	}
@@ -4044,24 +4637,40 @@ func GetServerAddress() string {
 	return fmt.Sprintf("%s:%d", host, port)
 }
 
+func hasUnsafeURLControlOrBackslash(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if ch < 0x20 || ch == 0x7f || ch == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateAbsoluteHTTPURL 验证是否为有效的绝对 HTTP(S) URL
 func ValidateAbsoluteHTTPURL(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return fmt.Errorf("empty url")
 	}
+	if hasUnsafeURLControlOrBackslash(raw) {
+		return fmt.Errorf("contains invalid characters")
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return err
 	}
-	if !u.IsAbs() {
+	if !u.IsAbs() || u.Opaque != "" {
 		return fmt.Errorf("must be absolute")
 	}
 	if !isHTTPScheme(u.Scheme) {
 		return fmt.Errorf("unsupported scheme: %s", u.Scheme)
 	}
-	if strings.TrimSpace(u.Host) == "" {
-		return fmt.Errorf("missing host")
+	if u.User != nil {
+		return fmt.Errorf("must not include credentials")
+	}
+	if _, ok := ip.ValidateRequestHost(u.Host); !ok {
+		return fmt.Errorf("invalid host")
 	}
 	if u.Fragment != "" {
 		return fmt.Errorf("must not include fragment")
@@ -4075,7 +4684,7 @@ func ValidateFrontendRedirectURL(raw string) error {
 	if raw == "" {
 		return fmt.Errorf("empty url")
 	}
-	if strings.ContainsAny(raw, "\r\n") {
+	if hasUnsafeURLControlOrBackslash(raw) {
 		return fmt.Errorf("contains invalid characters")
 	}
 	if strings.HasPrefix(raw, "/") {
@@ -4084,23 +4693,7 @@ func ValidateFrontendRedirectURL(raw string) error {
 		}
 		return nil
 	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return err
-	}
-	if !u.IsAbs() {
-		return fmt.Errorf("must be absolute http(s) url or relative path")
-	}
-	if !isHTTPScheme(u.Scheme) {
-		return fmt.Errorf("unsupported scheme: %s", u.Scheme)
-	}
-	if strings.TrimSpace(u.Host) == "" {
-		return fmt.Errorf("missing host")
-	}
-	if u.Fragment != "" {
-		return fmt.Errorf("must not include fragment")
-	}
-	return nil
+	return ValidateAbsoluteHTTPURL(raw)
 }
 
 func scopeContainsOpenID(scopes string) bool {

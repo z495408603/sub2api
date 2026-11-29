@@ -679,7 +679,7 @@
                 <li>{{ t('admin.accounts.cnProviders.zhipuTeam.help.step3') }}</li>
                 <li>{{ t('admin.accounts.cnProviders.zhipuTeam.help.step4') }}</li>
               </ol>
-              <p class="mt-2 break-all rounded-sm bg-inverted p-1.5 font-mono text-[11px] leading-relaxed">
+              <p class="mt-2 wrap-anywhere rounded-sm bg-inverted p-1.5 font-mono text-[11px] leading-relaxed">
                 {{ t('admin.accounts.cnProviders.zhipuTeam.help.example') }}
               </p>
             </HelpTooltip>
@@ -1483,11 +1483,11 @@
               </span>
               <!-- Tooltip（向下显示避免被弹窗裁剪） -->
               <div
-                class="pointer-events-none absolute left-0 top-full z-100 mt-1.5 w-72 rounded-sm bg-inverted px-3 py-2 text-xs text-inverted opacity-0 transition-opacity group-hover:opacity-100"
+                class="pointer-events-none absolute left-0 top-full z-50 mt-1.5 w-72 rounded-sm bg-inverted px-3 py-2 text-xs text-inverted opacity-0 transition-opacity group-hover:opacity-100"
               >
                 {{ t('admin.accounts.mixedSchedulingTooltip') }}
                 <div
-                  class="absolute bottom-full left-3 border-4 border-transparent border-b-gray-900"
+                  class="absolute bottom-full left-3 border-4 border-transparent border-b-(--ui-bg-inverted)"
                 ></div>
               </div>
             </div>
@@ -1501,11 +1501,11 @@
                 ?
               </span>
               <div
-                class="pointer-events-none absolute left-0 top-full z-100 mt-1.5 w-72 rounded-sm bg-inverted px-3 py-2 text-xs text-inverted opacity-0 transition-opacity group-hover:opacity-100"
+                class="pointer-events-none absolute left-0 top-full z-50 mt-1.5 w-72 rounded-sm bg-inverted px-3 py-2 text-xs text-inverted opacity-0 transition-opacity group-hover:opacity-100"
               >
                 {{ t('admin.accounts.allowOveragesTooltip') }}
                 <div
-                  class="absolute bottom-full left-3 border-4 border-transparent border-b-gray-900"
+                  class="absolute bottom-full left-3 border-4 border-transparent border-b-(--ui-bg-inverted)"
                 ></div>
               </div>
             </div>
@@ -1523,7 +1523,7 @@
       </div>
       <div v-show="showWizardStep(3)" data-wizard-step="3" class="space-y-6">
         <SettingPanel>
-        <SettingGroup v-if="[(form.platform === 'anthropic' && (form.type === 'apikey' || form.type === 'bedrock')), (form.type === 'apikey' || form.type === 'cloudflare' || form.type === 'bedrock')].some(Boolean)" :title="t('admin.accounts.formSections.limits')">
+        <SettingGroup v-if="[(form.platform === 'anthropic' && (form.type === 'apikey' || form.type === 'bedrock')), supportsAccountQuota(form.type), form.type === 'cloudflare'].some(Boolean)" :title="t('admin.accounts.formSections.limits')">
 
         <!-- 配额控制 (Anthropic apikey/bedrock: 配额限制 + 亲和) -->
         <div
@@ -1572,9 +1572,9 @@
           />
         </div>
   
-        <!-- 配额控制 (非 Anthropic apikey/bedrock) -->
+        <!-- 配额控制 (非 Anthropic apikey/bedrock，以及 Vertex service_account) -->
         <div
-          v-else-if="form.type === 'apikey' || form.type === 'cloudflare' || form.type === 'bedrock'"
+          v-else-if="supportsAccountQuota(form.type) || form.type === 'cloudflare'"
           class="pb-3"
         >
           <QuotaLimitCard
@@ -2235,6 +2235,23 @@
                   </template>
                 </SettingRow>
               </div>
+
+              <!-- OpenAI images: size tier routing -->
+              <div v-if="form.platform === 'openai'">
+                <SettingRow
+                  :label="t('admin.accounts.openai.imageSizeTiers')"
+                  :hint="t('admin.accounts.openai.imageSizeTiersDesc')"
+                  :on="openAIImageSizeTiers.length < OPENAI_IMAGE_SIZE_TIERS.length"
+                  :summary="openAIImageSizeTiers.join(' / ')"
+                  :persistent-summary="true"
+                  wide-control
+                  test-id="create-openai-image-size-tiers"
+                >
+                  <template #control>
+                    <OpenAIImageSizeTiersField v-model="openAIImageSizeTiers" hide-label />
+                  </template>
+                </SettingRow>
+              </div>
               </SettingGroup>
 
               <SettingGroup v-if="(form.platform === 'openai' && !hideAccountLongContextBilling && (accountCategory === 'oauth-based' || accountCategory === 'apikey'))" :title="t('admin.accounts.formSections.billing')">
@@ -2853,6 +2870,12 @@ import SettingPanel from '@/components/common/SettingPanel.vue'
 import SettingGroup from '@/components/common/SettingGroup.vue'
 import SettingRow from '@/components/common/SettingRow.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
+import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiersField.vue'
+import {
+  OPENAI_IMAGE_SIZE_TIERS,
+  applyOpenAIImageSizeTiersToExtra,
+  type OpenAIImageSizeTier
+} from '@/components/account/openaiImageSizeTiers'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
@@ -2889,6 +2912,7 @@ import {
   parseDateTimeLocalInput
 } from '@/utils/format'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
+import { supportsAccountQuota } from '@/utils/accountQuota'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
 import {
@@ -3362,6 +3386,8 @@ const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 // Images 非流式响应缺 b64_json 时由网关下载 url 回填（仅 OpenAI API Key）。
 const openAIImagesUrlToB64JsonEnabled = ref(false)
+// 生图尺寸档位：限制本账号承接的 1K/2K/4K 请求，全选即不限。
+const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
 const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_completions', 'embeddings'])
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
@@ -3863,6 +3889,7 @@ watch(
     headerOverrideEnabled.value = false
     headerOverrideRows.value = []
     openAIImagesUrlToB64JsonEnabled.value = false
+    openAIImageSizeTiers.value = [...OPENAI_IMAGE_SIZE_TIERS]
     grokOAuthCustomBaseUrlEnabled.value = false
     grokOAuthBaseUrl.value = ''
     // Reset OAuth states
@@ -4304,6 +4331,7 @@ const resetForm = () => {
   headerOverrideEnabled.value = false
   headerOverrideRows.value = []
   openAIImagesUrlToB64JsonEnabled.value = false
+  openAIImageSizeTiers.value = [...OPENAI_IMAGE_SIZE_TIERS]
   grokOAuthCustomBaseUrlEnabled.value = false
   grokOAuthBaseUrl.value = ''
   interceptWarmupRequests.value = false
@@ -4448,6 +4476,8 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   } else {
     delete extra.images_url_to_b64_json
   }
+  // 三档全选即不限，不写该键；受限档位写 extra.openai_image_size_tiers。
+  applyOpenAIImageSizeTiersToExtra(extra, openAIImageSizeTiers.value)
 
   return Object.keys(extra).length > 0 ? extra : undefined
 }
@@ -4562,7 +4592,7 @@ const applyVertexServiceAccountJson = (value: string) => {
 const parseVertexServiceAccountJson = () => applyVertexServiceAccountJson(vertexServiceAccountJson.value)
 
 const applyAPIKeyQuotaExtra = (extra: Record<string, unknown> | undefined, type: AccountType) => {
-  if (type !== 'apikey' && type !== 'cloudflare' && type !== 'bedrock') {
+  if (!supportsAccountQuota(type) && type !== 'cloudflare') {
     return extra
   }
   const quotaExtra: Record<string, unknown> = { ...(extra || {}) }
@@ -6257,7 +6287,7 @@ const wizardSummary = computed(() => {
 })
 
 watch(
-  () => [form.platform, form.type, accountCategory.value, addMethod.value, antigravityAccountType.value, accountMode.value],
+  [() => form.platform, () => form.type, accountCategory, addMethod, antigravityAccountType, accountMode],
   () => nextTick(refreshWizardSteps)
 )
 watch(createFormRef, (el) => { if (el) nextTick(refreshWizardSteps) })

@@ -32,6 +32,7 @@ export default {
         cacheWritePrice: '缓存写入',
         cacheWrite5mPrice: '缓存写入（5m）',
         cacheWrite1hPrice: '缓存写入（1h）',
+        cacheWrite12hPrice: '缓存写入（12h）',
         cacheReadPrice: '缓存读取',
         imageOutputPrice: '图片输出',
         perRequestPrice: '每次请求',
@@ -83,6 +84,7 @@ export default {
           outputPrice: '输出价格',
           cacheWritePrice: '缓存写入价格',
           cacheWrite1hPrice: '1h 缓存写入价格',
+          cacheWrite12hPrice: '12h 缓存写入价格',
           cacheReadPrice: '缓存读取价格',
           perRequestPrice: '单次价格'
         }
@@ -130,10 +132,13 @@ export default {
         cacheWritePrice: '缓存写入',
         cacheWrite5mPrice: '缓存写入（5m）',
         cacheWrite1hPrice: '缓存写入（1h）',
+        cacheWrite12hPrice: '缓存写入（12h）',
+        cacheWrite12hHint: '留空沿用通用缓存写入价，仅对上游报告的 OpenAI 12h 写入生效。',
         cacheReadPrice: '缓存读取',
         cacheWritePriceShort: '缓存写',
         cacheWrite5mPriceShort: '缓存写 5m',
         cacheWrite1hPriceShort: '缓存写 1h',
+        cacheWrite12hPriceShort: '缓存写 12h',
         cacheReadPriceShort: '缓存读',
         imageInputPrice: '图片输入',
         imageTokenPrice: '图片输出',
@@ -141,6 +146,7 @@ export default {
         pricePlaceholder: '默认',
         fastMultiplier: 'Fast 倍率',
         flexMultiplier: 'Flex 倍率',
+        ultrafastMultiplier: 'Ultrafast 倍率',
         maxReasoningEffortMultiplier: 'Max 推理倍率',
         fable51DefaultMaxReasoningMultiplier: '默认 3',
         multiplierPlaceholder: '未配置',
@@ -517,7 +523,7 @@ export default {
 
     // Channel Monitor
     channelMonitor: {
-      title: '渠道监控',
+      title: '监控配置',
       description: '监测各渠道的可用性、延迟和状态',
       searchPlaceholder: '搜索监控名称...',
       allProviders: '全部供应商',
@@ -585,6 +591,7 @@ export default {
         useMyKey: '使用我的 Key',
         selectKeyTitle: '选择我的 API Key',
         selectKeyHint: '仅显示当前账号下处于「启用」状态且未过期的 Key。',
+        pasteKeyHint: '出于安全考虑，列表不再返回明文 Key；请在输入框手动粘贴该 Key 后保存。',
         noActiveKey: '没有可用的启用状态 Key',
         primaryModel: '主模型',
         primaryModelPlaceholder: 'gpt-4o-mini',

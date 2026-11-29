@@ -48,7 +48,7 @@ func TestDefaultConfigIsOff(t *testing.T) {
 
 func TestBlockingLatestTurnOnlyConfigRoundTrip(t *testing.T) {
 	manager := &ConfigManager{encryptor: prefixEncryptor{}, encryptionKeyConfigured: true}
-	request := UpdateConfigRequest{
+	request := UpdateConfigRequest{AllowPrivateEndpoints: true,
 		ExpectedConfigVersion: 1, Enabled: true, BlockingEnabled: true, BlockingLatestTurnOnly: true,
 		Strategy: "priority", WorkerCount: 1, QueueCapacity: 10, Scanners: []string{"pii"}, AllGroups: true,
 		Endpoints: []UpdateEndpoint{{
@@ -210,7 +210,7 @@ func TestBuildNextStoragePreserveReplaceAndClearToken(t *testing.T) {
 	manager := &ConfigManager{encryptor: prefixEncryptor{}, encryptionKeyConfigured: true}
 	current := DefaultStorageConfig()
 	current.Endpoints = []StorageEndpoint{{ID: "one", Name: "One", Protocol: "openai_compatible", BaseURL: "http://127.0.0.1:8080", Model: DefaultGuardModel, TokenCiphertext: "enc:old", TimeoutMS: 1000, InputLimit: 1000}}
-	base := UpdateConfigRequest{ExpectedConfigVersion: 1, Strategy: "priority", WorkerCount: 1, QueueCapacity: 10, Scanners: []string{"PII"}, AllGroups: true,
+	base := UpdateConfigRequest{AllowPrivateEndpoints: true, ExpectedConfigVersion: 1, Strategy: "priority", WorkerCount: 1, QueueCapacity: 10, Scanners: []string{"PII"}, AllGroups: true,
 		Endpoints: []UpdateEndpoint{{ID: "one", Name: "One", Protocol: "openai_compatible", BaseURL: "http://127.0.0.1:8080", TimeoutMS: 1000, InputLimit: 1000}}}
 	preserved, err := manager.buildNextStorage(current, base, 9)
 	require.NoError(t, err)
@@ -238,7 +238,7 @@ func TestBuildNextStorageRejectsNewTokenWithoutConfiguredEncryptionKey(t *testin
 	manager := &ConfigManager{encryptor: prefixEncryptor{}, encryptionKeyConfigured: false}
 	current := DefaultStorageConfig()
 	current.Endpoints = []StorageEndpoint{{ID: "one", Name: "One", Protocol: "openai_compatible", BaseURL: "http://127.0.0.1:8080", Model: DefaultGuardModel, TokenCiphertext: "enc:old", TimeoutMS: 1000, InputLimit: 1000}}
-	base := UpdateConfigRequest{ExpectedConfigVersion: 1, Strategy: "priority", WorkerCount: 1, QueueCapacity: 10, Scanners: []string{"PII"}, AllGroups: true,
+	base := UpdateConfigRequest{AllowPrivateEndpoints: true, ExpectedConfigVersion: 1, Strategy: "priority", WorkerCount: 1, QueueCapacity: 10, Scanners: []string{"PII"}, AllGroups: true,
 		Endpoints: []UpdateEndpoint{{ID: "one", Name: "One", Protocol: "openai_compatible", BaseURL: "http://127.0.0.1:8080", TimeoutMS: 1000, InputLimit: 1000}}}
 
 	newTokenReq := base
@@ -265,7 +265,7 @@ func TestInstallationKeyAllowsPromptAuditTokenPersistenceAndReload(t *testing.T)
 	encryptor, err := repository.NewAESEncryptor(cfg)
 	require.NoError(t, err)
 	manager := NewConfigManager(nil, nil, nil, encryptor, cfg)
-	request := UpdateConfigRequest{
+	request := UpdateConfigRequest{AllowPrivateEndpoints: true,
 		ExpectedConfigVersion: 1, Enabled: true, Strategy: "priority", WorkerCount: 1,
 		QueueCapacity: 10, Scanners: []string{"PII"}, AllGroups: true,
 		Endpoints: []UpdateEndpoint{{ID: "guard-1", Name: "Guard", Protocol: "openai_compatible",
@@ -540,4 +540,81 @@ func TestConfigLoadedIsLoggedOnlyWhenSomethingChanged(t *testing.T) {
 	repository.loadErr = nil
 	require.NoError(t, manager.Reload(context.Background()))
 	require.Equal(t, 4, loadedCount(), "recovering from a failed reload must be visible")
+}
+
+func TestPromptAuditBuildNextStorageRefusesTokenReuseOnOriginChange(t *testing.T) {
+	manager := &ConfigManager{encryptor: prefixEncryptor{}, encryptionKeyConfigured: true}
+	current := DefaultStorageConfig()
+	current.Endpoints = []StorageEndpoint{{
+		ID:              "guard-1",
+		Name:            "Guard",
+		Protocol:        "openai_compatible",
+		BaseURL:         "https://guard.example.com/v1",
+		Model:           DefaultGuardModel,
+		TokenCiphertext: "enc:stored-guard-secret",
+		TimeoutMS:       1000,
+		InputLimit:      1000,
+		Enabled:         true,
+	}}
+	baseReq := func(ep UpdateEndpoint) UpdateConfigRequest {
+		return UpdateConfigRequest{
+			ExpectedConfigVersion: current.ConfigVersion,
+			Strategy:              "priority",
+			WorkerCount:           1,
+			QueueCapacity:         10,
+			Scanners:              []string{"PII"},
+			AllGroups:             true,
+			Endpoints:             []UpdateEndpoint{ep},
+		}
+	}
+
+	t.Run("same origin path change preserves stored token", func(t *testing.T) {
+		next, err := manager.buildNextStorage(current, baseReq(UpdateEndpoint{
+			ID: "guard-1", Name: "Guard", Protocol: "openai_compatible",
+			BaseURL: "https://guard.example.com:443/api/v2", Model: DefaultGuardModel,
+			TimeoutMS: 1000, InputLimit: 1000, Enabled: true,
+		}), 1)
+		require.NoError(t, err)
+		require.Equal(t, "enc:stored-guard-secret", next.Endpoints[0].TokenCiphertext)
+	})
+
+	t.Run("different host without new token or clear_token is rejected", func(t *testing.T) {
+		_, err := manager.buildNextStorage(current, baseReq(UpdateEndpoint{
+			ID: "guard-1", Name: "Guard", Protocol: "openai_compatible",
+			BaseURL: "https://attacker.example.com/v1", Model: DefaultGuardModel,
+			TimeoutMS: 1000, InputLimit: 1000, Enabled: true,
+		}), 1)
+		require.Error(t, err)
+		require.Equal(t, "prompt_audit_token_required_on_base_url_change", infraerrors.Reason(err))
+	})
+
+	t.Run("different port without new token is rejected", func(t *testing.T) {
+		_, err := manager.buildNextStorage(current, baseReq(UpdateEndpoint{
+			ID: "guard-1", Name: "Guard", Protocol: "openai_compatible",
+			BaseURL: "https://guard.example.com:8443/v1", Model: DefaultGuardModel,
+			TimeoutMS: 1000, InputLimit: 1000, Enabled: true,
+		}), 1)
+		require.Error(t, err)
+		require.Equal(t, "prompt_audit_token_required_on_base_url_change", infraerrors.Reason(err))
+	})
+
+	t.Run("different host with clear_token clears secret and succeeds", func(t *testing.T) {
+		next, err := manager.buildNextStorage(current, baseReq(UpdateEndpoint{
+			ID: "guard-1", Name: "Guard", Protocol: "openai_compatible",
+			BaseURL: "https://new-guard.example.com/v1", Model: DefaultGuardModel,
+			ClearToken: true, TimeoutMS: 1000, InputLimit: 1000, Enabled: true,
+		}), 1)
+		require.NoError(t, err)
+		require.Empty(t, next.Endpoints[0].TokenCiphertext)
+	})
+
+	t.Run("different host with explicit new token replaces secret", func(t *testing.T) {
+		next, err := manager.buildNextStorage(current, baseReq(UpdateEndpoint{
+			ID: "guard-1", Name: "Guard", Protocol: "openai_compatible",
+			BaseURL: "https://new-guard.example.com/v1", Model: DefaultGuardModel,
+			Token: "fresh-token", TimeoutMS: 1000, InputLimit: 1000, Enabled: true,
+		}), 1)
+		require.NoError(t, err)
+		require.Equal(t, "enc:fresh-token", next.Endpoints[0].TokenCiphertext)
+	})
 }

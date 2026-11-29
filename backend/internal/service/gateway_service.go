@@ -611,9 +611,28 @@ type ClaudeUsage struct {
 	CacheCreation5mTokens    int // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
 	CacheCreation1hTokens    int // 1小时缓存创建token（来自嵌套 cache_creation 对象）
 	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
+	// WebSearchRequests 是上游上报的内置检索工具调用次数
+	// （usage.server_tool_use.web_search_requests）。原生 Anthropic 通道用它做
+	// 按次计费；它与 token 计费是叠加关系，不影响 token 计量（issue #491）。
+	WebSearchRequests int `json:"-"`
 	// CacheReadEstimated 表示 CacheReadInputTokens 是无终帧时按请求体估算的值
 	// （见 incomplete_request_usage.go），不是上游上报的，不进入线上格式。
 	CacheReadEstimated bool `json:"-"`
+	// Refusal 表示上游以 stop_reason=refusal 结束（Claude 违规拒答，内容为空）。
+	// 只认结构化 stop_reason，不看正文；置位后不会被后续事件清掉。
+	// 拒答照常计费（上游照常收费，余额 / 订阅 / 额度都和普通请求一样扣），置位后只在用量日志上
+	// 打 request_type=claude_refusal 标记，见 recordUsageCore。
+	Refusal bool `json:"-"`
+}
+
+// claudeStopReasonRefusal 是 Anthropic 违规拒答的结构化 stop_reason。
+const claudeStopReasonRefusal = "refusal"
+
+// noteStopReason 记录上游给出的 stop_reason；只有 refusal 会置位 Refusal，其它值（含空）一律不动。
+func (u *ClaudeUsage) noteStopReason(reason string) {
+	if u != nil && reason == claudeStopReasonRefusal {
+		u.Refusal = true
+	}
 }
 
 // ForwardResult 转发结果
@@ -626,6 +645,9 @@ type ForwardResult struct {
 	// CacheStorageTokenHours records explicit Gemini cache storage separately from token usage.
 	CacheStorageTokenHours float64
 	RequestID              string
+	// ResponseMsgID is the Anthropic response body message id (e.g. msg_...)
+	// observed from non-streaming JSON or SSE message_start.
+	ResponseMsgID string
 	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
 	UpstreamHeaders http.Header
 	Usage           ClaudeUsage
@@ -672,8 +694,10 @@ type ForwardResult struct {
 	ImageSizeSource    string
 	ImageSizeBreakdown map[string]int
 	SearchCount        int
-	FixedToolBilling   bool // only the tool surcharge is fixed; model tokens retain their multiplier
+	FetchCount         int
+	FixedToolBilling   bool // tool surcharges use DeepSeek tool pricing & tool multiplier; model tokens retain their multiplier
 	AudioUsage         *AudioUsage
+	OCRPages           int
 }
 
 // GatewayFailureStage identifies which request stage failed. The zero value is
@@ -728,12 +752,23 @@ type UpstreamFailoverError struct {
 	SameAccountRetryMax      int           // 可选的错误级同账号重试上限，低于 handler 默认预算时优先采用
 	RequestScopedTransient   bool          // 故障因素与账号无关（如上游按客户端身份/模型容量降载）：可同账号重试，但不得据此对账号做临时封禁
 	SafeToFailoverAfterWrite bool          // 仅写出 SSE 注释等非语义字节时，仍可在同一客户端流中切换账号
-	Stage                    GatewayFailureStage
-	Scope                    GatewayFailureScope
-	Reason                   GatewayFailureReason
-	NextAccountAction        NextAccountAction
-	ClientStatusCode         int
-	ClientMessage            string
+	// StreamEndedWithoutTerminal 标记「上游已接受请求、随后在没有任何终止帧的情况下
+	// 结束（双方都未见 finish_reason / response.completed），且站在切换账号前没有
+	// 向客户端写出语义输出」。上游此时很可能已经按自己的异常结束回退口径扣了费，
+	// 因此该次尝试的已观测用量不能因为「可重放」被整条丢弃：
+	//   - 下游真的重试成功 → 只计成功后那一次，本结果丢弃（防重复计费）；
+	//   - 重试耗尽/无法重试/客户端离开 → 保留 result 并按估算入账（issue #456）。
+	// 只在最终失败时暴露 result，可重放错误本身不改变 handler 的重试判定。
+	StreamEndedWithoutTerminal bool
+	Stage                      GatewayFailureStage
+	Scope                      GatewayFailureScope
+	Reason                     GatewayFailureReason
+	NextAccountAction          NextAccountAction
+	ClientStatusCode           int
+	ClientMessage              string
+	// BudgetExhausted 由 handler 的重试循环在「单请求重试预算（尝试次数/总耗时）用尽」时置位：
+	// 这次错误是被预算截断后返回给客户端的，而不是候选账号自然耗尽。handler 据此给透传的上游 5xx 补 Retry-After。
+	BudgetExhausted bool
 }
 
 func (e *UpstreamFailoverError) Error() string {
@@ -764,7 +799,7 @@ func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 	}
 	// A model-specific quality rejection must not mark an otherwise healthy
 	// account unavailable for all other models and qualities.
-	if e.Reason == GrokImageQualityUnsupportedReason {
+	if e.Reason == GrokImageQualityUnsupportedReason || e.IsUpstreamWaitLimit() {
 		return false
 	}
 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount
@@ -818,6 +853,7 @@ type GatewayService struct {
 	billingService        *BillingService
 	rateLimitService      *RateLimitService
 	billingCacheService   *BillingCacheService
+	authCacheInvalidator  atomic.Pointer[APIKeyAuthCacheInvalidator]
 	identityService       *IdentityService
 	httpUpstream          HTTPUpstream
 	deferredService       *DeferredService
@@ -848,6 +884,7 @@ type GatewayService struct {
 	tlsFPProfileService   *TLSFingerprintProfileService
 	balanceNotifyService  *BalanceNotifyService
 	userPlatformQuotaRepo UserPlatformQuotaRepository
+	subsiteService        *SubsiteService
 
 	// windowCostPrefetchSF coalesces identical usage-log window lookups across
 	// concurrent gateway requests. windowCostQuerySlots adds a process-wide

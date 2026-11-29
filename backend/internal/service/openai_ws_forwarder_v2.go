@@ -376,6 +376,11 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 
 	usage := &OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
+	// 内置检索按次计费（issue #491）：WebSocket Responses 通道同样是 Codex/GPT
+	// 家族主要出流路径，必须与 SSE 通道同一口径统计。
+	searchCounter := 0
+	searchSeen := make(map[string]struct{})
+	searchSkipFunctionTools := openAINativeSearchSkipFunctionTools(c)
 	var firstTokenMs *int
 	responseID := ""
 	var finalResponse []byte
@@ -399,6 +404,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	// What the upstream produced, kept in case the client leaves before the terminal
 	// event and the turn has to be billed from an estimate.
 	turnOutput := apicompat.NewBufferedResponseAccumulator()
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(ctx, c)
 	readTimeout := s.openAIWSReadTimeout()
 	clientRequestCanceled := func() bool {
 		return ctx != nil && errors.Is(ctx.Err(), context.Canceled)
@@ -441,6 +447,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
 			ClientDisconnect:              clientDisconnected,
+			SearchCount:                   searchCounter,
 		}
 	}
 
@@ -668,6 +675,9 @@ readLoop:
 			parseOpenAIWSResponseUsageFromCompletedEvent(message, usage)
 		}
 		imageCounter.AddSSEData(message)
+		if openAIWSTerminalEventMayContainNativeSearch(eventType) {
+			searchCounter += countNativeSearchCallsInSSEDataDedup(message, searchSeen, searchSkipFunctionTools)
+		}
 
 		if eventType == "error" || eventType == "response.failed" {
 			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
@@ -744,8 +754,8 @@ readLoop:
 				}
 				c.JSON(statusCode, gin.H{
 					"error": gin.H{
-						"type":    clientprivacy.Text(clientErrType),
-						"message": clientprivacy.Text(errMsg),
+						"type":    clientprivacy.ErrorType(statusCode, clientprivacy.Text(clientErrType)),
+						"message": ClientUpstreamErrorMessage(clientprivacy.Text(errMsg)),
 					},
 				})
 			}
@@ -779,6 +789,30 @@ readLoop:
 		} else {
 			if responseField.Exists() && responseField.Type == gjson.JSON {
 				finalResponse = []byte(responseField.Raw)
+			}
+		}
+
+		if n := responsesSSEDataOutputBytes(eventType, message); n > 0 {
+			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, n); topUpErr != nil {
+				lease.MarkBroken()
+				s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI WS v2", topUpErr)
+				if reqStream {
+					flushStreamWriter(true)
+				} else if c != nil && c.Writer != nil && !c.Writer.Written() {
+					status, errType, errMsg := balanceHoldAbortClientError(topUpErr)
+					writeResponsesError(c, status, errType, errMsg)
+				}
+				result := resultWithUsage()
+				if reqStream {
+					result.ImageCount = imageCounter.Count()
+					result.ImageOutputSizes = imageCounter.Sizes()
+				}
+				applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput, payload, incompleteOpenAIWSTurn{
+					mode:       "forward_v2",
+					model:      mappedModel,
+					responseID: responseID,
+				})
+				return result, wrapStreamOutputHoldTopUpFailure(topUpErr)
 			}
 		}
 

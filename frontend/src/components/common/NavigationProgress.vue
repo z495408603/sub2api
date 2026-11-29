@@ -35,10 +35,11 @@ const isVisible = computed(() => isLoading.value)
   top: 0;
   left: 0;
   right: 0;
-  height: 3px;
-  z-index: 9999;
+  height: 2px;
+  z-index: 100;
   overflow: hidden;
   background: transparent;
+  pointer-events: none;
 }
 
 .navigation-progress-bar {
@@ -79,11 +80,11 @@ const isVisible = computed(() => isLoading.value)
 
 /* 淡入淡出过渡 */
 .progress-fade-enter-active {
-  transition: opacity 0.15s ease-out;
+  transition: opacity 180ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .progress-fade-leave-active {
-  transition: opacity 0.3s ease-out;
+  transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .progress-fade-enter-from,

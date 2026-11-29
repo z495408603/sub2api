@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +22,8 @@ const (
 	modelTransientLongCooldown  = 45 * time.Second
 	modelTransientRetention     = 30 * time.Minute
 	modelTransientMaxEntries    = 50_000
+	// modelTransientMaxModelBytes 是参与记账的模型名最大长度（与 openai_account_model_transient 的 512 字节口径一致）。
+	modelTransientMaxModelBytes = 512
 )
 
 type modelTransientEntry struct {
@@ -34,6 +37,7 @@ type modelTransientEntry struct {
 // matching how upstream blips behave.
 type ModelTransientCooldown struct {
 	mu         sync.Mutex
+	entryCount atomic.Int64
 	entries    map[string]*modelTransientEntry
 	now        func() time.Time
 	short      time.Duration
@@ -97,7 +101,8 @@ func (c *ModelTransientCooldown) ObserveFailure(accountID int64, model string) {
 		return
 	}
 	model = strings.TrimSpace(model)
-	if model == "" || accountID <= 0 {
+	if model == "" || accountID <= 0 || len(model) > modelTransientMaxModelBytes {
+		// 模型名来自客户端请求体；超长的不可能是真实模型，也不能作为 map key 长期占内存。
 		return
 	}
 	key := modelTransientKey(accountID, model)
@@ -111,6 +116,7 @@ func (c *ModelTransientCooldown) ObserveFailure(accountID int64, model string) {
 	if !ok {
 		entry = &modelTransientEntry{}
 		c.entries[key] = entry
+		c.entryCount.Store(int64(len(c.entries)))
 	}
 	entry.streak++
 	entry.lastSeen = now
@@ -126,7 +132,7 @@ func (c *ModelTransientCooldown) ObserveFailure(accountID int64, model string) {
 
 // ObserveSuccess clears the streak after a successful request.
 func (c *ModelTransientCooldown) ObserveSuccess(accountID int64, model string) {
-	if c == nil {
+	if c == nil || c.entryCount.Load() == 0 {
 		return
 	}
 	model = strings.TrimSpace(model)
@@ -136,6 +142,7 @@ func (c *ModelTransientCooldown) ObserveSuccess(accountID int64, model string) {
 	key := modelTransientKey(accountID, model)
 	c.mu.Lock()
 	delete(c.entries, key)
+	c.entryCount.Store(int64(len(c.entries)))
 	c.mu.Unlock()
 }
 
@@ -153,7 +160,13 @@ func (c *ModelTransientCooldown) CooldownUntil(accountID int64, model string) ti
 	return time.Time{}
 }
 
+// isCooling reads the pause without refreshing lastSeen or resetting its streak.
+func (c *ModelTransientCooldown) isCooling(accountID int64, model string) bool {
+	return c != nil && c.now().Before(c.CooldownUntil(accountID, model))
+}
+
 func (c *ModelTransientCooldown) evictLocked(now time.Time) {
+	defer func() { c.entryCount.Store(int64(len(c.entries))) }()
 	for key, entry := range c.entries {
 		if now.Sub(entry.lastSeen) > c.retention {
 			delete(c.entries, key)

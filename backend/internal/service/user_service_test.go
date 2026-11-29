@@ -298,8 +298,10 @@ type mockAuthCacheInvalidator struct {
 	mu                 sync.Mutex
 }
 
-func (m *mockAuthCacheInvalidator) InvalidateAuthCacheByKey(context.Context, string)    {}
-func (m *mockAuthCacheInvalidator) InvalidateAuthCacheByGroupID(context.Context, int64) {}
+func (m *mockAuthCacheInvalidator) InvalidateAuthCacheByKey(context.Context, string)      {}
+func (m *mockAuthCacheInvalidator) InvalidateAuthCacheByHash(context.Context, string)     {}
+func (m *mockAuthCacheInvalidator) InvalidateAuthCacheForAPIKey(context.Context, *APIKey) {}
+func (m *mockAuthCacheInvalidator) InvalidateAuthCacheByGroupID(context.Context, int64)   {}
 func (m *mockAuthCacheInvalidator) InvalidateAuthCacheByUserID(_ context.Context, userID int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -613,6 +615,110 @@ func TestGetProfileIdentitySummaries_UsesBindStartRoute(t *testing.T) {
 		"/api/v1/auth/oauth/wechat/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile",
 		summaries.WeChat.BindStartPath,
 	)
+	require.Equal(
+		t,
+		"/api/v1/auth/oauth/github/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile",
+		summaries.GitHub.BindStartPath,
+	)
+	require.Equal(
+		t,
+		"/api/v1/auth/oauth/google/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile",
+		summaries.Google.BindStartPath,
+	)
+}
+
+func TestGetProfileIdentitySummaries_GitHubAndGoogleBindingStates(t *testing.T) {
+	repo := &mockUserRepo{
+		getByIDUser: &User{
+			ID:    17,
+			Email: "alice@example.com",
+		},
+		identities: []UserAuthIdentityRecord{
+			{
+				ProviderType:    "email",
+				ProviderKey:     "email",
+				ProviderSubject: "alice@example.com",
+			},
+			{
+				ProviderType:    "github",
+				ProviderKey:     "github",
+				ProviderSubject: "github-123",
+				Metadata: map[string]any{
+					"username":     "alice-gh",
+					"display_name": "Alice GitHub",
+				},
+			},
+		},
+	}
+	svc := NewUserService(repo, nil, nil, nil)
+
+	summaries, err := svc.GetProfileIdentitySummaries(context.Background(), 17, repo.getByIDUser)
+
+	require.NoError(t, err)
+	require.True(t, summaries.GitHub.Bound)
+	require.Equal(t, 1, summaries.GitHub.BoundCount)
+	require.True(t, summaries.GitHub.CanUnbind)
+	require.False(t, summaries.Google.Bound)
+	require.True(t, summaries.Google.CanBind)
+}
+
+func TestGetProfileIdentitySummaries_DisablesGitHubAndGoogleWhenOAuthDisabled(t *testing.T) {
+	repo := &mockUserRepo{
+		getByIDUser: &User{
+			ID:    18,
+			Email: "alice@example.com",
+		},
+		identities: []UserAuthIdentityRecord{
+			{
+				ProviderType:    "email",
+				ProviderKey:     "email",
+				ProviderSubject: "alice@example.com",
+			},
+		},
+	}
+	settingRepo := &mockUserSettingRepo{
+		values: map[string]string{
+			SettingKeyGitHubOAuthEnabled: "false",
+			SettingKeyGoogleOAuthEnabled: "false",
+		},
+	}
+	svc := NewUserService(repo, settingRepo, nil, nil)
+
+	summaries, err := svc.GetProfileIdentitySummaries(context.Background(), 18, repo.getByIDUser)
+
+	require.NoError(t, err)
+	require.False(t, summaries.GitHub.CanBind)
+	require.Empty(t, summaries.GitHub.BindStartPath)
+	require.False(t, summaries.Google.CanBind)
+	require.Empty(t, summaries.Google.BindStartPath)
+}
+
+func TestUnbindUserAuthProvider_GitHub(t *testing.T) {
+	repo := &mockUserRepo{
+		getByIDUser: &User{
+			ID:    19,
+			Email: "alice@example.com",
+		},
+		identities: []UserAuthIdentityRecord{
+			{
+				ProviderType:    "email",
+				ProviderKey:     "email",
+				ProviderSubject: "alice@example.com",
+			},
+			{
+				ProviderType:    "github",
+				ProviderKey:     "github",
+				ProviderSubject: "github-123",
+			},
+		},
+	}
+	svc := NewUserService(repo, nil, nil, nil)
+
+	_, unbound, err := svc.UnbindUserAuthProviderWithResult(context.Background(), 19, "github")
+
+	require.NoError(t, err)
+	require.True(t, unbound)
+	require.Equal(t, []string{"github"}, repo.unboundProviders)
 }
 
 func TestUpdateBalance_NilBillingCache_NoPanic(t *testing.T) {
@@ -713,7 +819,7 @@ func TestNewUserService_FieldsAssignment(t *testing.T) {
 }
 
 func TestUpdateProfile_StoresInlineAvatarWithinLimit(t *testing.T) {
-	raw := []byte("small-avatar")
+	raw := testPNGBytes(t)
 	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(raw)
 	expectedSum := sha256.Sum256(raw)
 	repo := &mockUserRepo{
@@ -906,4 +1012,14 @@ func TestGetProfile_HydratesAvatarFromRepository(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "https://cdn.example.com/profile.png", user.AvatarURL)
 	require.Equal(t, "remote_url", user.AvatarSource)
+}
+
+// testPNGBytes 生成一张 1x1 真 PNG，用于头像入库测试。
+// 入库前会按真实字节校验图片类型，假字节（如 "small-avatar"）应被拒绝。
+func testPNGBytes(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	var buf bytes.Buffer
+	require.NoError(t, png.Encode(&buf, img))
+	return buf.Bytes()
 }

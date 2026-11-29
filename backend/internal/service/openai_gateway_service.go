@@ -227,8 +227,21 @@ type OpenAIUsage struct {
 	ImageCacheReadTokens     int `json:"image_cache_read_tokens,omitempty"`
 	OutputTokens             int `json:"output_tokens"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens,omitempty"`
-	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
+	// TTL buckets come only from upstream usage, never from the requested TTL.
+	CacheCreation5mTokens int `json:"-"`
+	CacheCreation1hTokens int `json:"-"`
+	// OpenAI 原生缓存写入寿命桶（30m/12h），来自 usage.cache_write_tokens_details，
+	// 与 Anthropic 的 5m/1h 桶互斥，不进入 wire JSON。
+	CacheCreation30mInputTokens int `json:"-"`
+	CacheCreation12hInputTokens int `json:"-"`
+	// Positive values imply presence; these flags distinguish explicit zeroes
+	// from absent fields while merging snapshots within one upstream turn.
+	cacheCreationInputTokensZero   bool
+	cacheCreation5mTokensZero      bool
+	cacheCreation1hTokensZero      bool
+	cacheCreationTTLDetailsPresent bool
+	CacheReadInputTokens           int `json:"cache_read_input_tokens,omitempty"`
+	ImageOutputTokens              int `json:"image_output_tokens,omitempty"`
 	// CacheReadEstimated marks CacheReadInputTokens as a request-body estimate made
 	// when no usage frame arrived (see incomplete_request_usage.go). It never comes
 	// from the upstream, so it is not part of the wire format.
@@ -240,9 +253,10 @@ type OpenAIForwardResult struct {
 	// VideoStatus is the normalized task state observed in a video status
 	// response. It lets durable billing resolve a previously unknown failure
 	// before returning the response, without storing media URLs or bodies.
-	VideoStatus string
-	RequestID   string
-	ResponseID  string
+	VideoStatus   string
+	RequestID     string
+	ResponseID    string
+	ResponseMsgID string
 	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
 	UpstreamHeaders http.Header
 	Usage           OpenAIUsage
@@ -307,20 +321,29 @@ type OpenAIForwardResult struct {
 	// VideoTokenBilling marks Ark tasks whose actual output tokens, rather than
 	// duration, are the authoritative billable unit.
 	VideoTokenBilling bool
-	VideoCount        int
-	VideoResolution   string
+	// VideoProvider identifies the async video provider. Seedance models are
+	// arbitrary Ark endpoint ids, so the provider cannot be derived from the
+	// model name when normalizing duration bounds or tariff mode.
+	VideoProvider   string
+	VideoCount      int
+	VideoResolution string
 	// VideoDurationSeconds 是提交时请求的生成时长（xAI 按输出秒数计费），已归一化到 1-15 秒。
 	VideoDurationSeconds int
 	// WebSearchCalls 是 Codex alpha/search 网页搜索调用次数（每次成功请求为 1）。
 	// 上游不返回 usage 字段，>0 时走按次计费（分组单价 × 次数 × 倍率）。
 	WebSearchCalls int
-	// SearchCount is Grok-native web_search / tool search call count (per 1k pricing).
+	// SearchCount is web_search / hosted search call count (per 1k pricing).
 	SearchCount int
-	// FixedToolBilling marks provider-hosted tools whose configured per-call
-	// fee is final. Model tokens retain their usual group/user multiplier.
+	// FetchCount is hosted web_fetch call count (per 1k pricing; falls back to
+	// Search pricing when FetchPricePer1k / channel fetch pricing is unset).
+	FetchCount int
+	// FixedToolBilling marks DeepSeek standalone/hosted tool billing so
+	// tool charges use resolveToolRateMultiplier + DeepSeek tool pricing.
 	FixedToolBilling bool
 	// AudioUsage carries Voice billing units when present.
 	AudioUsage *AudioUsage
+	// OCRPages is the number of successfully recognized pages, never estimated.
+	OCRPages int
 
 	wsReplayInput                []json.RawMessage
 	wsReplayInputExists          bool
@@ -453,39 +476,42 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
 
 // OpenAIGatewayService handles OpenAI API gateway operations
 type OpenAIGatewayService struct {
-	excelBPSChannel       *ExcelBPSChannel
-	opsAutomation         *OpsAutomationService
-	accountRepo           AccountRepository
-	usageLogRepo          UsageLogRepository
-	usageBillingRepo      UsageBillingRepository
-	mediaBillingJobs      MediaBillingJobRepository
-	mediaBillingCancel    context.CancelFunc
-	mediaBillingDone      chan struct{}
-	userRepo              UserRepository
-	userSubRepo           UserSubscriptionRepository
-	cache                 GatewayCache
-	cfg                   *config.Config
-	codexDetector         CodexClientRestrictionDetector
-	schedulerSnapshot     *SchedulerSnapshotService
-	concurrencyService    *ConcurrencyService
-	billingService        *BillingService
-	rateLimitService      *RateLimitService
-	billingCacheService   *BillingCacheService
-	userGroupRateResolver *userGroupRateResolver
-	httpUpstream          HTTPUpstream
-	pluginManager         *PluginManager
-	deferredService       *DeferredService
-	openAITokenProvider   *OpenAITokenProvider
-	grokTokenProvider     *GrokTokenProvider
-	toolCorrector         *CodexToolCorrector
-	openaiWSResolver      OpenAIWSProtocolResolver
-	resolver              *ModelPricingResolver
-	channelService        *ChannelService
-	balanceNotifyService  *BalanceNotifyService
-	settingService        *SettingService
-	userPlatformQuotaRepo UserPlatformQuotaRepository
-	liveAttestation       liveattestation.Provider
-	liveAttestationCipher SecretEncryptor
+	excelBPSChannel         *ExcelBPSChannel
+	opsAutomation           *OpsAutomationService
+	accountRepo             AccountRepository
+	usageLogRepo            UsageLogRepository
+	usageBillingRepo        UsageBillingRepository
+	mediaBillingJobs        MediaBillingJobRepository
+	mediaBillingCancel      context.CancelFunc
+	mediaBillingDone        chan struct{}
+	userRepo                UserRepository
+	userSubRepo             UserSubscriptionRepository
+	cache                   GatewayCache
+	cfg                     *config.Config
+	codexDetector           CodexClientRestrictionDetector
+	schedulerSnapshot       *SchedulerSnapshotService
+	concurrencyService      *ConcurrencyService
+	billingService          *BillingService
+	rateLimitService        *RateLimitService
+	billingCacheService     *BillingCacheService
+	balancePreauthorization *BalancePreauthorizationService
+	authCacheInvalidator    atomic.Pointer[APIKeyAuthCacheInvalidator]
+	userGroupRateResolver   *userGroupRateResolver
+	httpUpstream            HTTPUpstream
+	pluginManager           *PluginManager
+	deferredService         *DeferredService
+	openAITokenProvider     *OpenAITokenProvider
+	grokTokenProvider       *GrokTokenProvider
+	toolCorrector           *CodexToolCorrector
+	openaiWSResolver        OpenAIWSProtocolResolver
+	resolver                *ModelPricingResolver
+	channelService          *ChannelService
+	balanceNotifyService    *BalanceNotifyService
+	settingService          *SettingService
+	userPlatformQuotaRepo   UserPlatformQuotaRepository
+	subsiteService          *SubsiteService
+	liveAttestation         liveattestation.Provider
+	liveAttestationCipher   SecretEncryptor
 
 	openaiWSPoolOnce                    sync.Once
 	openaiWSStateStoreOnce              sync.Once
@@ -501,6 +527,8 @@ type OpenAIGatewayService struct {
 	openaiWSSessionPreemptions          openAIWSSessionPreemptRegistry
 	openaiAccountStats                  *openAIAccountRuntimeStats
 	openaiModelTransient                *openAIAccountModelTransientState
+	openaiModelTransientFailOpenLogAt   atomic.Int64
+	openaiModelTransientFailOpenCount   atomic.Int64
 	openaiProxyStreamCircuit            *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt      atomic.Int64
 	codexQuotaOverdraftOnce             sync.Once
@@ -523,6 +551,8 @@ type OpenAIGatewayService struct {
 	openAIModelsCache                   openAIModelsCache
 	openaiCompatSessionResponses        sync.Map
 	openaiCompatAnthropicDigestSessions sync.Map
+	// openaiCompatSessionNextSweep: 下一次回收两张兼容会话绑定表的时间（unix 纳秒），见 openai_compat_session_sweep.go。
+	openaiCompatSessionNextSweep atomic.Int64
 	// openaiCodexTurnStateOrigins: 下游会话 seed → openAICodexTurnStateOrigin，
 	// 记录最近一次向该会话下发 x-codex-turn-state 的铸造账号，供出站守卫
 	// 剥离跨账号回带（openai_codex_turn_state.go）。
@@ -737,6 +767,8 @@ func (s *OpenAIGatewayService) billingDeps() *billingDeps {
 		deferredService:       s.deferredService,
 		balanceNotifyService:  s.balanceNotifyService,
 		userPlatformQuotaRepo: s.userPlatformQuotaRepo,
+		subsiteService:        s.subsiteService,
+		cfg:                   s.cfg,
 	}
 }
 

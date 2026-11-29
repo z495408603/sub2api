@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
 )
 
 // GetConfiguredCustomEndpoints returns the admin-configured custom endpoints.
@@ -190,6 +190,42 @@ func (s *SettingService) IsTotpEnabled(ctx context.Context) bool {
 	return value == "true"
 }
 
+// LoginRequiresTOTP 统一判定"已有账号的这次登录是否必须先过动态码"。
+// 密码登录、第三方邮箱 OAuth 登录、passkey/pending OAuth 兑换必须共用同一口径，
+// 避免某条登录入口漏掉二次验证。设置读取失败时 fail-closed（要求动态码）。
+func (s *SettingService) LoginRequiresTOTP(ctx context.Context, user *User) bool {
+	return s != nil && user != nil && user.TotpEnabled && s.LoginTOTPEnabled(ctx)
+}
+
+// LoginTOTPEnabled reports whether password login may require an authenticator code.
+// On a settings read failure, keep issuing the same challenge for valid and invalid credentials.
+func (s *SettingService) LoginTOTPEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return true
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyTotpEnabled)
+	if errors.Is(err, ErrSettingNotFound) {
+		return false // 默认关闭
+	}
+	if err != nil {
+		return true // 读取失败时不能把二次验证静默关掉
+	}
+	return value == "true"
+}
+
+// LoginShapeDisguiseEnabled 报告登录首步「凭据无效」是否下发按邮箱稳定伪装的二次验证挑战（审计 A-P1-02）。
+// 默认关闭；设置缺失或读取失败都按关闭处理（凭据错误直接返回 401 INVALID_CREDENTIALS），不会因为存储抖动改变登录响应。
+func (s *SettingService) LoginShapeDisguiseEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return false
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyLoginShapeDisguiseEnabled)
+	if err != nil {
+		return false
+	}
+	return value == "true"
+}
+
 // PasskeyEnabled reports the effective runtime switch. WebAuthn deployment
 // configuration remains the security boundary; the database setting can only
 // disable a valid configured relying party, never replace or weaken it.
@@ -243,15 +279,63 @@ func (s *SettingService) IsTotpEncryptionKeyConfigured() bool {
 	return s != nil && s.cfg != nil && s.cfg.Totp.HasPersistentEncryptionKey()
 }
 
-// IsSessionBindingEnabled 检查会话 IP/UA 绑定是否启用（默认关闭）。
-// 开启时会话与登录时的 IP/User-Agent 绑定，任一变化立即失效并撤销该会话。
-// 默认关闭：移动网络/多出口 IP 场景下 IP 频繁变化会导致登录后立即掉线。
+// IsSessionBindingEnabled 检查会话 IP/UA 绑定是否启用（默认开启）。
+// 开启时 access token 与登录时的 IP/User-Agent 绑定，指纹变化的请求返回 401；是否同时撤销
+// 整个会话家族由 security.session_binding_on_mismatch 决定（默认 rebind：不撤销，前端刷新令牌时重绑）。
+// 显式写入 "false" 可关闭；移动网络/多出口 IP 场景可配合
+// security.session_binding_mode=loose（默认）放宽到网段级别。
 func (s *SettingService) IsSessionBindingEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return false
+	}
 	value, err := s.settingRepo.GetValue(ctx, SettingKeySessionBindingEnabled)
 	if err != nil {
-		return false // 默认关闭
+		if errors.Is(err, ErrSettingNotFound) {
+			return true // 缺省开启；只有管理员显式关闭才失效
+		}
+		return false
 	}
-	return value == "true"
+	return value != "false"
+}
+
+// SessionBindingMode 返回会话绑定指纹的计算模式（security.session_binding_mode）。
+// 配置缺失时按 strict 处理，保证测试与旧部署行为不变；生产默认值由 config 注入为 loose。
+func (s *SettingService) SessionBindingMode() string {
+	if s == nil || s.cfg == nil {
+		return config.SessionBindingModeStrict
+	}
+	mode := strings.ToLower(strings.TrimSpace(s.cfg.Security.SessionBindingMode))
+	switch mode {
+	case config.SessionBindingModeOff, config.SessionBindingModeLoose, config.SessionBindingModeStrict:
+		return mode
+	default:
+		return config.SessionBindingModeStrict
+	}
+}
+
+// SessionBindingHash 按当前配置模式计算会话指纹哈希，供中间件与签发路径复用。
+func (s *SettingService) SessionBindingHash(binding *SessionBinding) string {
+	if binding == nil {
+		return ""
+	}
+	return binding.HashForMode(s.SessionBindingMode())
+}
+
+// SessionBindingMatches 报告请求指纹是否仍与令牌里记录的指纹一致（按当前配置的绑定模式；
+// loose 模式下令牌带粗粒度指纹时按粗粒度规则比较，见 SessionBinding.Match）。
+func (s *SettingService) SessionBindingMatches(binding *SessionBinding, storedHash, storedCoarse string) bool {
+	return s.SessionBindingMatch(binding, storedHash, storedCoarse) != BindingMismatch
+}
+
+// SessionBindingMatch 同上，但区分「一致」与「靠忽略 IP 家族才一致」（后者要单独计数）。
+func (s *SettingService) SessionBindingMatch(binding *SessionBinding, storedHash, storedCoarse string) BindingMatch {
+	return binding.Match(s.SessionBindingMode(), storedHash, storedCoarse)
+}
+
+// SessionBindingRevokesOnMismatch 报告指纹不一致时是否撤销整个会话家族
+// （security.session_binding_on_mismatch=revoke）；默认 rebind 不撤销。
+func (s *SettingService) SessionBindingRevokesOnMismatch() bool {
+	return s != nil && s.cfg != nil && s.cfg.SessionBindingRevokeOnMismatch()
 }
 
 // IsStepUpEnabled 检查敏感操作 step-up 2FA 门控是否启用（默认关闭）。
@@ -265,36 +349,64 @@ func (s *SettingService) IsStepUpEnabled(ctx context.Context) bool {
 	return value == "true"
 }
 
+// IsStepUpEnabledStrict 与 IsStepUpEnabled 语义相同，但把存储故障暴露给调用方，
+// 供安全门控 fail-closed（缺失键仍按"默认关闭"处理，读取失败返回 error）。
+func (s *SettingService) IsStepUpEnabledStrict(ctx context.Context) (bool, error) {
+	if s == nil || s.settingRepo == nil {
+		return false, fmt.Errorf("step-up setting reader unavailable")
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyStepUpEnabled)
+	if errors.Is(err, ErrSettingNotFound) {
+		return false, nil // 默认关闭
+	}
+	if err != nil {
+		return false, fmt.Errorf("read step-up setting: %w", err)
+	}
+	return value == "true", nil
+}
+
 // defaultAuditLogRetentionDays 审计日志默认保留天数。
 const defaultAuditLogRetentionDays = 180
 
-// GetAuditLogRetentionDays 审计日志保留天数（<=0 表示永久保留，仅支持手动清空）。
-func (s *SettingService) GetAuditLogRetentionDays(ctx context.Context) int {
-	value, err := s.settingRepo.GetValue(ctx, SettingKeyAuditLogRetentionDays)
-	if err != nil {
-		return defaultAuditLogRetentionDays
+// GetAuditLogRetentionDays obtains the current cleanup policy without using a
+// cached value. A missing setting uses the existing default; a read failure
+// leaves the retention policy unknown and must not authorize deletion.
+func (s *SettingService) GetAuditLogRetentionDays(ctx context.Context) (int, error) {
+	value, err := s.GetRawSettingUncached(ctx, SettingKeyAuditLogRetentionDays)
+	if errors.Is(err, ErrSettingNotFound) {
+		return defaultAuditLogRetentionDays, nil
 	}
-	return parseAuditLogRetentionDays(value)
+	if err != nil {
+		return 0, err
+	}
+	return decodeAuditLogRetentionDays(value)
 }
 
-// parseAuditLogRetentionDays 解析保留天数配置，空/非法值回退默认值。
+// parseAuditLogRetentionDays preserves the default shown in settings when the
+// stored value is absent or invalid. Cleanup must use the strict decoder.
 func parseAuditLogRetentionDays(value string) int {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return defaultAuditLogRetentionDays
-	}
-	n, err := strconv.Atoi(value)
+	days, err := decodeAuditLogRetentionDays(value)
 	if err != nil {
 		return defaultAuditLogRetentionDays
 	}
-	if n < 0 {
-		return 0
-	}
-	return n
+	return days
 }
 
-// GetSiteName 获取网站名称
+func decodeAuditLogRetentionDays(value string) (int, error) {
+	days, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return 0, errors.New("invalid stored audit log retention policy")
+	}
+	return max(days, 0), nil
+}
+
+// GetSiteName 获取网站名称（分站上下文下优先返回活跃分站站名）
 func (s *SettingService) GetSiteName(ctx context.Context) string {
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		if name := strings.TrimSpace(tenant.SiteName); name != "" {
+			return name
+		}
+	}
 	value, err := s.settingRepo.GetValue(ctx, SettingKeySiteName)
 	if err != nil || value == "" {
 		return "Sub2API"
@@ -572,64 +684,45 @@ func (s *SettingService) GetIdentityPatchPrompt(ctx context.Context) string {
 	return value
 }
 
-// GenerateAdminAPIKey 生成新的管理员 API Key
-func (s *SettingService) GenerateAdminAPIKey(ctx context.Context) (string, error) {
-	// 生成 32 字节随机数 = 64 位十六进制字符
-	bytes := make([]byte, 32)
-	if _, err := rand.Read(bytes); err != nil {
-		return "", fmt.Errorf("generate random bytes: %w", err)
-	}
-
-	key := AdminAPIKeyPrefix + hex.EncodeToString(bytes)
-
-	// 存储到 settings 表
-	if err := s.settingRepo.Set(ctx, SettingKeyAdminAPIKey, key); err != nil {
-		return "", fmt.Errorf("save admin api key: %w", err)
-	}
-
-	return key, nil
-}
-
-// GetAdminAPIKeyStatus 获取管理员 API Key 状态
-// 返回脱敏的 key、是否存在、错误
+// GetAdminAPIKeyStatus 获取旧版管理员 API Key 状态。
+//
+// 哈希化改造后只能返回展示前缀（hint），绝不返回 key 中段/后段；明文只在
+// 生成时返回一次。历史明文行在迁移前仍可据此判定 exists。
 func (s *SettingService) GetAdminAPIKeyStatus(ctx context.Context) (maskedKey string, exists bool, err error) {
-	key, err := s.settingRepo.GetValue(ctx, SettingKeyAdminAPIKey)
-	if err != nil {
-		if errors.Is(err, ErrSettingNotFound) {
-			return "", false, nil
-		}
+	hint, err := s.settingRepo.GetValue(ctx, SettingKeyAdminAPIKeyHint)
+	if err != nil && !errors.Is(err, ErrSettingNotFound) {
 		return "", false, err
 	}
-	if key == "" {
+	if hash, hashErr := s.settingRepo.GetValue(ctx, SettingKeyAdminAPIKeyHash); hashErr == nil && strings.TrimSpace(hash) != "" {
+		return maskAdminAPIKeyHint(strings.TrimSpace(hint)), true, nil
+	} else if hashErr != nil && !errors.Is(hashErr, ErrSettingNotFound) {
+		return "", false, hashErr
+	}
+	legacy, legacyErr := s.settingRepo.GetValue(ctx, SettingKeyAdminAPIKey)
+	if legacyErr != nil {
+		if errors.Is(legacyErr, ErrSettingNotFound) {
+			return "", false, nil
+		}
+		return "", false, legacyErr
+	}
+	if strings.TrimSpace(legacy) == "" {
 		return "", false, nil
 	}
-
-	// 脱敏：显示前 10 位和后 4 位
-	if len(key) > 14 {
-		maskedKey = key[:10] + "..." + key[len(key)-4:]
-	} else {
-		maskedKey = key
-	}
-
-	return maskedKey, true, nil
+	return maskAdminAPIKeyHint(AdminAPIKeyHint(legacy)), true, nil
 }
 
-// GetAdminAPIKey 获取完整的管理员 API Key（仅供内部验证使用）
-// 如果未配置返回空字符串和 nil 错误，只有数据库错误时才返回 error
-func (s *SettingService) GetAdminAPIKey(ctx context.Context) (string, error) {
-	key, err := s.settingRepo.GetValue(ctx, SettingKeyAdminAPIKey)
-	if err != nil {
-		if errors.Is(err, ErrSettingNotFound) {
-			return "", nil // 未配置，返回空字符串
-		}
-		return "", err // 数据库错误
+// maskAdminAPIKeyHint 只展示可识别前缀，任何情况下都不回显 key 中后段。
+func maskAdminAPIKeyHint(hint string) string {
+	hint = strings.TrimSpace(hint)
+	if hint == "" {
+		return ""
 	}
-	return key, nil
+	return hint + "..."
 }
 
-// DeleteAdminAPIKey 删除管理员 API Key
+// DeleteAdminAPIKey 删除旧版管理员 API Key 的全部存储形态。
 func (s *SettingService) DeleteAdminAPIKey(ctx context.Context) error {
-	return s.settingRepo.Delete(ctx, SettingKeyAdminAPIKey)
+	return s.DeleteAdminAPIKeyStorage(ctx)
 }
 
 // IsModelFallbackEnabled 检查是否启用模型兜底机制
@@ -998,6 +1091,22 @@ func (s *SettingService) IsBudgetRectifierEnabled(ctx context.Context) bool {
 		return true // fail-open: 查询失败时默认启用
 	}
 	return settings.Enabled && settings.ThinkingBudgetEnabled
+}
+
+// IsAnthropicThinkingRewriteEnabled 判断 Anthropic thinking 改写是否启用。
+//
+// 只看本子开关，不叠加其它开关：产品口径是「默认 false = 全部 Claude 请求原样透传」，
+// 只有显式打开才恢复兼容改写，不引入额外限制。
+//
+// 与上面两个子开关不同，这里必须 fail-closed：查询失败、配置缺失或反序列化失败时
+// 一律返回 false，保证请求体 thinking 原样透传——原样透传是安全默认，
+// 改写只是可选的兼容层。
+func (s *SettingService) IsAnthropicThinkingRewriteEnabled(ctx context.Context) bool {
+	settings, err := s.GetRectifierSettings(ctx)
+	if err != nil || settings == nil {
+		return false // fail-closed: 不能因为读配置失败就偷偷改写请求体
+	}
+	return settings.AnthropicThinkingRewriteEnabled
 }
 
 // GetBetaPolicySettings 获取 Beta 策略配置

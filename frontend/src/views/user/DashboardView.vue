@@ -13,7 +13,21 @@
         @granularityChange="loadCharts"
         @refresh="refreshAll"
       />
-      <div v-if="loading && !stats" class="flex justify-center py-10"><LoadingSpinner /></div>
+      <!-- Skeleton while the first stats payload is in flight: the dashboard used to sit on a
+           bare spinner and then snap the whole page in at once. -->
+      <div
+        v-if="loading && !stats"
+        class="flex flex-col gap-4"
+        role="status"
+        :aria-label="t('common.loading')"
+        data-testid="dashboard-skeleton"
+      >
+        <div class="grid grid-cols-2 gap-4 xl:grid-cols-4">
+          <div v-for="i in 4" :key="i" class="h-28 animate-pulse motion-reduce:animate-none rounded-lg bg-elevated/60 ring ring-default"></div>
+        </div>
+        <div class="h-64 animate-pulse motion-reduce:animate-none rounded-lg bg-elevated/60 ring ring-default"></div>
+        <div class="h-48 animate-pulse motion-reduce:animate-none rounded-lg bg-elevated/60 ring ring-default"></div>
+      </div>
       <UAlert
         v-if="statsError"
         role="alert"
@@ -29,6 +43,17 @@
       </UAlert>
       <template v-if="stats">
         <UserDashboardStats section="summary" :stats="stats" :balance="user?.balance || 0" :is-simple="authStore.isSimpleMode" />
+        <!-- 负余额 = 临时入账被链上回滚 + 已消费，余额口径保持为负，这里只解释原因。 -->
+        <UAlert
+          v-if="isNegativeBalance"
+          color="warning"
+          variant="subtle"
+          orientation="horizontal"
+          icon="i-lucide-triangle-alert"
+          :title="t('redeem.negativeBalanceTitle')"
+          :description="t('redeem.negativeBalanceNotice')"
+          data-testid="dashboard-negative-balance"
+        />
         <UserDashboardQuickActions />
         <UserDashboardCharts :loading="loadingCharts" :error="chartsError" :trend="trendData" @refresh="loadCharts" />
         <UserDashboardModels :models="modelStats" :start-date="startDate" :end-date="endDate" :loading="loadingCharts" :error="chartsError" />
@@ -113,6 +138,9 @@ import UserDashboardQuickActions from '@/components/user/dashboard/UserDashboard
 const { t } = useI18n()
 const authStore = useAuthStore()
 const user = computed(() => authStore.user)
+// The balance may legitimately be negative after a provisional credit is
+// clawed back; show the explanation instead of treating it as a display bug.
+const isNegativeBalance = computed(() => (user.value?.balance ?? 0) < 0)
 const stats = ref<UserStatsType | null>(null)
 const trendData = ref<TrendDataPoint[]>([])
 const modelStats = ref<ModelStat[]>([])
@@ -134,9 +162,11 @@ let disposed = false
 let chartsRequest: AbortController | undefined
 let recentRequest: AbortController | undefined
 
-const startDate = ref(formatDateLocalInput(new Date(Date.now() - 6 * 86400000)))
+// 默认时间窗 24 小时（原 7 天）：首屏只拉一天的数据，按小时聚合。
+// 后端 date_range + granularity=hour 已支持，前端显式传参，不改查询语义。
+const startDate = ref(formatDateLocalInput(new Date(Date.now() - 86400000)))
 const endDate = ref(formatDateLocalInput(new Date()))
-const granularity = ref('day')
+const granularity = ref('hour')
 const granularityItems = computed(() => [
   { value: 'day', label: t('dashboard.day') },
   { value: 'hour', label: t('dashboard.hour') },
@@ -225,7 +255,7 @@ const foldTrigger = {
   block: true,
   class: 'group justify-start gap-2.5 rounded-none px-4 py-0 min-h-13 text-sm font-medium text-highlighted sm:px-5',
 } as const
-const foldChevron = 'size-4 shrink-0 text-muted transition-transform duration-200 group-data-[state=open]:rotate-180 motion-reduce:transition-none'
+const foldChevron = 'size-4 shrink-0 text-muted transition-transform duration-200 ease-out group-data-[state=open]:rotate-180 motion-reduce:transition-none'
 
 function setPlatformsOpen(open: boolean) {
   platformsOpen.value = open

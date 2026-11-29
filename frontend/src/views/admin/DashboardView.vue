@@ -16,7 +16,7 @@
       />
 
       <!-- Loading State -->
-      <div v-if="loading" class="flex items-center justify-center py-12">
+      <div v-if="loading && !stats" class="flex items-center justify-center py-12">
         <LoadingSpinner />
       </div>
 
@@ -67,8 +67,9 @@
             <template #value>{{ formatTokens(stats.rpm) }} <span class="text-sm font-normal text-muted">RPM</span></template>
             <template #sub><span class="text-highlighted">{{ formatTokens(stats.tpm) }}</span> TPM</template>
           </DashboardStat>
-          <DashboardStat icon="i-lucide-clock" :title="t('admin.dashboard.avgResponse')" :value="formatDuration(stats.average_duration_ms)" :class="corner(7)">
-            <template #sub>{{ stats.active_users }} {{ t('admin.dashboard.activeUsers') }}</template>
+          <!-- 余额卡：上面是有余额用户的总余额，下面是这些用户的数量。 -->
+          <DashboardStat icon="i-lucide-wallet" :title="t('admin.dashboard.usersWithBalance')" :value="formatCost(stats.users_with_balance_total)" :class="corner(7)">
+            <template #sub>{{ stats.users_with_balance }} {{ t('admin.dashboard.usersWithBalanceUnit') }}</template>
           </DashboardStat>
         </UPageGrid>
 
@@ -79,39 +80,45 @@
         <DashboardChartCard
           class="admin-trend-card"
           :title="t('admin.dashboard.tokenUsageTrend')"
-          :value="chartsLoading ? '-' : formatTokens(trendTotalTokens)"
+          :value="chartsLoading || chartsError ? '-' : formatTokens(trendTotalTokens)"
         >
           <div class="admin-chart-body px-2 pb-2 pt-4 sm:px-4">
-            <TokenUsageTrend :trend-data="trendData" :loading="chartsLoading" />
+            <p v-if="chartsError" role="alert" class="py-12 text-center text-sm text-muted">
+              {{ t('admin.dashboard.failedToLoad') }}
+            </p>
+            <TokenUsageTrend v-else bare :trend-data="trendData" :loading="chartsLoading" />
           </div>
         </DashboardChartCard>
 
-        <UCard class="admin-model-card" :ui="{ root: 'min-w-0', body: 'p-0 sm:p-0' }">
-          <ModelDistributionChart
-            :model-stats="modelStats"
-            :enable-ranking-view="true"
-            :ranking-items="rankingItems"
-            :ranking-total-actual-cost="rankingTotalActualCost"
-            :ranking-total-requests="rankingTotalRequests"
-            :ranking-total-tokens="rankingTotalTokens"
-            :loading="chartsLoading"
-            :ranking-loading="rankingLoading"
-            :ranking-error="rankingError"
-            :start-date="startDate"
-            :end-date="endDate"
-            @ranking-click="goToUserUsage"
-          />
-        </UCard>
+        <ModelDistributionChart
+          class="admin-model-card"
+          :model-stats="modelStats"
+          :enable-ranking-view="true"
+          :ranking-items="rankingItems"
+          :ranking-total-actual-cost="rankingTotalActualCost"
+          :ranking-total-requests="rankingTotalRequests"
+          :ranking-total-tokens="rankingTotalTokens"
+          :loading="chartsLoading"
+          :model-stats-error="chartsError"
+          :ranking-loading="rankingLoading"
+          :ranking-error="rankingError"
+          :start-date="startDate"
+          :end-date="endDate"
+          @ranking-click="goToUserUsage"
+        />
 
         <!-- User Usage Trend (Top 12) -->
         <DashboardChartCard
           :title="`${t('admin.dashboard.recentUsage')} (Top 12)`"
-          :value="userTrendLoading ? '-' : formatTokens(userTrendTotalTokens)"
+          :value="userTrendLoading || userTrendError ? '-' : formatTokens(userTrendTotalTokens)"
         >
           <div class="h-64 px-2 pb-2 pt-4 sm:px-4">
             <div v-if="userTrendLoading" class="flex h-full items-center justify-center">
               <LoadingSpinner size="md" />
             </div>
+            <p v-else-if="userTrendError" role="alert" class="flex h-full items-center justify-center text-sm text-muted">
+              {{ t('admin.dashboard.failedToLoad') }}
+            </p>
             <Line v-else-if="userTrendChartData" :data="userTrendChartData" :options="lineOptions" />
             <div v-else class="flex h-full items-center justify-center text-sm text-muted">
               {{ t('admin.dashboard.noDataAvailable') }}
@@ -127,7 +134,6 @@
 import { ref, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
-import { useAppStore } from '@/stores/app'
 
 const { t } = useI18n()
 import { adminAPI } from '@/api/admin'
@@ -148,7 +154,7 @@ import DashboardChartCard from '@/components/dashboard/DashboardChartCard.vue'
 import DashboardQuickLinks from '@/components/dashboard/DashboardQuickLinks.vue'
 import { statCorners, statGridClass, type DashboardQuickLink } from '@/components/dashboard/dashboardUi'
 import { useBatchImageAccess } from '@/composables/useBatchImageAccess'
-import { useSiteColorMode } from '@/composables/useSiteTheme'
+import { chartTooltipStyle, useChartTheme } from '@/components/charts/chartTheme'
 
 import {
   Chart as ChartJS,
@@ -173,14 +179,15 @@ ChartJS.register(
   Filler
 )
 
-const appStore = useAppStore()
 const router = useRouter()
 const { canUseBatchImage, refreshBatchImageAccess } = useBatchImageAccess()
 const stats = ref<DashboardStats | null>(null)
 const loading = ref(false)
 const dashboardError = ref(false)
 const chartsLoading = ref(false)
+const chartsError = ref(false)
 const userTrendLoading = ref(false)
+const userTrendError = ref(false)
 const rankingLoading = ref(false)
 const rankingError = ref(false)
 
@@ -192,6 +199,7 @@ const rankingItems = ref<UserSpendingRankingItem[]>([])
 const rankingTotalActualCost = ref(0)
 const rankingTotalRequests = ref(0)
 const rankingTotalTokens = ref(0)
+let overviewLoadSeq = 0
 let chartLoadSeq = 0
 let usersTrendLoadSeq = 0
 let rankingLoadSeq = 0
@@ -243,17 +251,19 @@ const userTrendTotalTokens = computed(() =>
   userTrend.value.reduce((sum, point) => sum + toFiniteNumber(point.tokens), 0)
 )
 
-// Dark mode follows the html.dark class, so the chart colors switch with the theme toggle
-const { isDark: isDarkMode } = useSiteColorMode()
-
-// Chart colors
-const chartColors = computed(() => ({
-  text: isDarkMode.value ? '#e5e7eb' : '#374151',
-  grid: isDarkMode.value ? '#374151' : '#e5e7eb'
-}))
+// Chart palette & tooltip follow the active site theme (light / dark + Appearance)
+const chartTheme = useChartTheme()
 
 // Line chart options (for user trend chart)
 const lineOptions = computed(() => ({
+  animation: false as const,
+  transitions: {
+    active: {
+      animation: {
+        duration: 0
+      }
+    }
+  },
   responsive: true,
   maintainAspectRatio: false,
   interaction: {
@@ -264,9 +274,11 @@ const lineOptions = computed(() => ({
     legend: {
       position: 'top' as const,
       labels: {
-        color: chartColors.value.text,
+        color: chartTheme.value.text,
         usePointStyle: true,
         pointStyle: 'circle',
+        boxWidth: 8,
+        boxHeight: 8,
         padding: 15,
         font: {
           size: 11
@@ -274,6 +286,7 @@ const lineOptions = computed(() => ({
       }
     },
     tooltip: {
+      ...chartTooltipStyle(chartTheme.value),
       itemSort: (a: any, b: any) => {
         const aValue = typeof a?.raw === 'number' ? a.raw : Number(a?.parsed?.y ?? 0)
         const bValue = typeof b?.raw === 'number' ? b.raw : Number(b?.parsed?.y ?? 0)
@@ -288,22 +301,24 @@ const lineOptions = computed(() => ({
   },
   scales: {
     x: {
+      border: { display: false },
       grid: {
-        color: chartColors.value.grid
+        color: chartTheme.value.grid
       },
       ticks: {
-        color: chartColors.value.text,
+        color: chartTheme.value.text,
         font: {
           size: 10
         }
       }
     },
     y: {
+      border: { display: false },
       grid: {
-        color: chartColors.value.grid
+        color: chartTheme.value.grid
       },
       ticks: {
-        color: chartColors.value.text,
+        color: chartTheme.value.text,
         font: {
           size: 10
         },
@@ -345,20 +360,7 @@ const userTrendChartData = computed(() => {
   })
 
   const sortedDates = Array.from(allDates).sort()
-  const colors = [
-    '#3b82f6',
-    '#10b981',
-    '#f59e0b',
-    '#ef4444',
-    '#8b5cf6',
-    '#ec4899',
-    '#14b8a6',
-    '#f97316',
-    '#6366f1',
-    '#84cc16',
-    '#06b6d4',
-    '#a855f7'
-  ]
+  const colors = chartTheme.value.categorical
 
   const datasets = Array.from(userGroups.values()).map((group, idx) => ({
     label: group.name,
@@ -409,13 +411,6 @@ const formatCost = (value: number | null | undefined): string => {
   return safeValue.toFixed(4)
 }
 
-const formatDuration = (ms: number): string => {
-  if (ms >= 1000) {
-    return `${(ms / 1000).toFixed(2)}s`
-  }
-  return `${Math.round(ms)}ms`
-}
-
 const goToUserUsage = (item: UserSpendingRankingItem) => {
   void router.push({
     path: '/admin/usage',
@@ -449,46 +444,66 @@ const onDateRangeChange = (range: {
 }
 
 // Load data
-const loadDashboardSnapshot = async (includeStats: boolean) => {
-  const currentSeq = ++chartLoadSeq
-  if (includeStats && !stats.value) {
-    loading.value = true
+const loadDashboardOverview = async () => {
+  const currentSeq = ++overviewLoadSeq
+  loading.value = true
+  dashboardError.value = false
+  try {
+    const response = await adminAPI.dashboard.getSnapshotV2({
+      include_stats: true,
+      include_trend: false,
+      include_model_stats: false,
+      include_group_stats: false,
+      include_users_trend: false
+    })
+    if (currentSeq !== overviewLoadSeq) return false
+    if (!response.stats) throw new Error('Missing dashboard overview')
+    stats.value = response.stats
+    return true
+  } catch (error) {
+    if (currentSeq === overviewLoadSeq) {
+      dashboardError.value = true
+      console.error('Error loading dashboard overview:', error)
+    }
+    return false
+  } finally {
+    if (currentSeq === overviewLoadSeq) loading.value = false
   }
+}
+
+const loadDashboardCharts = async () => {
+  const currentSeq = ++chartLoadSeq
   chartsLoading.value = true
-  if (includeStats) dashboardError.value = false
+  chartsError.value = false
   try {
     const response = await adminAPI.dashboard.getSnapshotV2({
       start_date: startDate.value,
       end_date: endDate.value,
       granularity: granularity.value,
-      include_stats: includeStats,
+      include_stats: false,
       include_trend: true,
       include_model_stats: true,
       include_group_stats: false,
       include_users_trend: false
     })
     if (currentSeq !== chartLoadSeq) return
-    if (includeStats && response.stats) {
-      stats.value = response.stats
-    }
     trendData.value = response.trend || []
     modelStats.value = response.models || []
   } catch (error) {
     if (currentSeq !== chartLoadSeq) return
-    appStore.showError(t('admin.dashboard.failedToLoad'))
-    if (includeStats) dashboardError.value = true
-    console.error('Error loading dashboard snapshot:', error)
+    chartsError.value = true
+    trendData.value = []
+    modelStats.value = []
+    console.error('Error loading dashboard charts:', error)
   } finally {
-    if (currentSeq === chartLoadSeq) {
-      loading.value = false
-      chartsLoading.value = false
-    }
+    if (currentSeq === chartLoadSeq) chartsLoading.value = false
   }
 }
 
 const loadUsersTrend = async () => {
   const currentSeq = ++usersTrendLoadSeq
   userTrendLoading.value = true
+  userTrendError.value = false
   try {
     const response = await adminAPI.dashboard.getUserUsageTrend({
       start_date: startDate.value,
@@ -501,6 +516,7 @@ const loadUsersTrend = async () => {
   } catch (error) {
     if (currentSeq !== usersTrendLoadSeq) return
     console.error('Error loading users trend:', error)
+    userTrendError.value = true
     userTrend.value = []
   } finally {
     if (currentSeq === usersTrendLoadSeq) {
@@ -540,16 +556,15 @@ const loadUserSpendingRanking = async () => {
 }
 
 const loadDashboardStats = async () => {
-  await Promise.all([
-    loadDashboardSnapshot(true),
-    loadUsersTrend(),
-    loadUserSpendingRanking()
-  ])
+  const initialChartSeq = chartLoadSeq
+  if (await loadDashboardOverview() && initialChartSeq === chartLoadSeq) {
+    await loadChartData()
+  }
 }
 
 const loadChartData = async () => {
   await Promise.all([
-    loadDashboardSnapshot(false),
+    loadDashboardCharts(),
     loadUsersTrend(),
     loadUserSpendingRanking()
   ])
@@ -562,67 +577,11 @@ onMounted(() => {
 </script>
 
 <style scoped>
-/* The shared trend and model components bring their own `.card`; inside these Nuxt UI cards
-   they are only content. The doubled class outranks the admin skin's `.console-signal.signal-admin .card`. */
-.admin-trend-card.admin-trend-card :deep(.card),
-.admin-model-card.admin-model-card :deep(.card) {
-  border: 0;
-  border-radius: 0;
-  background: transparent;
+.admin-trend-card :deep(.h-48) {
+  height: 280px;
 }
 
-.admin-trend-card.admin-trend-card :deep(.card) { padding: 0; }
-.admin-trend-card :deep(.card > h3) { display: none; }
-.admin-trend-card :deep(.h-48) { height: 280px; }
-
-/* Model distribution: its header row reads like the other card headers. */
-.admin-model-card :deep(.card) { padding: 16px; }
-.admin-model-card :deep(.card > div:first-child) {
-  margin: -16px -16px 16px;
-  padding: 16px;
-  border-bottom: 1px solid var(--ui-border);
-}
-.admin-model-card :deep(.card > div:first-child > h3) {
-  color: var(--ui-text-muted);
-  font-size: 12px;
-  font-weight: 400;
-  line-height: 16px;
-  text-transform: uppercase;
-}
-
-/* Its tables as the template's HomeSales: tinted header row with rounded ends, hairline rows.
-   Direct children only, so the expanded per-user sub-table keeps its own look. */
-.admin-model-card :deep(.max-h-48) { max-height: 300px; }
-.admin-model-card :deep(.max-h-48 > table) { border-collapse: separate; border-spacing: 0; }
-.admin-model-card :deep(.max-h-48 > table > thead > tr > th) {
-  padding: 8px 10px;
-  border-block: 1px solid var(--ui-border);
-  background: color-mix(in srgb, var(--ui-bg-elevated) 50%, transparent);
-  color: var(--ui-text-highlighted);
-  font-weight: 600;
-}
-.admin-model-card :deep(.max-h-48 > table > thead > tr > th:first-child) {
-  border-left: 1px solid var(--ui-border);
-  border-radius: 8px 0 0 8px;
-}
-.admin-model-card :deep(.max-h-48 > table > thead > tr > th:last-child) {
-  border-right: 1px solid var(--ui-border);
-  border-radius: 0 8px 8px 0;
-}
-.admin-model-card :deep(.max-h-48 > table > tbody > tr > td:not([colspan])) {
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--ui-border);
-  color: var(--ui-text-muted);
-}
-.admin-model-card :deep(.max-h-48 > table > tbody > tr > td:first-child:not([colspan])),
-.admin-model-card :deep(.max-h-48 > table > tbody > tr > td.text-green-600) {
-  color: var(--ui-text-highlighted);
-  font-weight: 500;
-}
-.admin-model-card :deep(.max-h-48 > table > tbody > tr:last-child > td) { border-bottom: 0; }
-
-@media (min-width: 640px) {
-  .admin-model-card :deep(.card) { padding: 16px 24px; }
-  .admin-model-card :deep(.card > div:first-child) { margin: -16px -24px 16px; padding: 16px 24px; }
+.admin-model-card :deep(.max-h-56) {
+  max-height: 300px;
 }
 </style>

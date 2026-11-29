@@ -67,6 +67,9 @@ func ProvideSchedulerCache(rdb *redis.Client, cfg *config.Config) service.Schedu
 var ProviderSet = wire.NewSet(
 	NewUserRepository,
 	NewAPIKeyRepository,
+	NewAPIKeySecretRepository,
+	NewUserPersonalAPIKeyRepository,
+	NewUserSecurityPreferenceRepository,
 	NewGroupRepository,
 	NewAdminGroupRepository,
 	NewCompositeModelRouteRepository,
@@ -88,7 +91,7 @@ var ProviderSet = wire.NewSet(
 	NewTicketRepository,
 	NewAnnouncementReadRepository,
 	NewUsageLogRepository,
-	NewUsageBillingRepository,
+	ProvideUsageBillingRepository,
 	NewUsageBalanceSettlementRepository,
 	NewLiveBalanceAdjustmentOutboxRepository,
 	NewBatchImageRepository,
@@ -96,8 +99,11 @@ var ProviderSet = wire.NewSet(
 	NewUsageCleanupRepository,
 	NewDashboardAggregationRepository,
 	NewSettingRepository,
+	NewKeyRotationRiskAckRepository,
+	NewScopedAdminKeyRepository,
 	NewOpsRepository,
 	NewAuditLogRepository,
+	NewIPWhitelistAssistRepository,
 	NewPasskeyRepository,
 	NewPasskeySessionStore,
 	NewUserSubscriptionRepository,
@@ -110,9 +116,11 @@ var ProviderSet = wire.NewSet(
 	NewChannelRepository,
 	NewChannelMonitorRepository,
 	NewChannelMonitorV2Repository,
+	NewGroupWatchRepository,
 	NewChannelMonitorRequestTemplateRepository,
 	NewContentModerationRepository,
 	NewAffiliateRepository,
+	NewSubsiteRepository,
 	NewUserPlatformQuotaRepository,     // T14: user × platform quota
 	NewUserPlatformQuotaServiceAdapter, // T14: adapter → service.UserPlatformQuotaRepository
 
@@ -120,6 +128,10 @@ var ProviderSet = wire.NewSet(
 	NewGatewayCache,
 	NewBillingCache,
 	NewAPIKeyCache,
+	NewSettingCacheInvalidationBus,
+	NewSubsiteCacheBus,
+	NewSubsiteTLSRateLimiter,
+	NewSubsiteOAuthTicketStore,
 	NewTempUnschedCache,
 	NewTimeoutCounterCache,
 	NewOpenAI403CounterCache,
@@ -235,8 +247,13 @@ func ProvideSQLDB(client *ent.Client) (*sql.DB, error) {
 //   - 速率限制
 //   - 实时统计数据
 //
+// 启动时打印最终生效的连接池参数（不含密码），并按 redis.pool_stats_interval_seconds
+// 周期记录连接池统计；统计日志随客户端 Close 自动停止。
+//
 // 依赖：config.Config
 // 提供：*redis.Client
 func ProvideRedis(cfg *config.Config) *redis.Client {
-	return InitRedis(cfg)
+	client := InitRedis(cfg)
+	observeRedisPool(client, cfg)
+	return client
 }

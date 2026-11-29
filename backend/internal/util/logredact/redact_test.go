@@ -54,6 +54,18 @@ func TestRedactText_GOCSPX(t *testing.T) {
 	}
 }
 
+func TestRedactTextAndJSON_UserPersonalAPIKey(t *testing.T) {
+	secret := "uak_" + strings.Repeat("a1", 32)
+	textOut := RedactText("Authorization: Bearer " + secret + " failed")
+	if strings.Contains(textOut, secret) || !strings.Contains(textOut, "uak_***") {
+		t.Fatalf("expected personal API key redacted in text, got %q", textOut)
+	}
+	jsonOut := RedactText(`{"detail":"bad token ` + secret + `","ok":false}`)
+	if strings.Contains(jsonOut, secret) || !strings.Contains(jsonOut, "uak_***") {
+		t.Fatalf("expected personal API key redacted in json, got %q", jsonOut)
+	}
+}
+
 func TestRedactText_ExtraKeyCacheUsesNormalizedSortedKey(t *testing.T) {
 	clearExtraTextPatternCache()
 
@@ -80,6 +92,30 @@ func TestRedactText_DefaultPathDoesNotUseExtraCache(t *testing.T) {
 	}
 	if got := countExtraTextPatternCacheEntries(); got != 0 {
 		t.Fatalf("expected extra cache to remain empty, got %d", got)
+	}
+}
+
+func TestMaskEmail(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"", ""},
+		{"alice@example.com", "a***@example.com"},
+		{"a@example.com", "a***@example.com"},
+		{"alice.smith+tag@mail.example.org", "a***@mail.example.org"},
+		{"赵四@example.cn", "赵***@example.cn"},
+		{"not-an-email", "***"},
+		{"@example.com", "***"},
+		{"alice@", "***"},
+		{"alice @example.com", "***"},
+	}
+	for _, tc := range cases {
+		if got := MaskEmail(tc.in); got != tc.want {
+			t.Fatalf("MaskEmail(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if out := MaskEmail("alice@example.com"); strings.Contains(out, "alice") {
+		t.Fatalf("masked email must not keep the full local part: %q", out)
 	}
 }
 

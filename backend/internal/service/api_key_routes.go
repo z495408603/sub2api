@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -43,6 +44,41 @@ func (k *APIKey) CandidateGroupIDs() []int64 {
 	return nil
 }
 
+// API Key 分组路由模式。管理端列表用它把「单分组」和「智能路由」两种绑定
+// 显式区分开，前端不再自行推导（前端只能看到 group_ids，旧服务可能不返回）。
+const (
+	// APIKeyRouteModeNone 表示这把 Key 没有绑定任何分组。
+	APIKeyRouteModeNone = "none"
+	// APIKeyRouteModeSingle 表示只有一个候选分组（普通单分组 Key）。
+	APIKeyRouteModeSingle = "single"
+	// APIKeyRouteModeSmart 表示按顺序回退的智能路由 Key（候选分组 > 1）。
+	APIKeyRouteModeSmart = "smart"
+)
+
+// RouteGroupCount 返回候选分组数量（去重后）。
+// 判定复用 CandidateGroupIDs：智能路由候选列表优先，为空时回退到 GroupID，
+// 与网关选路使用完全相同的口径，避免管理端和实际路由出现两套判定。
+func (k *APIKey) RouteGroupCount() int {
+	return len(k.CandidateGroupIDs())
+}
+
+// IsSmartRouting 报告这把 Key 是否为智能路由（候选分组多于一个）。
+func (k *APIKey) IsSmartRouting() bool {
+	return k.RouteGroupCount() > 1
+}
+
+// RouteMode 返回管理端展示用的路由模式：none / single / smart。
+func (k *APIKey) RouteMode() string {
+	switch count := k.RouteGroupCount(); {
+	case count <= 0:
+		return APIKeyRouteModeNone
+	case count == 1:
+		return APIKeyRouteModeSingle
+	default:
+		return APIKeyRouteModeSmart
+	}
+}
+
 // UsesRequestTargetPlatform reports whether this key should dispatch and
 // schedule from the requested model rather than the primary group's platform.
 // Composite groups already do this; smart-routing keys with more than one
@@ -76,13 +112,10 @@ func IsOpenAICompatibleUpstreamPlatform(platform string) bool {
 	return isOpenAICompatibleUpstreamPlatform(platform)
 }
 
-func isOpenAICompatibleUpstreamPlatform(platform string) bool {
-	switch strings.TrimSpace(platform) {
-	case PlatformOpenAI, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformCline, PlatformCommandCode:
-		return true
-	default:
-		return false
-	}
+// isOpenAICompatibleUpstreamPlatform 委托给 openai_compatible_upstream_platforms.go
+// 的唯一名单，避免路由/调度/准入各维护一份平台 switch 而漂移。
+func isOpenAICompatibleUpstreamPlatform(p string) bool {
+	return openAICompatibleUpstreamPlatform(p)
 }
 
 func groupPlatformFitsRequest(groupPlatform, requestPlatform string) bool {
@@ -130,6 +163,15 @@ func groupUsableForRequest(group *Group, requestPlatform, model string, schedula
 		// OpenAI-type accounts in a Gemini/Claude-labeled group can serve
 		// OpenAI-compatible clients and the Anthropic messages bridge.
 		if isOpenAICompatibleUpstreamPlatform(platform) {
+			// Claude 模型例外：grok/CN 供应商等非 Anthropic 上游账号默认不能
+			// 服务 claude-*（否则 /v1/messages 会把 claude 请求转成 grok 上游，
+			// 与 /v1/chat/completions 的 404 判定不一致）。仅当分组显式开启
+			// 跨协议转换时才继续可用，逐账号准入由调度层的 Claude 闸门负责。
+			if !upstreamPlatformServesClaudeFamily(platform) &&
+				!crossProtocolAllowsClaudeOnUpstream(group) &&
+				isClaudeModel(model) {
+				continue
+			}
 			return true
 		}
 	}
@@ -235,6 +277,16 @@ func groupPassthroughsRequestedModel(group *Group, requestedModel string, schedu
 	}
 	if group != nil && (group.Platform == detected || group.Platform == PlatformComposite) {
 		return true
+	}
+	if isOpenAICompatibleUpstreamPlatform(detected) &&
+		!upstreamPlatformServesClaudeFamily(detected) &&
+		!crossProtocolAllowsClaudeOnUpstream(group) &&
+		isClaudeModel(requestedModel) {
+		// 同上：该模型族只能由 Anthropic 系上游服务，而唯一可调度平台是
+		// grok/CN 供应商且分组未开跨协议转换 → 不能当作“透传可用”。
+		// 注意：目前不可达——claude 模型的 detected 恒为 anthropic，不会同时是
+		// OpenAI 兼容平台；这里不起作用，别当成已有的拦截。
+		return false
 	}
 	_, ok = schedulable[detected]
 	return ok
@@ -424,6 +476,10 @@ type apiKeyRouteCandidate struct {
 	catalog  groupModelsCatalog
 	presence groupCatalogModelPresence
 	model    string
+	// sourceGroupID is the entry of the key's own group list this candidate came
+	// from. key.GroupID can differ (a Claude fallback redirects to another group),
+	// and a session binds to the list entry, so the same entry is tried first next time.
+	sourceGroupID int64
 }
 
 type apiKeyRouteIterator struct {
@@ -441,6 +497,50 @@ type apiKeyRouteIterator struct {
 	nextCandidate     int
 	siblingHasPresent bool
 	err               error
+	// skipReasons counts why candidate groups were dropped before account
+	// selection. It turns the bare "no available accounts" routing error into a
+	// diagnosable one ("filtered: catalog_model_absent=1 platform_mismatch=1").
+	skipReasons map[string]int
+}
+
+// keyRouteSkipReasons 是路由层候选被过滤原因的分类常量。
+const (
+	keyRouteSkipUnauthorized      = "unauthorized"
+	keyRouteSkipModelNotAllowed   = "model_not_in_group_allowlist"
+	keyRouteSkipChannelRestricted = "channel_mapping_restricted"
+	keyRouteSkipCatalogAbsent     = "catalog_model_absent"
+	keyRouteSkipCatalogUnknown    = "catalog_unknown_with_sibling"
+	keyRouteSkipPlatformMismatch  = "platform_mismatch"
+	keyRouteSkipHydrateFailed     = "group_hydrate_failed"
+)
+
+func (r *apiKeyRouteIterator) recordSkip(reason string) {
+	if r == nil || reason == "" {
+		return
+	}
+	if r.skipReasons == nil {
+		r.skipReasons = make(map[string]int)
+	}
+	r.skipReasons[reason]++
+}
+
+// skipSummary renders the collected skip counts in a stable order.
+func (r *apiKeyRouteIterator) skipSummary() string {
+	if r == nil || len(r.skipReasons) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(r.skipReasons))
+	total := 0
+	for reason, count := range r.skipReasons {
+		keys = append(keys, reason)
+		total += count
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, reason := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", reason, r.skipReasons[reason]))
+	}
+	return fmt.Sprintf("routes_skipped=%d filtered: %s", total, strings.Join(parts, " "))
 }
 
 func newAPIKeyRouteIterator(ctx context.Context, apiKey *APIKey, groupIDs []int64, requestedModel string,
@@ -472,14 +572,22 @@ func (r *apiKeyRouteIterator) next() (apiKeyRouteCandidate, bool) {
 		}
 		candidate := r.candidates[r.nextCandidate]
 		r.nextCandidate++
-		if !candidate.key.Group.CustomModelsListEnabled() {
-			if candidate.presence == groupCatalogModelUnknown {
+		if strings.TrimSpace(r.requestedModel) != "" && !candidate.key.Group.CustomModelsListEnabled() {
+			// 透传账号（OpenAI / Anthropic auto-passthrough）只替换认证、可服务任意
+			// 模型，它的账号映射目录天然不完整：不能按「目录没有该模型」把整组跳过。
+			if !candidate.catalog.passthrough && candidate.presence == groupCatalogModelUnknown {
 				for !r.siblingHasPresent && r.loadNext() {
 				}
 			}
-			if skipKeyRouteForCatalog(candidate.presence, r.siblingHasPresent) &&
+			if !candidate.catalog.passthrough &&
+				skipKeyRouteForCatalog(candidate.presence, r.siblingHasPresent) &&
 				(r.siblingHasPresent ||
 					!groupPassthroughsRequestedModel(candidate.key.Group, r.requestedModel, candidate.catalog.platforms)) {
+				if candidate.presence == groupCatalogModelUnknown {
+					r.recordSkip(keyRouteSkipCatalogUnknown)
+				} else {
+					r.recordSkip(keyRouteSkipCatalogAbsent)
+				}
 				continue
 			}
 		}
@@ -494,6 +602,7 @@ func (r *apiKeyRouteIterator) loadNext() bool {
 		r.nextGroup++
 		routed, err := r.hydrate(r.ctx, r.apiKey, groupID)
 		if err != nil {
+			r.recordSkip(keyRouteSkipHydrateFailed)
 			r.err = err
 			continue
 		}
@@ -501,12 +610,14 @@ func (r *apiKeyRouteIterator) loadNext() bool {
 		// fallback is an official group-level redirect and must not be rejected
 		// again as if it were directly bound to the key.
 		if !apiKeyRouteGroupAllowed(routed) {
+			r.recordSkip(keyRouteSkipUnauthorized)
 			if securityPenaltyConstraint(r.ctx) != nil {
 				r.err = ErrSecurityPenaltyGroupRestricted
 			}
 			continue
 		}
 		if !groupAllowsRequestedModel(routed.Group, r.requestedModel) {
+			r.recordSkip(keyRouteSkipModelNotAllowed)
 			continue
 		}
 		if r.resolveCandidate != nil {
@@ -529,6 +640,7 @@ func (r *apiKeyRouteIterator) loadNext() bool {
 		routeCtx := ContextWithAPIKeyRoute(r.ctx, routed)
 		mapping, restricted := r.resolveMapping(routeCtx, routed.GroupID, r.requestedModel)
 		if restricted {
+			r.recordSkip(keyRouteSkipChannelRestricted)
 			continue
 		}
 		model := mapping.MappedModel
@@ -544,7 +656,7 @@ func (r *apiKeyRouteIterator) loadNext() bool {
 		if presence == groupCatalogModelPresent {
 			r.siblingHasPresent = true
 		}
-		r.candidates = append(r.candidates, apiKeyRouteCandidate{key: routed, catalog: cat, presence: presence, model: model})
+		r.candidates = append(r.candidates, apiKeyRouteCandidate{key: routed, catalog: cat, presence: presence, model: model, sourceGroupID: groupID})
 		return true
 	}
 	return false
@@ -618,24 +730,31 @@ func persistedRouteGroupIDs(routeIDs []int64) []int64 {
 	return out
 }
 
-func (s *APIKeyService) validateAPIKeyGroupRoutes(ctx context.Context, user *User, groupID *int64, groupIDs []int64) ([]int64, *int64, error) {
+// validateAPIKeyGroupRoutes 校验请求里的分组绑定，并回传主分组对象。
+// 主分组对象用于让创建/更新回执带上完整 group：列表接口用 WithGroup 预加载，
+// 回执缺了 group 时前端乐观插入的行在「立即使用密钥」时会被误判成无分组。
+func (s *APIKeyService) validateAPIKeyGroupRoutes(ctx context.Context, user *User, groupID *int64, groupIDs []int64) ([]int64, *int64, *Group, error) {
 	routeIDs, primary, err := normalizeAPIKeyGroupIDs(groupID, groupIDs)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if len(routeIDs) == 0 {
-		return nil, primary, nil
+		return nil, primary, nil, nil
 	}
+	var primaryGroup *Group
 	for _, id := range routeIDs {
 		group, err := s.groupRepo.GetByID(ctx, id)
 		if err != nil {
-			return nil, nil, fmt.Errorf("get group: %w", err)
+			return nil, nil, nil, fmt.Errorf("get group: %w", err)
 		}
 		if !s.canUserBindGroup(ctx, user, group) {
-			return nil, nil, ErrGroupNotAllowed
+			return nil, nil, nil, ErrGroupNotAllowed
+		}
+		if primary != nil && *primary == id {
+			primaryGroup = group
 		}
 	}
-	return routeIDs, primary, nil
+	return routeIDs, primary, primaryGroup, nil
 }
 
 func (s *APIKeyService) replaceAPIKeyGroupRoutes(ctx context.Context, apiKeyID int64, routeIDs []int64) error {

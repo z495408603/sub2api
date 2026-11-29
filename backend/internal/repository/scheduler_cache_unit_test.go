@@ -381,6 +381,26 @@ func TestBuildSchedulerMetadataAccount_KeepsOpenAIPassthroughFlags(t *testing.T)
 	require.Equal(t, true, got.Extra["openai_oauth_passthrough"])
 }
 
+// 生图尺寸档位在候选过滤阶段按快照 extra 判定，投影裁掉后受限账号
+// 会接到不允许的档位请求。
+func TestBuildSchedulerMetadataAccount_KeepsOpenAIImageSizeTiers(t *testing.T) {
+	account := service.Account{
+		ID:       46,
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Extra: map[string]any{
+			service.AccountExtraOpenAIImageSizeTiers: []any{"1K", "2K"},
+			"unused_large_field":                     "drop-me",
+		},
+	}
+
+	got := buildSchedulerMetadataAccount(account)
+
+	require.Equal(t, []any{"1K", "2K"}, got.Extra[service.AccountExtraOpenAIImageSizeTiers])
+	require.Equal(t, []string{service.ImageBillingSize1K, service.ImageBillingSize2K}, got.OpenAIImageSizeTiers())
+	require.Nil(t, got.Extra["unused_large_field"])
+}
+
 func TestBuildSchedulerMetadataAccount_KeepsGrokMediaEligibility(t *testing.T) {
 	t.Run("explicit override", func(t *testing.T) {
 		account := service.Account{
@@ -545,6 +565,14 @@ func TestBuildSchedulerMetadataAccount_KeepsQuotaStateForCachedAccounts(t *testi
 				"quota_weekly_reset_mode": "fixed", "quota_weekly_reset_day": weeklyResetDay,
 				"quota_weekly_reset_hour": 0.0, "quota_reset_timezone": "UTC",
 			},
+		},
+		{
+			name: "vertex service_account total quota exhausted", platform: service.PlatformGemini, typ: service.AccountTypeServiceAccount,
+			extra: map[string]any{"quota_limit": 15.0, "quota_used": 15.0}, quotaExceeded: true,
+		},
+		{
+			name: "vertex service_account under its limit stays schedulable", platform: service.PlatformGemini, typ: service.AccountTypeServiceAccount,
+			extra: map[string]any{"quota_limit": 15.0, "quota_used": 3.25},
 		},
 	}
 	for i, tc := range cases {

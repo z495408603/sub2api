@@ -40,6 +40,12 @@ type CryptoHandler struct {
 	privateKeyExporter cryptoAddressPrivateKeyExporter
 	operationNotifier  cryptoWalletOperationNotifier
 	depositConfirmer   cryptoDepositConfirmer
+	// signer and sweepGate are optional test seams for handler contract tests.
+	// In production sweepGate is wired from cryptopay.Service in the constructor.
+	signer    cryptoSignerService
+	sweepGate cryptoSweepGateReader
+	// reloader is an optional test seam; production applies config through service.
+	reloader cryptoConfigReloader
 }
 
 func NewCryptoHandler(addressService *addresses.Service, settings *service.SettingService, cryptoSvc *cryptopay.Service, totpService *service.TotpService, cfg *config.Config) *CryptoHandler {
@@ -51,8 +57,13 @@ func NewCryptoHandler(addressService *addresses.Service, settings *service.Setti
 		privateKeyExporter = cryptoSvc
 		depositConfirmer = cryptoSvc
 	}
+	var sweepGate cryptoSweepGateReader
+	if gate, ok := any(cryptoSvc).(cryptoSweepGateReader); ok {
+		sweepGate = gate
+	}
 	return &CryptoHandler{
 		addresses:          addressService,
+		sweepGate:          sweepGate,
 		store:              cryptopay.NewServiceSettingStore(settings),
 		service:            cryptoSvc,
 		security:           service.NewCryptoSecurityService(totpService, cfg),
@@ -160,6 +171,17 @@ func (h *CryptoHandler) AdminGetConfig(c *gin.Context) {
 	// withheld from the public view too.
 	cfg.ExplorerAPIKey = ""
 	cfg.ExplorerAPIURL = nil
+	// The notification webhook URL embeds the receiver's bearer key (for Bark
+	// it is the device key in the path). The public settings view returns it
+	// blank and keeps only the non-secret channel switches; the fresh-2FA
+	// private view returns the real value. The console saves a diff, so a blank
+	// webhook_url in a save payload clears the channel only when explicitly
+	// intended.
+	if cfg.Notify != nil && cfg.Notify.WebhookURL != "" {
+		masked := *cfg.Notify
+		masked.WebhookURL = ""
+		cfg.Notify = &masked
+	}
 	cryptoNoStore(c)
 	c.JSON(http.StatusOK, gin.H{"data": struct {
 		cryptopay.CryptoConfig
@@ -202,6 +224,30 @@ func (h *CryptoHandler) AdminUpdateConfig(c *gin.Context) {
 		response.BadRequest(c, "Invalid crypto configuration")
 		return
 	}
+	// The sweep destination is pinned once the signer shards exist. A host
+	// compromise that rewrites settings.crypto.config must not be able to move
+	// it through this ordinary save path: it has to pass the dedicated
+	// endpoint, which demands a fresh authenticator code and the risk phrase.
+	// This check runs before the step-up gate so the rejection is a clearly
+	// coded 409 rather than a generic second-factor prompt.
+	if err := merged.EnforceSweepDestinationLock(); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	// A locked wallet must be recovered before the channel is switched back on.
+	// Accepting the save and letting the security monitor flip it back seconds
+	// later is exactly the silent revert this guard exists to prevent; signing
+	// and address issuance stay locked even if an operator writes the row by
+	// hand, so advertising the channel would show a page that cannot deliver.
+	if cryptoEnableNeedsUnlockedWallet(existing, merged) {
+		if locked, reason, lockedAt := h.walletSecurityLock(c); locked {
+			response.ErrorWithDetails(c, http.StatusConflict,
+				"充值钱包仍处于安全锁定状态，请先在安全面板完成 2FA 恢复后再开启充值通道",
+				"CRYPTO_WALLET_SECURITY_LOCKED",
+				map[string]string{"reason": reason, "locked_at": lockedAt, "recover_path": "/api/v1/admin/crypto/wallet/security/recover"})
+			return
+		}
+	}
 	// The handler checks the actual persisted change, after applying defaults.
 	// Client-side field lists and already-established step-up grants do not
 	// authorize RPC, destination, enablement, or other sensitive changes.
@@ -217,19 +263,54 @@ func (h *CryptoHandler) AdminUpdateConfig(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	// Apply immediately: rebuild pools and restart the scan worker.
-	if h.service != nil {
-		h.service.Reload(c.Request.Context())
+	// The save is durable now; applied only says whether the running service
+	// already uses it. A sweep or scan in progress delays the apply, and the
+	// admin must not be held behind it (see reloadCryptoConfig).
+	applied := h.reloadCryptoConfig(c)
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"saved": true, "applied": applied}})
+}
+
+// cryptoConfigApplyWait is how long a config save waits for the running service
+// to pick the new config up. Well under the browser's request timeout. A var so
+// tests can shorten it.
+var cryptoConfigApplyWait = 3 * time.Second
+
+// cryptoConfigReloader applies the stored crypto config to the running service.
+type cryptoConfigReloader interface {
+	ReloadWithin(ctx context.Context, wait time.Duration) bool
+}
+
+func (h *CryptoHandler) configReloader() cryptoConfigReloader {
+	if h.reloader != nil {
+		return h.reloader
 	}
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{"saved": true}})
+	if h.service != nil {
+		return h.service
+	}
+	return nil
+}
+
+// reloadCryptoConfig applies the config that was just saved: rebuild pools and
+// restart the scan worker. The apply needs the service's sweep lock, which a
+// manual sweep holds for up to 30 minutes, so the request only waits a few
+// seconds. It then reports applied=false and the apply finishes in the
+// background (even if the admin has already disconnected), instead of hanging
+// until the browser gives up with a network error.
+func (h *CryptoHandler) reloadCryptoConfig(c *gin.Context) (applied bool) {
+	reloader := h.configReloader()
+	if reloader == nil {
+		return true // no running service: nothing to apply
+	}
+	return reloader.ReloadWithin(c.Request.Context(), cryptoConfigApplyWait)
 }
 
 func cryptoConfigRequiresRisk(before, after cryptopay.CryptoConfig) bool {
 	// This explicit exemption keeps every future configuration field protected
-	// by default. Only these five operational thresholds need no fresh code.
+	// by default. Only these operational thresholds need no fresh code.
 	after.SweepGlobalThreshold = before.SweepGlobalThreshold
 	after.SweepMinPerAddress = before.SweepMinPerAddress
 	after.ScanRange = before.ScanRange
+	after.ScanConcurrency = before.ScanConcurrency
 	after.CreditMinAmount = before.CreditMinAmount
 	after.CreditMaxAmount = before.CreditMaxAmount
 	before.HotWalletEVM = strings.ToLower(strings.TrimSpace(before.HotWalletEVM))
@@ -237,6 +318,28 @@ func cryptoConfigRequiresRisk(before, after cryptopay.CryptoConfig) bool {
 	before.HotWalletSolana = strings.TrimSpace(before.HotWalletSolana)
 	after.HotWalletSolana = strings.TrimSpace(after.HotWalletSolana)
 	return !reflect.DeepEqual(before, after)
+}
+
+// cryptoEnableNeedsUnlockedWallet reports whether this save turns a disabled
+// channel on. Saving unrelated fields while a wallet lock is active stays
+// allowed: only the enable transition has to wait for recovery.
+func cryptoEnableNeedsUnlockedWallet(before, after cryptopay.CryptoConfig) bool {
+	return !before.Enabled && after.Enabled
+}
+
+// walletSecurityLock reports the persistent wallet lock without revealing key
+// material. A status read error fails open: a brand-new deployment has no
+// wallet yet, and the durable security monitor still fails the channel closed
+// whenever it can observe the lock.
+func (h *CryptoHandler) walletSecurityLock(c *gin.Context) (locked bool, reason, lockedAt string) {
+	if h.service == nil {
+		return false, "", ""
+	}
+	status, err := h.service.WalletSecurity(c.Request.Context())
+	if err != nil {
+		return false, "", ""
+	}
+	return status.Locked, status.Reason, status.LockedAt
 }
 
 // AdminWalletStatus reports managed seed configuration and readiness.
@@ -273,7 +376,7 @@ func (h *CryptoHandler) AdminInitializeWallet(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Wallet unavailable")
 		return
 	}
-	if err := h.service.InitializeWallet(c.Request.Context(), body.DepositMnemonic, body.HotMnemonic); err != nil {
+	if err := h.service.InitializeWallet(cryptoAuditContext(c), body.DepositMnemonic, body.HotMnemonic); err != nil {
 		response.BadRequest(c, "Wallet initialization refused; check seed validity and whether a wallet already exists")
 		return
 	}
@@ -380,7 +483,8 @@ func writeCryptoDepositCSV(ctx context.Context, output io.Writer, fetch func(con
 		return err
 	}
 	w := csv.NewWriter(output)
-	if err := w.Write([]string{"id", "chain", "tx_hash", "log_index", "from", "to", "token", "amount", "status", "created_at"}); err != nil {
+	if err := w.Write([]string{"id", "chain", "tx_hash", "log_index", "from", "to", "token", "amount", "status", "created_at",
+		"provisional", "provisional_amount", "credited_at", "revoked_at", "revoke_reason"}); err != nil {
 		return err
 	}
 	const pageSize = 200
@@ -403,6 +507,8 @@ func writeCryptoDepositCSV(ctx context.Context, output io.Writer, fetch func(con
 				csvCell(strconv.FormatInt(r.ID, 10)), csvCell(r.Chain), csvCell(r.TxHash),
 				strconv.Itoa(r.LogIndex), csvCell(r.FromAddress), csvCell(r.ToAddress),
 				csvCell(r.Token), csvCell(r.Amount), csvCell(r.Status), csvCell(r.CreatedAt),
+				strconv.FormatBool(r.Provisional), csvCell(strconv.FormatFloat(r.ProvisionalAmount, 'f', -1, 64)),
+				csvCell(r.CreditedAt), csvCell(r.RevokedAt), csvCell(r.RevokeReason),
 			}); err != nil {
 				return err
 			}
@@ -447,6 +553,15 @@ func (h *CryptoHandler) AdminRunSweep(c *gin.Context) {
 		response.BadRequest(c, "crypto channel unavailable")
 		return
 	}
+	var runRequest struct {
+		Share string `json:"share"`
+	}
+	if c.Request.ContentLength > 0 {
+		if !decodeCryptoRequest(c, &runRequest, 8<<10, "invalid sweep request") {
+			return
+		}
+	}
+	defer func() { runRequest.Share = "" }()
 	dryRun := c.DefaultQuery("dry_run", "1") != "0"
 	// A real sweep without a configured destination is operator error, not a
 	// server fault: say what is missing instead of surfacing a 500.
@@ -471,7 +586,10 @@ func (h *CryptoHandler) AdminRunSweep(c *gin.Context) {
 	// New clients explicitly opt into asynchronous execution. Preserve the
 	// summary response for existing clients and already-open browser tabs.
 	if c.Query("async") == "1" {
-		state, startErr := h.service.StartSweepAsync(dryRun, chains)
+		state, startErr := h.service.StartSweepAsyncWithShare(dryRun, chains, runRequest.Share)
+		if writeCryptoSignerError(c, startErr) {
+			return
+		}
 		if startErr != nil {
 			response.ErrorFrom(c, startErr)
 			return
@@ -479,7 +597,10 @@ func (h *CryptoHandler) AdminRunSweep(c *gin.Context) {
 		c.JSON(http.StatusAccepted, gin.H{"data": state})
 		return
 	}
-	summary, err := h.service.RunSweepChains(ctx, dryRun, chains)
+	summary, err := h.service.RunSweepChainsWithShare(ctx, dryRun, chains, runRequest.Share)
+	if writeCryptoSignerError(c, err) {
+		return
+	}
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

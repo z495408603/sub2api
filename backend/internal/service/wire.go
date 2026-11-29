@@ -90,6 +90,8 @@ func ProvideAuthService(
 	affiliateService *AffiliateService,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	billingCacheService *BillingCacheService,
+	personalAPIKeyService *UserPersonalAPIKeyService,
+	subsiteService *SubsiteService,
 ) *AuthService {
 	svc := NewAuthService(
 		entClient,
@@ -109,6 +111,8 @@ func ProvideAuthService(
 	svc.SetTencentCaptchaService(tencentCaptchaService)
 	svc.SetAliyunCaptchaService(aliyunCaptchaService)
 	svc.SetBillingCacheService(billingCacheService)
+	svc.SetPersonalAPIKeyRevoker(personalAPIKeyService)
+	svc.SetSubsiteService(subsiteService)
 	return svc
 }
 
@@ -119,6 +123,147 @@ func ProvideOAuthRefreshAPI(accountRepo AccountRepository, tokenCache GeminiToke
 
 func ProvideBatchImageModelPricingResolver(resolver *ModelPricingResolver) *BatchImageModelPricingResolver {
 	return &BatchImageModelPricingResolver{Resolver: resolver}
+}
+
+func ProvideBatchImagePublicService(
+	repo BatchImageRepository,
+	accountRepo AccountRepository,
+	groupRepo GroupRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	queue BatchImageQueue,
+	pricing *BatchImageModelPricingResolver,
+	billingRepo UsageBillingRepository,
+	authCache APIKeyAuthCacheInvalidator,
+	balancePreauthorization *BalancePreauthorizationService,
+	subsiteService *SubsiteService,
+	cfg *config.Config,
+) *BatchImagePublicService {
+	svc := NewBatchImagePublicService(repo, accountRepo, groupRepo, userGroupRateRepo, queue, pricing, billingRepo, authCache, cfg)
+	svc.BalancePreauthorization = balancePreauthorization
+	svc.SubsiteService = subsiteService
+	return svc
+}
+
+func ProvideOpenAIGatewayService(
+	accountRepo AccountRepository,
+	usageLogRepo UsageLogRepository,
+	usageBillingRepo UsageBillingRepository,
+	userRepo UserRepository,
+	userSubRepo UserSubscriptionRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	cache GatewayCache,
+	cfg *config.Config,
+	schedulerSnapshot *SchedulerSnapshotService,
+	concurrencyService *ConcurrencyService,
+	billingService *BillingService,
+	rateLimitService *RateLimitService,
+	billingCacheService *BillingCacheService,
+	httpUpstream HTTPUpstream,
+	deferredService *DeferredService,
+	openAITokenProvider *OpenAITokenProvider,
+	grokTokenProvider *GrokTokenProvider,
+	resolver *ModelPricingResolver,
+	channelService *ChannelService,
+	balanceNotifyService *BalanceNotifyService,
+	settingService *SettingService,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	balancePreauthorization *BalancePreauthorizationService,
+	subsiteService *SubsiteService,
+) *OpenAIGatewayService {
+	svc := NewOpenAIGatewayService(
+		accountRepo,
+		usageLogRepo,
+		usageBillingRepo,
+		userRepo,
+		userSubRepo,
+		userGroupRateRepo,
+		cache,
+		cfg,
+		schedulerSnapshot,
+		concurrencyService,
+		billingService,
+		rateLimitService,
+		billingCacheService,
+		httpUpstream,
+		deferredService,
+		openAITokenProvider,
+		grokTokenProvider,
+		resolver,
+		channelService,
+		balanceNotifyService,
+		settingService,
+		userPlatformQuotaRepo,
+	)
+	svc.SetBalancePreauthorizationService(balancePreauthorization)
+	svc.SetSubsiteService(subsiteService)
+	return svc
+}
+
+// ProvideGatewayService wraps NewGatewayService and wires SubsiteService for
+// multi-tenant rate resolution and consumption spread settlement.
+func ProvideGatewayService(
+	accountRepo AccountRepository,
+	groupRepo GroupRepository,
+	usageLogRepo UsageLogRepository,
+	usageBillingRepo UsageBillingRepository,
+	userRepo UserRepository,
+	userSubRepo UserSubscriptionRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	cache GatewayCache,
+	cfg *config.Config,
+	schedulerSnapshot *SchedulerSnapshotService,
+	concurrencyService *ConcurrencyService,
+	billingService *BillingService,
+	rateLimitService *RateLimitService,
+	billingCacheService *BillingCacheService,
+	identityService *IdentityService,
+	httpUpstream HTTPUpstream,
+	deferredService *DeferredService,
+	claudeTokenProvider *ClaudeTokenProvider,
+	sessionLimitCache SessionLimitCache,
+	rpmCache RPMCache,
+	digestStore *DigestSessionStore,
+	settingService *SettingService,
+	tlsFPProfileService *TLSFingerprintProfileService,
+	channelService *ChannelService,
+	resolver *ModelPricingResolver,
+	compositeResolver *CompositeRouteResolver,
+	balanceNotifyService *BalanceNotifyService,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	subsiteService *SubsiteService,
+) *GatewayService {
+	svc := NewGatewayService(
+		accountRepo,
+		groupRepo,
+		usageLogRepo,
+		usageBillingRepo,
+		userRepo,
+		userSubRepo,
+		userGroupRateRepo,
+		cache,
+		cfg,
+		schedulerSnapshot,
+		concurrencyService,
+		billingService,
+		rateLimitService,
+		billingCacheService,
+		identityService,
+		httpUpstream,
+		deferredService,
+		claudeTokenProvider,
+		sessionLimitCache,
+		rpmCache,
+		digestStore,
+		settingService,
+		tlsFPProfileService,
+		channelService,
+		resolver,
+		compositeResolver,
+		balanceNotifyService,
+		userPlatformQuotaRepo,
+	)
+	svc.SetSubsiteService(subsiteService)
+	return svc
 }
 
 func ProvideBatchImageCleanupService(repo BatchImageRepository, accountRepo AccountRepository, cfg *config.Config) *BatchImageCleanupService {
@@ -523,6 +668,7 @@ func ProvideRateLimitService(
 	settingService *SettingService,
 	tokenCacheInvalidator TokenCacheInvalidator,
 	accountOps *AccountOpsService,
+	httpUpstream HTTPUpstream,
 ) *RateLimitService {
 	svc := NewRateLimitService(accountRepo, usageRepo, cfg, geminiQuotaService, tempUnschedCache)
 	if healthCache, ok := tempUnschedCache.(OpenAIAPIKeyHealthCache); ok {
@@ -533,7 +679,26 @@ func ProvideRateLimitService(
 	svc.SetSettingService(settingService)
 	svc.SetTokenCacheInvalidator(tokenCacheInvalidator)
 	svc.SetAccountOpsService(accountOps)
+	attachAccountCircuitBreaker(svc, cfg, httpUpstream)
 	return svc
+}
+
+// attachAccountCircuitBreaker 创建账号错误率断路器，挂到 RateLimitService（供重试循环查询），
+// 并把它注册为真实上游传输层的尝试观察者（每次上游 HTTP 尝试结束时记一笔）。
+// 配置里 gateway.account_circuit_breaker.enabled=false 时什么都不做。
+func attachAccountCircuitBreaker(svc *RateLimitService, cfg *config.Config, upstream HTTPUpstream) {
+	settings := AccountCircuitBreakerSettingsFromConfig(cfg)
+	if svc == nil || !settings.Enabled {
+		return
+	}
+	breaker := NewAccountCircuitBreaker(settings, svc.persistAccountCircuitTrip)
+	if refresher, ok := svc.accountRepo.(SchedulerAccountRefresher); ok {
+		breaker.SetRecoveryRefresher(refresher.RefreshSchedulerAccount)
+	}
+	svc.SetAccountCircuitBreaker(breaker)
+	if observable, ok := upstream.(UpstreamAttemptObservable); ok {
+		observable.SetUpstreamAttemptObserver(breaker)
+	}
 }
 
 // ProvideOpsMetricsCollector creates and starts OpsMetricsCollector.
@@ -643,8 +808,12 @@ func buildIdempotencyConfig(cfg *config.Config) IdempotencyConfig {
 	return idempotencyCfg
 }
 
-func ProvideIdempotencyCoordinator(repo IdempotencyRepository, cfg *config.Config) *IdempotencyCoordinator {
+func ProvideIdempotencyCoordinator(repo IdempotencyRepository, cfg *config.Config, encryptor SecretEncryptor) *IdempotencyCoordinator {
 	coordinator := NewIdempotencyCoordinator(repo, buildIdempotencyConfig(cfg))
+	// Stored idempotent responses can contain one-time secrets (for example the
+	// initial redemption-code generation payload). Seal them at rest so a database
+	// dump or a read-only replica cannot replay still-redeemable values.
+	coordinator.SetStoredResponseEncryptor(encryptor)
 	SetDefaultIdempotencyCoordinator(coordinator)
 	return coordinator
 }
@@ -767,6 +936,7 @@ func ProvideOpsService(
 	settingService *SettingService,
 	authCacheInvalidationWorker *AuthCacheInvalidationWorker,
 	liveBalanceOutboxWorker *LiveBalanceAdjustmentOutboxWorker,
+	balanceSettlementWorker *UsageBalanceSettlementWorker,
 	apiKeyService *APIKeyService,
 ) *OpsService {
 	svc := NewOpsService(
@@ -790,6 +960,7 @@ func ProvideOpsService(
 	}
 	svc.authCacheInvalidationWorker = authCacheInvalidationWorker
 	svc.liveBalanceOutboxWorker = liveBalanceOutboxWorker
+	svc.balanceSettlementWorker = balanceSettlementWorker
 	svc.apiKeyService = apiKeyService
 	startBackgroundJob(func() { svc.StartRuntimeSettingsRefresh(context.Background()) })
 	return svc
@@ -809,10 +980,16 @@ func ProvideOpsIngressRejectAggregator(opsRepo OpsRepository, opsService *OpsSer
 }
 
 // ProvideSettingService wires SettingService with group reader and proxy repo.
-func ProvideSettingService(settingRepo SettingRepository, groupRepo GroupRepository, proxyRepo ProxyRepository, cfg *config.Config) *SettingService {
+func ProvideSettingService(scopedKeys ScopedAdminKeyRepository, settingRepo SettingRepository, groupRepo GroupRepository, proxyRepo ProxyRepository, cfg *config.Config, settingsInvalidationBus SettingCacheInvalidationBus) *SettingService {
 	svc := NewSettingService(settingRepo, cfg)
+	svc.scopedAdminKeyRepo = scopedKeys
 	svc.SetDefaultSubscriptionGroupReader(groupRepo)
 	svc.SetProxyRepository(proxyRepo)
+	// Keep every replica's public-settings / injected-HTML caches in step with
+	// writes made on any other replica. Without this, a settings change only
+	// refreshed the process that handled the request.
+	svc.SetSettingsCacheInvalidationBus(settingsInvalidationBus)
+	svc.StartSettingsCacheInvalidationSubscriber(context.Background())
 	if !CryptoAdminTestMode() {
 		if err := svc.LoadForwardedClientIPSettings(context.Background()); err != nil {
 			logger.LegacyPrintf("service.setting", "Warning: load forwarded client IP settings failed: %v", err)
@@ -878,6 +1055,71 @@ func ProvideAPIKeyService(
 }
 
 // ProviderSet is the Wire provider set for all services
+// ProvideAdmin2FAResetService 装配管理端破玻璃重置 2FA 服务。
+//
+// 用 Provide 而不是把三个依赖塞进 TotpService：破玻璃只需要「清 TOTP 字段、
+// 撤销授权、发通知、写审计」，让 TotpService 去依赖审计仓库与通知邮件服务会
+// 把用户自助 2FA 流程也一起绑死在这两个重量级依赖上。
+//
+// RefreshTokenCache 用来枚举目标用户已知的会话（会话族 ID），step-up 授权键
+// 由 RefreshTokenCache + repository.NewTotpCache 同一 Redis 上的
+// RevokeStepUpGrantsForUser 删除。这里的 stepUpGrantRevoker 用类型断言从
+// TotpCache 取：生产装配下 TotpCache 一定是 *repository.TotpCache。
+func ProvideAdmin2FAResetService(
+	userRepo UserRepository,
+	totpService *TotpService,
+	refreshTokenCache RefreshTokenCache,
+	notificationEmailService *NotificationEmailService,
+	auditLogService *AuditLogService,
+) *Admin2FAResetService {
+	var stepUp StepUpGrantRevoker
+	if revoker, ok := any(totpService.cache).(StepUpGrantRevoker); ok {
+		stepUp = revoker
+	}
+	return NewAdmin2FAResetService(Admin2FAResetDeps{
+		UserRepo:      userRepo,
+		Totp:          totpService,
+		RefreshCache:  refreshTokenCache,
+		StepUp:        stepUp,
+		Notifications: notificationEmailService,
+		Audit:         auditLogService,
+	})
+}
+
+// ProvideTotpService 在原有构造之后注入 Passkey 凭据仓库：双因子因子策略
+// （RequiredFactors）需要判断用户是否绑定了 Passkey。NewTotpService 的签名
+// 保持不变，避免大量既有测试构造点改动。
+func ProvideTotpService(
+	userRepo UserRepository,
+	encryptor SecretEncryptor,
+	cache TotpCache,
+	settingService *SettingService,
+	emailService *EmailService,
+	emailQueueService *EmailQueueService,
+	passkeys PasskeyRepository,
+) *TotpService {
+	svc := NewTotpService(userRepo, encryptor, cache, settingService, emailService, emailQueueService)
+	svc.SetPasskeyRepository(passkeys)
+	return svc
+}
+
+// ProvideAPIKeyVerificationService 在原有构造之后注入「创建 API Key 时是否需要验证身份」的用户开关存储。
+// NewAPIKeyVerificationService 的签名保持不变，避免大量既有测试构造点改动；不注入时所有账号按 auto
+// （改造前的规则）处理。
+func ProvideAPIKeyVerificationService(
+	userRepo UserRepository,
+	apiKeyRepo APIKeyRepository,
+	secretRepo APIKeySecretRepository,
+	totp *TotpService,
+	passkeys *PasskeyService,
+	cache TotpCache,
+	createPrefs UserSecurityPreferenceRepository,
+) *APIKeyVerificationService {
+	svc := NewAPIKeyVerificationService(userRepo, apiKeyRepo, secretRepo, totp, passkeys, cache)
+	svc.SetCreateVerificationPreferences(createPrefs)
+	return svc
+}
+
 var ProviderSet = wire.NewSet(
 	NewExcelGrantService,
 	NewExcelBPSChannel,
@@ -890,6 +1132,13 @@ var ProviderSet = wire.NewSet(
 	NewPasskeyService,
 	NewUserService,
 	ProvideAPIKeyService,
+	NewAPIKeySecretService,
+	ProvideAPIKeyVerificationService,
+	NewKeyRotationGateService,
+	NewKeyRotationRiskAckService,
+	NewIPWhitelistAssistService,
+	wire.Bind(new(KeyRotationActiveKeyLister), new(*APIKeyService)),
+	wire.Bind(new(KeyRotationRiskAckSettingsProvider), new(*SettingService)),
 	ProvideAPIKeyAuthCacheInvalidator,
 	ProvideAuthCacheInvalidationWorker,
 	NewGroupService,
@@ -903,15 +1152,15 @@ var ProviderSet = wire.NewSet(
 	ProvidePricingService,
 	NewBillingService,
 	ProvideBillingCacheService,
-	NewAnnouncementService,
+	ProvideAnnouncementService,
 	ProvideTicketService,
 	NewAdminService,
-	NewGatewayService,
-	NewOpenAIGatewayService,
+	ProvideGatewayService,
+	ProvideOpenAIGatewayService,
 	ProvideImageStorageSettingService,
 	ProvideImageTaskService,
 	ProvideBatchImageModelPricingResolver,
-	NewBatchImagePublicService,
+	ProvideBatchImagePublicService,
 	NewBatchImageDownloadService,
 	ProvideBatchImageCleanupService,
 	ProvideBatchImageWorkerRuntime,
@@ -959,11 +1208,15 @@ var ProviderSet = wire.NewSet(
 	ProvideOpsCleanupService,
 	ProvideOpsScheduledReportService,
 	NewEmailService,
-	NewNotificationEmailService,
+	ProvideNotificationEmailService,
 	ProvideEmailQueueService,
-	NewTurnstileService,
+	ProvideTurnstileService,
 	NewTencentCaptchaService,
 	NewAliyunCaptchaService,
+	ProvideSubsiteService,
+	NewSubsiteConsoleService,
+	ProvideSubsiteCommissionThawWorker,
+	NewSubsiteOAuthBrokerService,
 	NewSubscriptionService,
 	wire.Bind(new(DefaultSubscriptionAssigner), new(*SubscriptionService)),
 	ProvideConcurrencyService,
@@ -971,7 +1224,7 @@ var ProviderSet = wire.NewSet(
 	NewUsageRecordWorkerPool,
 	NewBalancePreauthorizationService,
 	NewBalancePreauthorizationRecoveryWorker,
-	NewUsageBalanceSettlementWorker,
+	ProvideUsageBalanceSettlementWorker,
 	ProvideLiveBalanceAdjustmentOutboxWorker,
 	ProvideSchedulerSnapshotService,
 	NewIdentityService,
@@ -991,7 +1244,8 @@ var ProviderSet = wire.NewSet(
 	NewGrokQuotaFetcher,
 	NewUserAttributeService,
 	NewUsageCache,
-	NewTotpService,
+	ProvideTotpService,
+	ProvideAdmin2FAResetService,
 	NewErrorPassthroughService,
 	NewTLSFingerprintProfileService,
 	NewPluginManager,
@@ -1012,15 +1266,17 @@ var ProviderSet = wire.NewSet(
 	NewAffiliateService,
 	ProvidePaymentConfigService,
 	ProvidePaymentService,
-	ProvidePaymentOrderExpiryService,
+	ProvideAPIKeyDatacenterAutoBlockService,
 	ProvideBalanceNotifyService,
 	ProvideChannelMonitorService,
 	ProvideChannelMonitorRunner,
 	NewChannelMonitorQuotaFetcher,
 	ProvideChannelMonitorV2Service,
+	ProvideGroupWatchService,
 	ProvideChannelMonitorV2Aggregator,
 	NewChannelMonitorRequestTemplateService,
 	ProvideUserPlatformQuotaUsageFlusher,
+	NewUserPersonalAPIKeyService,
 )
 
 // ProvideUserPlatformQuotaUsageFlusher 创建并启动 UserPlatformQuotaUsageFlusher。
@@ -1037,16 +1293,102 @@ func ProvidePaymentConfigService(entClient *dbent.Client, settingRepo SettingRep
 }
 
 // ProvideBalanceNotifyService creates BalanceNotifyService
-func ProvideBalanceNotifyService(emailService *EmailService, settingRepo SettingRepository, accountRepo AccountRepository, notificationEmailService *NotificationEmailService) *BalanceNotifyService {
+func ProvideBalanceNotifyService(emailService *EmailService, settingRepo SettingRepository, accountRepo AccountRepository, notificationEmailService *NotificationEmailService, userRepo UserRepository) *BalanceNotifyService {
 	svc := NewBalanceNotifyService(emailService, settingRepo, accountRepo)
 	svc.SetNotificationEmailService(notificationEmailService)
+	svc.SetUserReader(userRepo)
+	return svc
+}
+
+// ProvideUsageBalanceSettlementWorker builds the balance settlement worker. The
+// backlog guard and the low-balance observer are only armed while
+// billing.balance_merge_settlement_enabled is true; with the switch off the worker
+// is the plain legacy one.
+func ProvideUsageBalanceSettlementWorker(repo UsageBalanceSettlementRepository, cfg *config.Config, notify *BalanceNotifyService) *UsageBalanceSettlementWorker {
+	opts := UsageBalanceSettlementWorkerOptions{}
+	if cfg != nil && cfg.Billing.BalanceMergeSettlementEnabled {
+		opts.MergeEnabled = true
+		opts.MaxBacklog = int64(cfg.Billing.BalanceMergeSettlementMaxBacklog)
+		opts.MaxAge = time.Duration(cfg.Billing.BalanceMergeSettlementMaxAgeSeconds) * time.Second
+		if notify != nil {
+			opts.Observer = notify
+		}
+	}
+	return NewUsageBalanceSettlementWorkerWithOptions(repo, opts)
+}
+
+// ProvideSubsiteService builds SubsiteService and starts its Redis Pub/Sub cache invalidation subscriber.
+func ProvideSubsiteService(
+	repo SubsiteRepository,
+	cfg *config.Config,
+	settingService *SettingService,
+	cacheBus SubsiteCacheBus,
+	tlsRateLimiter SubsiteTLSRateLimiter,
+	affiliateService *AffiliateService,
+	apiKeyService *APIKeyService,
+) *SubsiteService {
+	svc := NewSubsiteService(repo, cfg, settingService, cacheBus, tlsRateLimiter, affiliateService)
+	if affiliateService != nil {
+		// Wire back-reference without creating a Wire dependency cycle so
+		// recharge affiliate rebates enforce subsite rebate_mode anti-arbitrage.
+		affiliateService.SetSubsiteService(svc)
+	}
+	if apiKeyService != nil {
+		// Wire back-reference without creating a Wire dependency cycle so
+		// group visibility/overlays respect subsite distribution & pricing.
+		apiKeyService.SetSubsiteService(svc)
+	}
+	startBackgroundJob(svc.StartInvalidationSubscriber)
+	return svc
+}
+
+// ProvideSubsiteCommissionThawWorker builds and starts the leader-locked worker
+// that periodically thaws matured frozen subsite commissions.
+func ProvideSubsiteCommissionThawWorker(
+	repo SubsiteRepository,
+	lockCache LeaderLockCache,
+	db *sql.DB,
+) *SubsiteCommissionThawWorker {
+	worker := NewSubsiteCommissionThawWorker(repo, 0)
+	worker.SetLeaderLock(lockCache, db)
+	startBackgroundJob(worker.Start)
+	return worker
+}
+
+// ProvideAnnouncementService creates AnnouncementService and attaches SubsiteService
+// so per-subsite show_main_announcements preferences are honored across all entrypoints.
+func ProvideAnnouncementService(
+	announcementRepo AnnouncementRepository,
+	readRepo AnnouncementReadRepository,
+	userRepo UserRepository,
+	userSubRepo UserSubscriptionRepository,
+	subsiteService *SubsiteService,
+) *AnnouncementService {
+	svc := NewAnnouncementService(announcementRepo, readRepo, userRepo, userSubRepo)
+	svc.SetSubsiteService(subsiteService)
+	return svc
+}
+
+// ProvideTurnstileService attaches active-subsite domain verification to TurnstileService.
+func ProvideTurnstileService(settingService *SettingService, verifier TurnstileVerifier, subsiteService *SubsiteService) *TurnstileService {
+	svc := NewTurnstileService(settingService, verifier)
+	svc.SetSubsiteDomainChecker(subsiteService)
+	return svc
+}
+
+// ProvideNotificationEmailService attaches active-subsite branding/origin resolution to notification emails.
+func ProvideNotificationEmailService(settingRepo SettingRepository, emailService *EmailService, subsiteService *SubsiteService) *NotificationEmailService {
+	svc := NewNotificationEmailService(settingRepo, emailService)
+	svc.SetSubsiteService(subsiteService)
 	return svc
 }
 
 // ProvidePaymentService creates PaymentService and attaches notification email delivery.
-func ProvidePaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService, notificationEmailService *NotificationEmailService) *PaymentService {
+func ProvidePaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService, notificationEmailService *NotificationEmailService, subsiteService *SubsiteService, cfg *config.Config) *PaymentService {
 	svc := NewPaymentService(entClient, registry, loadBalancer, redeemService, subscriptionSvc, configService, userRepo, groupRepo, affiliateService)
 	svc.SetNotificationEmailService(notificationEmailService)
+	svc.SetSubsiteService(subsiteService)
+	svc.SetConfig(cfg)
 	return svc
 }
 
@@ -1106,13 +1448,33 @@ func ProvideChannelMonitorV2Service(repo ChannelMonitorV2Repository, settingServ
 	return svc
 }
 
+// ProvideGroupWatchService wires group-watch subscriptions, status transition
+// notifications, and admin group price-change callbacks.
+func ProvideGroupWatchService(
+	repo GroupWatchRepository,
+	monitorRepo ChannelMonitorV2Repository,
+	apiKeyService *APIKeyService,
+	settingRepo SettingRepository,
+	notificationEmailService *NotificationEmailService,
+	adminService AdminService,
+) *GroupWatchService {
+	svc := NewGroupWatchService(repo, monitorRepo, apiKeyService, settingRepo, notificationEmailService)
+	if setter, ok := adminService.(interface {
+		SetGroupPriceChangeNotifier(GroupPriceChangeNotifier)
+	}); ok {
+		setter.SetGroupPriceChangeNotifier(svc)
+	}
+	return svc
+}
+
 // ProvideChannelMonitorV2Aggregator starts the passive minute-rollup worker.
 // Aggregation only runs when channel_monitor_enabled=true and mode=v2 (and V2 config enabled).
 // Set CHANNEL_MONITOR_V2_DISABLE_AGGREGATOR=1 to skip this worker independently
 // of SUB2API_DISABLE_BACKGROUND_JOBS.
-func ProvideChannelMonitorV2Aggregator(repo ChannelMonitorV2Repository, db *sql.DB, settingService *SettingService, lockCache LeaderLockCache) *ChannelMonitorV2Aggregator {
+func ProvideChannelMonitorV2Aggregator(repo ChannelMonitorV2Repository, db *sql.DB, settingService *SettingService, lockCache LeaderLockCache, groupWatch *GroupWatchService) *ChannelMonitorV2Aggregator {
 	aggregator := NewChannelMonitorV2Aggregator(repo, db, settingService)
 	aggregator.SetLeaderLock(lockCache, db)
+	aggregator.SetGroupWatchEvaluator(groupWatch)
 	if os.Getenv("CHANNEL_MONITOR_V2_DISABLE_AGGREGATOR") == "1" {
 		return aggregator
 	}

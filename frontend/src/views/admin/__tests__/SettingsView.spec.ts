@@ -12,10 +12,13 @@ import ThemeCustomizer from "@/components/admin/theme/ThemeCustomizer.vue";
 import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
 
 vi.mock('@/views/admin/settings/GatewayIPNoticeSettings.vue', () => ({ default: { template: '<div />' } }));
+vi.mock('@/views/admin/settings/KeyRotationRiskAckSettings.vue', () => ({ default: { template: '<div />' } }));
 
 const {
   getSettings,
   updateSettings,
+  testSmtpConnection,
+  sendTestEmail,
   getWebSearchEmulationConfig,
   updateWebSearchEmulationConfig,
   getAdminApiKey,
@@ -26,6 +29,7 @@ const {
   updatePanelRateLimitSettings,
   getStreamTimeoutSettings,
   getRectifierSettings,
+  updateRectifierSettings,
   getBetaPolicySettings,
   getUpstreamBillingProbeSettings,
   updateUpstreamBillingProbeSettings,
@@ -41,10 +45,13 @@ const {
   adminSettingsFetch,
   showError,
   showSuccess,
+  showInfo,
   verifyStepUp,
 } = vi.hoisted(() => ({
   getSettings: vi.fn(),
   updateSettings: vi.fn(),
+  testSmtpConnection: vi.fn(),
+  sendTestEmail: vi.fn(),
   getWebSearchEmulationConfig: vi.fn(),
   updateWebSearchEmulationConfig: vi.fn(),
   getAdminApiKey: vi.fn(),
@@ -61,6 +68,7 @@ const {
   updatePanelRateLimitSettings: vi.fn().mockImplementation(async (payload) => payload),
   getStreamTimeoutSettings: vi.fn(),
   getRectifierSettings: vi.fn(),
+  updateRectifierSettings: vi.fn(),
   getBetaPolicySettings: vi.fn(),
   getUpstreamBillingProbeSettings: vi.fn().mockResolvedValue({
     enabled: true,
@@ -83,6 +91,7 @@ const {
   adminSettingsFetch: vi.fn(),
   showError: vi.fn(),
   showSuccess: vi.fn(),
+  showInfo: vi.fn(),
   verifyStepUp: vi.fn(),
 }));
 
@@ -94,6 +103,8 @@ vi.mock("@/api", () => ({
     settings: {
       getSettings,
       updateSettings,
+      testSmtpConnection,
+      sendTestEmail,
       getWebSearchEmulationConfig,
       updateWebSearchEmulationConfig,
       getAdminApiKey,
@@ -104,8 +115,10 @@ vi.mock("@/api", () => ({
       updatePanelRateLimitSettings,
       getStreamTimeoutSettings,
       getRectifierSettings,
+      updateRectifierSettings,
       getBetaPolicySettings,
       getEmailTemplates: vi.fn().mockResolvedValue({ events: [], locales: [], placeholders: [] }),
+      getRegistrationEmailBlacklist: vi.fn().mockResolvedValue({ emails: [], max: 20000 }),
     },
     accounts: {
       getUpstreamBillingProbeSettings,
@@ -139,7 +152,7 @@ vi.mock("@/stores", () => ({
     showError,
     showSuccess,
     showWarning: vi.fn(),
-    showInfo: vi.fn(),
+    showInfo,
     fetchPublicSettings,
     get cachedPublicSettings() {
       return appStorePublicState.cachedPublicSettings;
@@ -163,6 +176,8 @@ vi.mock("@/composables/useClipboard", () => ({
 
 vi.mock("@/utils/apiError", () => ({
   extractApiErrorMessage: () => "error",
+  extractI18nErrorMessage: () => "error",
+  localizeStepUpErrorCode: () => null,
 }));
 
 vi.mock("vue-i18n", async () => {
@@ -625,6 +640,36 @@ function settingsPayload(): Record<string, any> {
   return call![0] as Record<string, any>;
 }
 
+
+/** Mount SettingsView with custom payment provider list/dialog stubs. */
+function mountProviderView(
+  paymentProviderList: unknown,
+  paymentProviderDialog: unknown = true,
+) {
+  return mount(SettingsView, {
+    global: {
+      plugins: [specRouter()],
+      stubs: {
+        teleport: true,
+        ThemeCustomizer: true,
+        AppLayout: AppLayoutStub,
+        Select: SelectStub,
+        Toggle: ToggleStub,
+        Icon: true,
+        ConfirmDialog: true,
+        PaymentProviderList: paymentProviderList,
+        PaymentProviderDialog: paymentProviderDialog,
+        GroupBadge: true,
+        GroupOptionItem: true,
+        ProxySelector: true,
+        ImageUpload: ImageUploadStub,
+        BackupSettings: true,
+        GatewayIPNoticeSettings: true,
+      },
+    },
+  });
+}
+
 async function openPaymentTab(wrapper: ReturnType<typeof mountView>) {
   const paymentTabButton = wrapper
     .findAll("button")
@@ -663,6 +708,35 @@ async function openUsersTab(wrapper: ReturnType<typeof mountView>) {
   expect(usersTabButton).toBeDefined();
   await usersTabButton?.trigger("mousedown");
   await flushPromises();
+}
+
+async function openEmailTab(wrapper: ReturnType<typeof mountView>) {
+  const emailTabButton = wrapper
+    .findAll("button")
+    .find((node) => node.text().includes("admin.settings.tabs.email"));
+
+  expect(emailTabButton).toBeDefined();
+  await emailTabButton?.trigger("mousedown");
+  await flushPromises();
+}
+
+/**
+ * SettingsView renders its own TotpStepUpDialog, but the security tab's AdminAccessKeysSettings
+ * mounts a second one (that tab uses v-show, so it is always in the tree). Tree order puts the
+ * nested dialog first, so `getComponent(TotpStepUpDialog)` returns that always-closed instance.
+ * Select by state instead: only the dialog backing an open prompt renders the one-time-code input.
+ */
+function openTotpStepUpDialogs(wrapper: ReturnType<typeof mountView>) {
+  return wrapper
+    .findAllComponents(TotpStepUpDialog)
+    .filter((dialog) => dialog.find('input[autocomplete="one-time-code"]').exists());
+}
+
+function openTotpStepUpDialog(wrapper: ReturnType<typeof mountView>) {
+  const [dialog, ...rest] = openTotpStepUpDialogs(wrapper);
+  expect(dialog, "the settings step-up dialog should be open").toBeDefined();
+  expect(rest, "only one step-up dialog should be open").toHaveLength(0);
+  return dialog!;
 }
 
 describe("admin SettingsView email domain quota copy", () => {
@@ -714,6 +788,7 @@ describe("admin SettingsView payment visible method controls", () => {
     adminSettingsFetch.mockReset();
     showError.mockReset();
     showSuccess.mockReset();
+    showInfo.mockReset();
     verifyStepUp.mockReset();
     verifyStepUp.mockResolvedValue({ verified: true, expires_in: 900 });
     localeRef.value = "zh-CN";
@@ -783,7 +858,7 @@ describe("admin SettingsView payment visible method controls", () => {
     adminSettingsFetch.mockResolvedValue(undefined);
   });
 
-  it.each(["totp_enabled", "step_up_enabled"])("saves enabled %s without requesting a code", async (field) => {
+  it.each(["totp_enabled", "step_up_enabled", "login_shape_disguise_enabled"])("saves enabled %s without requesting a code", async (field) => {
     const wrapper = mountView();
     await flushPromises();
     (wrapper.vm as unknown as { form: Record<string, unknown> }).form[field] = true;
@@ -792,7 +867,7 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(updateSettings).toHaveBeenCalledTimes(1);
     expect(updateSettings.mock.calls[0]?.[0][field]).toBe(true);
     expect(verifyStepUp).not.toHaveBeenCalled();
-    expect(wrapper.getComponent(TotpStepUpDialog).find('input[autocomplete="one-time-code"]').exists()).toBe(false);
+    expect(openTotpStepUpDialogs(wrapper)).toHaveLength(0);
     wrapper.unmount();
   });
 
@@ -806,7 +881,7 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
     expect(updateSettings).toHaveBeenCalledTimes(1);
     const original = updateSettings.mock.calls[0]?.[0];
-    const dialog = wrapper.getComponent(TotpStepUpDialog);
+    const dialog = openTotpStepUpDialog(wrapper);
     expect(dialog.findAll('.totp-code-input span[aria-hidden="true"]')).toHaveLength(6);
     await dialog.get('input[autocomplete="one-time-code"]').setValue("123456");
     await flushPromises();
@@ -828,7 +903,7 @@ describe("admin SettingsView payment visible method controls", () => {
     formOf(wrapper).site_name = "Step Up Site";
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
-    await wrapper.getComponent(TotpStepUpDialog).get('button').trigger("click");
+    await openTotpStepUpDialog(wrapper).get('[data-testid="stepup-cancel"]').trigger("click");
     await flushPromises();
     expect(updateSettings).toHaveBeenCalledTimes(1);
     expect(verifyStepUp).not.toHaveBeenCalled();
@@ -847,7 +922,7 @@ describe("admin SettingsView payment visible method controls", () => {
     formOf(wrapper).site_name = "Step Up Site";
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
-    const dialog = wrapper.getComponent(TotpStepUpDialog);
+    const dialog = openTotpStepUpDialog(wrapper);
     await dialog.get('input[autocomplete="one-time-code"]').setValue("111111");
     await flushPromises();
     expect(updateSettings).toHaveBeenCalledTimes(1);
@@ -1484,6 +1559,169 @@ describe("admin SettingsView payment visible method controls", () => {
 
     expect(updateProvider).toHaveBeenCalledWith(7, { enabled: true });
     expect(getProviders).toHaveBeenCalledTimes(2);
+  });
+
+  const providerFixture = {
+    id: 7,
+    provider_key: "alipay",
+    name: "Official Alipay",
+    config: {},
+    supported_types: ["alipay"],
+    enabled: false,
+    payment_mode: "",
+    refund_enabled: false,
+    allow_user_refund: false,
+    limits: "",
+    sort_order: 0,
+  }
+
+  function providerListStub(provider: Record<string, unknown>, events?: { reorder?: () => void }) {
+    return defineComponent({
+      emits: ["edit", "reorder"],
+      setup(_, { emit }) {
+        return () =>
+          h("div", [
+            h(
+              "button",
+              { class: "provider-edit-stub", onClick: () => emit("edit", provider) },
+              "edit provider",
+            ),
+            h(
+              "button",
+              {
+                class: "provider-reorder-stub",
+                onClick: () => {
+                  if (events?.reorder) events.reorder()
+                  emit("reorder", [
+                    { id: 1, sort_order: 2 },
+                    { id: 2, sort_order: 1 },
+                  ])
+                },
+              },
+              "reorder providers",
+            ),
+          ]);
+      },
+    });
+  }
+
+  function providerDialogStub(payload: Record<string, unknown>) {
+    return defineComponent({
+      emits: ["save"],
+      setup(_, { emit, expose }) {
+        expose({ reset: vi.fn(), loadProvider: vi.fn() });
+        return () =>
+          h(
+            "button",
+            { class: "provider-save-stub", onClick: () => emit("save", payload) },
+            "save provider",
+          );
+      },
+    });
+  }
+
+  it("saves an edited payment provider after TOTP step-up verification", async () => {
+    getProviders.mockReset();
+    getProviders
+      .mockResolvedValueOnce({ data: [providerFixture] })
+      .mockResolvedValue({ data: [{ ...providerFixture, name: "Edited Provider" }] });
+    updateProvider
+      .mockRejectedValueOnce({
+        status: 403,
+        reason: "STEP_UP_REQUIRED",
+        message: "This operation requires recent two-factor verification",
+      })
+      .mockResolvedValue({ data: { ...providerFixture, name: "Edited Provider" } });
+
+    const wrapper = mountProviderView(
+      providerListStub(providerFixture),
+      providerDialogStub({ name: "Edited Provider" }),
+    );
+    await flushPromises();
+    await openPaymentTab(wrapper);
+    await wrapper.get(".provider-edit-stub").trigger("click");
+    await wrapper.get(".provider-save-stub").trigger("click");
+    await flushPromises();
+
+    // First save was rejected by the backend's step-up gate; no English toast.
+    expect(updateProvider).toHaveBeenCalledTimes(1);
+    const dialog = openTotpStepUpDialog(wrapper);
+    expect(dialog.findAll('.totp-code-input span[aria-hidden="true"]')).toHaveLength(6);
+
+    await dialog.get('input[autocomplete="one-time-code"]').setValue("123456");
+    await flushPromises();
+
+    expect(verifyStepUp).toHaveBeenCalledWith("123456");
+    expect(updateProvider).toHaveBeenCalledTimes(2);
+    expect(updateProvider).toHaveBeenNthCalledWith(2, 7, { name: "Edited Provider" });
+    expect(showError).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("does not save and reports the operation was not executed when TOTP verification is cancelled", async () => {
+    getProviders.mockReset();
+    getProviders.mockResolvedValue({ data: [providerFixture] });
+    updateProvider.mockReset();
+    updateProvider.mockRejectedValue({
+      status: 403,
+      reason: "STEP_UP_REQUIRED",
+      message: "This operation requires recent two-factor verification",
+    });
+
+    const wrapper = mountProviderView(
+      providerListStub(providerFixture),
+      providerDialogStub({ name: "Edited Provider" }),
+    );
+    await flushPromises();
+    await openPaymentTab(wrapper);
+    await wrapper.get(".provider-edit-stub").trigger("click");
+    await wrapper.get(".provider-save-stub").trigger("click");
+    await flushPromises();
+
+    await openTotpStepUpDialog(wrapper).get('[data-testid="stepup-cancel"]').trigger("click");
+    await flushPromises();
+
+    expect(updateProvider).toHaveBeenCalledTimes(1);
+    expect(verifyStepUp).not.toHaveBeenCalled();
+    expect(showInfo).toHaveBeenCalledWith("stepUp.cancelled");
+    expect(showError).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("retries a provider reorder batch after a single shared TOTP verification", async () => {
+    getProviders.mockReset();
+    getProviders.mockResolvedValue({ data: [providerFixture] });
+    updateProvider.mockReset();
+    updateProvider
+      .mockRejectedValueOnce({
+        status: 403,
+        reason: "STEP_UP_REQUIRED",
+        message: "This operation requires recent two-factor verification",
+      })
+      .mockRejectedValueOnce({
+        status: 403,
+        reason: "STEP_UP_REQUIRED",
+        message: "This operation requires recent two-factor verification",
+      })
+      .mockResolvedValue({ data: providerFixture });
+
+    const wrapper = mountProviderView(providerListStub(providerFixture));
+    await flushPromises();
+    await openPaymentTab(wrapper);
+    await wrapper.get(".provider-reorder-stub").trigger("click");
+    await flushPromises();
+
+    const dialogs = openTotpStepUpDialogs(wrapper);
+    expect(dialogs).toHaveLength(1);
+    await dialogs[0].get('input[autocomplete="one-time-code"]').setValue("654321");
+    await flushPromises();
+
+    expect(verifyStepUp).toHaveBeenCalledTimes(1);
+    expect(updateProvider).toHaveBeenCalledTimes(4);
+    expect(updateProvider).toHaveBeenNthCalledWith(3, 1, { sort_order: 2 });
+    expect(updateProvider).toHaveBeenNthCalledWith(4, 2, { sort_order: 1 });
+    expect(showError).not.toHaveBeenCalled();
+    wrapper.unmount();
   });
 
   it("renders advanced scheduler copy as local experimental gateway policy", async () => {
@@ -2470,5 +2708,239 @@ describe("admin SettingsView incremental settings save", () => {
     expect(patch).not.toHaveProperty("smtp_password");
     expect(patch).not.toHaveProperty("tencent_captcha_app_secret_key");
     expect(patchFromSettings).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
+  beforeEach(() => {
+    getSettings.mockReset();
+    updateSettings.mockReset();
+    getWebSearchEmulationConfig.mockReset();
+    updateWebSearchEmulationConfig.mockReset();
+    getAdminApiKey.mockReset();
+    getOverloadCooldownSettings.mockReset();
+    getRateLimit429CooldownSettings.mockReset();
+    updateRateLimit429CooldownSettings.mockReset();
+    getStreamTimeoutSettings.mockReset();
+    getRectifierSettings.mockReset();
+    updateRectifierSettings.mockReset();
+    getBetaPolicySettings.mockReset();
+    getUpstreamBillingProbeSettings.mockReset();
+    updateUpstreamBillingProbeSettings.mockReset();
+    getOllamaCloudUsageSettings.mockReset();
+    updateOllamaCloudUsageSettings.mockReset();
+    getGroups.mockReset();
+    listProxies.mockReset();
+    getProviders.mockReset();
+    updateProvider.mockReset();
+    createProvider.mockReset();
+    deleteProvider.mockReset();
+    fetchPublicSettings.mockReset();
+    adminSettingsFetch.mockReset();
+    showError.mockReset();
+    showSuccess.mockReset();
+    verifyStepUp.mockReset();
+    verifyStepUp.mockResolvedValue({ verified: true, expires_in: 900 });
+    localeRef.value = "zh-CN";
+
+    getSettings.mockResolvedValue({ ...baseSettingsResponse });
+    updateSettings.mockImplementation(async (payload) => ({
+      ...baseSettingsResponse,
+      ...payload,
+    }));
+    getWebSearchEmulationConfig.mockResolvedValue({
+      enabled: false,
+      providers: [],
+    });
+    updateWebSearchEmulationConfig.mockResolvedValue({
+      enabled: false,
+      providers: [],
+    });
+    getAdminApiKey.mockResolvedValue({
+      exists: false,
+      masked_key: "",
+    });
+    getOverloadCooldownSettings.mockResolvedValue({
+      enabled: true,
+      cooldown_minutes: 10,
+    });
+    getRateLimit429CooldownSettings.mockResolvedValue({
+      enabled: true,
+      cooldown_seconds: 5,
+    });
+    updateRateLimit429CooldownSettings.mockImplementation(async (payload) => payload);
+    getPanelRateLimitSettings.mockResolvedValue({
+      enabled: true,
+      user_rpm: 240,
+      heavy_rpm: 60,
+      exempt_admin: true,
+      public_ip_rpm: 300,
+    });
+    updatePanelRateLimitSettings.mockImplementation(async (payload) => payload);
+    getStreamTimeoutSettings.mockResolvedValue({
+      enabled: true,
+      action: "temp_unsched",
+      temp_unsched_minutes: 5,
+      threshold_count: 3,
+      threshold_window_minutes: 10,
+    });
+    getRectifierSettings.mockResolvedValue({
+      enabled: true,
+      thinking_signature_enabled: true,
+      thinking_budget_enabled: true,
+      apikey_signature_enabled: false,
+      apikey_signature_patterns: [],
+      anthropic_thinking_rewrite_enabled: false,
+    });
+    updateRectifierSettings.mockImplementation(async (payload) => payload);
+    getBetaPolicySettings.mockResolvedValue({ rules: [] });
+    getUpstreamBillingProbeSettings.mockResolvedValue({
+      enabled: true,
+      interval_minutes: 30,
+    });
+    updateUpstreamBillingProbeSettings.mockImplementation(async (payload) => payload);
+    getOllamaCloudUsageSettings.mockResolvedValue({
+      enabled: false,
+      interval_minutes: 60,
+      debounce_minutes: 1,
+    });
+    updateOllamaCloudUsageSettings.mockImplementation(async (payload) => payload);
+    getGroups.mockResolvedValue([]);
+    listProxies.mockResolvedValue({ items: [] });
+    getProviders.mockResolvedValue({ data: [] });
+    fetchPublicSettings.mockResolvedValue(undefined);
+    adminSettingsFetch.mockResolvedValue(undefined);
+  });
+
+  it("renders the Anthropic thinking rewrite toggle off by default and submits it", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+
+    const toggle = wrapper.get(
+      '[data-testid="rectifier-anthropic-thinking-rewrite"]',
+    );
+    expect((toggle.element as HTMLInputElement).checked).toBe(false);
+
+    await toggle.setValue(true);
+    await flushPromises();
+    expect((toggle.element as HTMLInputElement).checked).toBe(true);
+
+    await (
+      wrapper.vm as unknown as { saveRectifierSettings: () => Promise<void> }
+    ).saveRectifierSettings();
+    await flushPromises();
+
+    expect(updateRectifierSettings).toHaveBeenCalledTimes(1);
+    const payload = updateRectifierSettings.mock.calls[0]![0] as Record<
+      string,
+      unknown
+    >;
+    expect(payload.anthropic_thinking_rewrite_enabled).toBe(true);
+    expect(payload.enabled).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("reflects the persisted switch value loaded from the backend", async () => {
+    getRectifierSettings.mockResolvedValue({
+      enabled: true,
+      thinking_signature_enabled: true,
+      thinking_budget_enabled: true,
+      apikey_signature_enabled: false,
+      apikey_signature_patterns: [],
+      anthropic_thinking_rewrite_enabled: true,
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+
+    const toggle = wrapper.get(
+      '[data-testid="rectifier-anthropic-thinking-rewrite"]',
+    );
+    expect((toggle.element as HTMLInputElement).checked).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("renders and saves SMTP settings and supports test actions when email_verify_enabled is false", async () => {
+    testSmtpConnection.mockReset();
+    sendTestEmail.mockReset();
+    testSmtpConnection.mockResolvedValue({ message: "SMTP connection successful" });
+    sendTestEmail.mockResolvedValue({ message: "Test email sent successfully" });
+
+    getSettings.mockResolvedValue({
+      ...baseSettingsResponse,
+      email_verify_enabled: false,
+      smtp_host: "",
+      smtp_port: 587,
+      smtp_use_tls: true,
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+    await openEmailTab(wrapper);
+
+    expect(wrapper.text()).not.toContain("admin.settings.emailTabDisabledTitle");
+    expect(wrapper.text()).not.toContain("admin.settings.emailTabDisabledHint");
+    const smtpSection = wrapper.find("#settings-smtp");
+    const testEmailSection = wrapper.find("#settings-test-email");
+    expect(smtpSection.exists()).toBe(true);
+    expect(testEmailSection.exists()).toBe(true);
+
+    formOf(wrapper).smtp_host = "smtp.example.com";
+    formOf(wrapper).smtp_port = 465;
+    formOf(wrapper).smtp_username = "alerts@example.com";
+    formOf(wrapper).smtp_from_email = "noreply@example.com";
+    formOf(wrapper).ticket_admin_email = "support@example.com";
+    formOf(wrapper).balance_low_notify_enabled = true;
+    await flushPromises();
+
+    const testConnBtn = smtpSection
+      .findAll("button")
+      .find((b) => b.text().includes("admin.settings.smtp.testConnection"));
+    expect(testConnBtn).toBeDefined();
+    await testConnBtn!.trigger("click");
+    await flushPromises();
+    expect(testSmtpConnection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        smtp_host: "smtp.example.com",
+        smtp_port: 465,
+        smtp_username: "alerts@example.com",
+        smtp_use_tls: true,
+      }),
+    );
+
+    const testEmailInput = testEmailSection.get('input[type="email"]');
+    await testEmailInput.setValue("owner@example.com");
+    await flushPromises();
+    const sendTestBtn = testEmailSection
+      .findAll("button")
+      .find((b) => b.text().includes("admin.settings.testEmail.sendTestEmail"));
+    expect(sendTestBtn).toBeDefined();
+    await sendTestBtn!.trigger("click");
+    await flushPromises();
+    expect(sendTestEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        email: "owner@example.com",
+        smtp_host: "smtp.example.com",
+        smtp_port: 465,
+        smtp_from_email: "noreply@example.com",
+      }),
+    );
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        smtp_host: "smtp.example.com",
+        smtp_port: 465,
+        smtp_username: "alerts@example.com",
+        smtp_from_email: "noreply@example.com",
+        ticket_admin_email: "support@example.com",
+        balance_low_notify_enabled: true,
+      }),
+    );
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty("email_verify_enabled");
+    wrapper.unmount();
   });
 });

@@ -49,6 +49,8 @@ type Group struct {
 	Platform string `json:"platform,omitempty"`
 	// SubscriptionType holds the value of the "subscription_type" field.
 	SubscriptionType string `json:"subscription_type,omitempty"`
+	// 订阅日额度重置模式：calendar（配置时区每日0点）或 anchored_24h（按订阅开通时刻每24小时刷新）
+	DailyResetMode string `json:"daily_reset_mode,omitempty"`
 	// DailyLimitUsd holds the value of the "daily_limit_usd" field.
 	DailyLimitUsd *float64 `json:"daily_limit_usd,omitempty"`
 	// WeeklyLimitUsd holds the value of the "weekly_limit_usd" field.
@@ -89,8 +91,16 @@ type Group struct {
 	VideoModelPrices map[string]map[string]float64 `json:"video_model_prices,omitempty"`
 	// Codex alpha/search 网页搜索单次价格（USD/次）；nil 表示使用默认价 0.01（官方 $10/1000 次）
 	WebSearchPricePerCall *float64 `json:"web_search_price_per_call,omitempty"`
+	// 工具端点是否使用独立倍率；false 表示共享分组/用户有效倍率（不含高峰倍率）
+	ToolRateIndependent bool `json:"tool_rate_independent,omitempty"`
+	// 工具端点独立倍率，仅 tool_rate_independent=true 时生效
+	ToolRateMultiplier float64 `json:"tool_rate_multiplier,omitempty"`
 	// 搜索工具价格 per 1000 calls（web_search 等）
 	SearchPricePer1k *float64 `json:"search_price_per_1k,omitempty"`
+	// 网页抓取工具价格 per 1,000 calls（DeepSeek /v1/tools/fetch 与托管 web_fetch）；NULL 回落 search_price_per_1k 再回落默认价，0 免费
+	FetchPricePer1k *float64 `json:"fetch_price_per_1k,omitempty"`
+	// OCR 价格（每 1,000 页，单位与本组其它价格一致）；NULL 使用默认价，0 免费，正数覆盖
+	OcrPricePer1kPages *float64 `json:"ocr_price_per_1k_pages,omitempty"`
 	// 搜索专用服务地址；空表示使用账号自带的 base_url
 	SearchProviderBaseURL *string `json:"search_provider_base_url,omitempty"`
 	// 搜索专用 API key；空表示使用账号自带的 api_key
@@ -129,12 +139,18 @@ type Group struct {
 	CrossProtocolConversionEnabled bool `json:"cross_protocol_conversion_enabled,omitempty"`
 	// 响应模型字段返回请求中的模型名，不改变请求路由、计费或正文
 	ReturnRequestedModel bool `json:"return_requested_model,omitempty"`
+	// 是否保存 Claude/Anthropic 响应正文中的消息 ID（msg_...）到使用记录
+	SaveResponseMsgID bool `json:"save_response_msg_id,omitempty"`
 	// 是否允许此 OpenAI 分组访问 Live 接口
 	AllowLive bool `json:"allow_live,omitempty"`
 	// 是否强制此 OpenAI/Composite 分组请求使用 service_tier=priority
 	ForceOpenaiFast bool `json:"force_openai_fast,omitempty"`
 	// 是否让此 OpenAI/Composite 分组的 Fast 请求按 Standard 价格计费
 	FreeOpenaiFast bool `json:"free_openai_fast,omitempty"`
+	// OpenAI Fast(priority) 档位倍率：叠加在分组倍率上，NULL=官方默认
+	OpenaiFastMultiplier *float64 `json:"openai_fast_multiplier,omitempty"`
+	// OpenAI UltraFast 档位倍率：叠加在分组倍率上，NULL=官方默认
+	OpenaiUltrafastMultiplier *float64 `json:"openai_ultrafast_multiplier,omitempty"`
 	// 仅允许非 apikey 类型账号关联到此分组
 	RequireOauthOnly bool `json:"require_oauth_only,omitempty"`
 	// 调度时仅允许 privacy 已成功设置的账号
@@ -161,6 +177,10 @@ type Group struct {
 	ProfitMinMargin float64 `json:"profit_min_margin,omitempty"`
 	// 安全缓冲，小数；与 margin 相加后从下游倍率中扣除，默认 0
 	ProfitSafetyBuffer float64 `json:"profit_safety_buffer,omitempty"`
+	// 是否开放给分站分销
+	SubsiteDistributable bool `json:"subsite_distributable,omitempty"`
+	// 分站分销底价倍率，NULL 表示回退 rate_multiplier
+	SubsiteMinRateMultiplier *float64 `json:"subsite_min_rate_multiplier,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
 	// The values are being populated by the GroupQuery when eager-loading is set.
 	Edges        GroupEdges `json:"edges"`
@@ -269,13 +289,13 @@ func (*Group) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case group.FieldVideoModelPrices, group.FieldModelPricing, group.FieldModelRouting, group.FieldSupportedModelScopes, group.FieldMessagesDispatchModelConfig, group.FieldModelAllowlist, group.FieldCodexModelsManifestConfig, group.FieldReasoningEffortMappings:
 			values[i] = new([]byte)
-		case group.FieldPeakRateEnabled, group.FieldIsExclusive, group.FieldAllowImageGeneration, group.FieldAllowBatchImageGeneration, group.FieldImageRateIndependent, group.FieldVideoRateIndependent, group.FieldLongContextPricingEnabled, group.FieldClaudeCodeOnly, group.FieldModelRoutingEnabled, group.FieldMcpXMLInject, group.FieldAllowMessagesDispatch, group.FieldCrossProtocolConversionEnabled, group.FieldReturnRequestedModel, group.FieldAllowLive, group.FieldForceOpenaiFast, group.FieldFreeOpenaiFast, group.FieldRequireOauthOnly, group.FieldRequirePrivacySet, group.FieldProfitControlEnabled:
+		case group.FieldPeakRateEnabled, group.FieldIsExclusive, group.FieldAllowImageGeneration, group.FieldAllowBatchImageGeneration, group.FieldImageRateIndependent, group.FieldVideoRateIndependent, group.FieldToolRateIndependent, group.FieldLongContextPricingEnabled, group.FieldClaudeCodeOnly, group.FieldModelRoutingEnabled, group.FieldMcpXMLInject, group.FieldAllowMessagesDispatch, group.FieldCrossProtocolConversionEnabled, group.FieldReturnRequestedModel, group.FieldSaveResponseMsgID, group.FieldAllowLive, group.FieldForceOpenaiFast, group.FieldFreeOpenaiFast, group.FieldRequireOauthOnly, group.FieldRequirePrivacySet, group.FieldProfitControlEnabled, group.FieldSubsiteDistributable:
 			values[i] = new(sql.NullBool)
-		case group.FieldRateMultiplier, group.FieldPeakRateMultiplier, group.FieldDailyLimitUsd, group.FieldWeeklyLimitUsd, group.FieldMonthlyLimitUsd, group.FieldImageRateMultiplier, group.FieldImagePrice1k, group.FieldImagePrice2k, group.FieldImagePrice4k, group.FieldBatchImageDiscountMultiplier, group.FieldBatchImageHoldMultiplier, group.FieldVideoRateMultiplier, group.FieldVideoPrice480p, group.FieldVideoPrice720p, group.FieldVideoPrice1080p, group.FieldWebSearchPricePerCall, group.FieldSearchPricePer1k, group.FieldGrokModerationRefusalPrice, group.FieldAudioRealtimePricePerMin, group.FieldAudioTtsPricePerMillionChars, group.FieldAudioSttPricePerHour, group.FieldProfitMinMargin, group.FieldProfitSafetyBuffer:
+		case group.FieldRateMultiplier, group.FieldPeakRateMultiplier, group.FieldDailyLimitUsd, group.FieldWeeklyLimitUsd, group.FieldMonthlyLimitUsd, group.FieldImageRateMultiplier, group.FieldImagePrice1k, group.FieldImagePrice2k, group.FieldImagePrice4k, group.FieldBatchImageDiscountMultiplier, group.FieldBatchImageHoldMultiplier, group.FieldVideoRateMultiplier, group.FieldVideoPrice480p, group.FieldVideoPrice720p, group.FieldVideoPrice1080p, group.FieldWebSearchPricePerCall, group.FieldToolRateMultiplier, group.FieldSearchPricePer1k, group.FieldFetchPricePer1k, group.FieldOcrPricePer1kPages, group.FieldGrokModerationRefusalPrice, group.FieldAudioRealtimePricePerMin, group.FieldAudioTtsPricePerMillionChars, group.FieldAudioSttPricePerHour, group.FieldOpenaiFastMultiplier, group.FieldOpenaiUltrafastMultiplier, group.FieldProfitMinMargin, group.FieldProfitSafetyBuffer, group.FieldSubsiteMinRateMultiplier:
 			values[i] = new(sql.NullFloat64)
 		case group.FieldID, group.FieldDefaultValidityDays, group.FieldFallbackGroupID, group.FieldFallbackGroupIDOnInvalidRequest, group.FieldSortOrder, group.FieldRpmLimit:
 			values[i] = new(sql.NullInt64)
-		case group.FieldName, group.FieldDescription, group.FieldPeakStart, group.FieldPeakEnd, group.FieldStatus, group.FieldDuplicateOperationID, group.FieldPlatform, group.FieldSubscriptionType, group.FieldSearchProviderBaseURL, group.FieldSearchProviderAPIKey, group.FieldDefaultMappedModel, group.FieldMaxReasoningEffort, group.FieldMaxReasoningEffortOverLimit:
+		case group.FieldName, group.FieldDescription, group.FieldPeakStart, group.FieldPeakEnd, group.FieldStatus, group.FieldDuplicateOperationID, group.FieldPlatform, group.FieldSubscriptionType, group.FieldDailyResetMode, group.FieldSearchProviderBaseURL, group.FieldSearchProviderAPIKey, group.FieldDefaultMappedModel, group.FieldMaxReasoningEffort, group.FieldMaxReasoningEffortOverLimit:
 			values[i] = new(sql.NullString)
 		case group.FieldCreatedAt, group.FieldUpdatedAt, group.FieldDeletedAt:
 			values[i] = new(sql.NullTime)
@@ -392,6 +412,12 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field subscription_type", values[i])
 			} else if value.Valid {
 				_m.SubscriptionType = value.String
+			}
+		case group.FieldDailyResetMode:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field daily_reset_mode", values[i])
+			} else if value.Valid {
+				_m.DailyResetMode = value.String
 			}
 		case group.FieldDailyLimitUsd:
 			if value, ok := values[i].(*sql.NullFloat64); !ok {
@@ -525,12 +551,38 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 				_m.WebSearchPricePerCall = new(float64)
 				*_m.WebSearchPricePerCall = value.Float64
 			}
+		case group.FieldToolRateIndependent:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field tool_rate_independent", values[i])
+			} else if value.Valid {
+				_m.ToolRateIndependent = value.Bool
+			}
+		case group.FieldToolRateMultiplier:
+			if value, ok := values[i].(*sql.NullFloat64); !ok {
+				return fmt.Errorf("unexpected type %T for field tool_rate_multiplier", values[i])
+			} else if value.Valid {
+				_m.ToolRateMultiplier = value.Float64
+			}
 		case group.FieldSearchPricePer1k:
 			if value, ok := values[i].(*sql.NullFloat64); !ok {
 				return fmt.Errorf("unexpected type %T for field search_price_per_1k", values[i])
 			} else if value.Valid {
 				_m.SearchPricePer1k = new(float64)
 				*_m.SearchPricePer1k = value.Float64
+			}
+		case group.FieldFetchPricePer1k:
+			if value, ok := values[i].(*sql.NullFloat64); !ok {
+				return fmt.Errorf("unexpected type %T for field fetch_price_per_1k", values[i])
+			} else if value.Valid {
+				_m.FetchPricePer1k = new(float64)
+				*_m.FetchPricePer1k = value.Float64
+			}
+		case group.FieldOcrPricePer1kPages:
+			if value, ok := values[i].(*sql.NullFloat64); !ok {
+				return fmt.Errorf("unexpected type %T for field ocr_price_per_1k_pages", values[i])
+			} else if value.Valid {
+				_m.OcrPricePer1kPages = new(float64)
+				*_m.OcrPricePer1kPages = value.Float64
 			}
 		case group.FieldSearchProviderBaseURL:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -660,6 +712,12 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.ReturnRequestedModel = value.Bool
 			}
+		case group.FieldSaveResponseMsgID:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field save_response_msg_id", values[i])
+			} else if value.Valid {
+				_m.SaveResponseMsgID = value.Bool
+			}
 		case group.FieldAllowLive:
 			if value, ok := values[i].(*sql.NullBool); !ok {
 				return fmt.Errorf("unexpected type %T for field allow_live", values[i])
@@ -677,6 +735,20 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field free_openai_fast", values[i])
 			} else if value.Valid {
 				_m.FreeOpenaiFast = value.Bool
+			}
+		case group.FieldOpenaiFastMultiplier:
+			if value, ok := values[i].(*sql.NullFloat64); !ok {
+				return fmt.Errorf("unexpected type %T for field openai_fast_multiplier", values[i])
+			} else if value.Valid {
+				_m.OpenaiFastMultiplier = new(float64)
+				*_m.OpenaiFastMultiplier = value.Float64
+			}
+		case group.FieldOpenaiUltrafastMultiplier:
+			if value, ok := values[i].(*sql.NullFloat64); !ok {
+				return fmt.Errorf("unexpected type %T for field openai_ultrafast_multiplier", values[i])
+			} else if value.Valid {
+				_m.OpenaiUltrafastMultiplier = new(float64)
+				*_m.OpenaiUltrafastMultiplier = value.Float64
 			}
 		case group.FieldRequireOauthOnly:
 			if value, ok := values[i].(*sql.NullBool); !ok {
@@ -763,6 +835,19 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field profit_safety_buffer", values[i])
 			} else if value.Valid {
 				_m.ProfitSafetyBuffer = value.Float64
+			}
+		case group.FieldSubsiteDistributable:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field subsite_distributable", values[i])
+			} else if value.Valid {
+				_m.SubsiteDistributable = value.Bool
+			}
+		case group.FieldSubsiteMinRateMultiplier:
+			if value, ok := values[i].(*sql.NullFloat64); !ok {
+				return fmt.Errorf("unexpected type %T for field subsite_min_rate_multiplier", values[i])
+			} else if value.Valid {
+				_m.SubsiteMinRateMultiplier = new(float64)
+				*_m.SubsiteMinRateMultiplier = value.Float64
 			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
@@ -891,6 +976,9 @@ func (_m *Group) String() string {
 	builder.WriteString("subscription_type=")
 	builder.WriteString(_m.SubscriptionType)
 	builder.WriteString(", ")
+	builder.WriteString("daily_reset_mode=")
+	builder.WriteString(_m.DailyResetMode)
+	builder.WriteString(", ")
 	if v := _m.DailyLimitUsd; v != nil {
 		builder.WriteString("daily_limit_usd=")
 		builder.WriteString(fmt.Sprintf("%v", *v))
@@ -971,8 +1059,24 @@ func (_m *Group) String() string {
 		builder.WriteString(fmt.Sprintf("%v", *v))
 	}
 	builder.WriteString(", ")
+	builder.WriteString("tool_rate_independent=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ToolRateIndependent))
+	builder.WriteString(", ")
+	builder.WriteString("tool_rate_multiplier=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ToolRateMultiplier))
+	builder.WriteString(", ")
 	if v := _m.SearchPricePer1k; v != nil {
 		builder.WriteString("search_price_per_1k=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.FetchPricePer1k; v != nil {
+		builder.WriteString("fetch_price_per_1k=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.OcrPricePer1kPages; v != nil {
+		builder.WriteString("ocr_price_per_1k_pages=")
 		builder.WriteString(fmt.Sprintf("%v", *v))
 	}
 	builder.WriteString(", ")
@@ -1046,6 +1150,9 @@ func (_m *Group) String() string {
 	builder.WriteString("return_requested_model=")
 	builder.WriteString(fmt.Sprintf("%v", _m.ReturnRequestedModel))
 	builder.WriteString(", ")
+	builder.WriteString("save_response_msg_id=")
+	builder.WriteString(fmt.Sprintf("%v", _m.SaveResponseMsgID))
+	builder.WriteString(", ")
 	builder.WriteString("allow_live=")
 	builder.WriteString(fmt.Sprintf("%v", _m.AllowLive))
 	builder.WriteString(", ")
@@ -1054,6 +1161,16 @@ func (_m *Group) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("free_openai_fast=")
 	builder.WriteString(fmt.Sprintf("%v", _m.FreeOpenaiFast))
+	builder.WriteString(", ")
+	if v := _m.OpenaiFastMultiplier; v != nil {
+		builder.WriteString("openai_fast_multiplier=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.OpenaiUltrafastMultiplier; v != nil {
+		builder.WriteString("openai_ultrafast_multiplier=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
 	builder.WriteString(", ")
 	builder.WriteString("require_oauth_only=")
 	builder.WriteString(fmt.Sprintf("%v", _m.RequireOauthOnly))
@@ -1093,6 +1210,14 @@ func (_m *Group) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("profit_safety_buffer=")
 	builder.WriteString(fmt.Sprintf("%v", _m.ProfitSafetyBuffer))
+	builder.WriteString(", ")
+	builder.WriteString("subsite_distributable=")
+	builder.WriteString(fmt.Sprintf("%v", _m.SubsiteDistributable))
+	builder.WriteString(", ")
+	if v := _m.SubsiteMinRateMultiplier; v != nil {
+		builder.WriteString("subsite_min_rate_multiplier=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
 	builder.WriteByte(')')
 	return builder.String()
 }

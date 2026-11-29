@@ -3,6 +3,7 @@ package cryptopay
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/mode"
 	"log/slog"
@@ -19,12 +20,14 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/addresses"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/ledger"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/nativeprice"
+	"github.com/Wei-Shaw/sub2api/internal/cryptopay/notify"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/rpc"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/scanner"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/sweeper"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/wallet"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 )
 
 // TokenConfig is one watched asset on a chain. Symbol is display-only:
@@ -150,8 +153,9 @@ var watchedTokens = map[string][]TokenConfig{
 		{Contract: "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d", Decimals: 18, Symbol: "USDC"}, // USD Coin (Circle)
 	},
 	ChainPolygon: {
-		{Contract: "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", Decimals: 6, Symbol: "USDT"}, // Tether USD (PoS)
-		{Contract: "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", Decimals: 6, Symbol: "USDC"}, // USD Coin (native)
+		{Contract: "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", Decimals: 6, Symbol: "USDT"},   // Tether USD (PoS)
+		{Contract: "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", Decimals: 6, Symbol: "USDC"},   // USD Coin (native)
+		{Contract: "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", Decimals: 6, Symbol: "USDC.e"}, // Bridged USDC stays accepted: exchanges and bridges still send it, and ignoring it silently drops real deposits.
 	},
 	ChainPlasma: {
 		{Contract: "0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb", Decimals: 6, Symbol: "USDT"}, // USDT0 on Plasma
@@ -216,14 +220,14 @@ func nativeToken(chain string) (TokenConfig, bool) {
 // block-level scan is the only way to see it) while staying out of Tokens,
 // which is the eth_getLogs address filter and cannot contain a non-address
 // sentinel. ok is false for a chain with nothing to watch.
-func chainScanConfig(chain string, confirmations, maxRange int) (scanner.ChainConfig, bool) {
+func chainScanConfig(chain string, confirmations, maxRange, concurrency int) (scanner.ChainConfig, bool) {
 	tokens := watchedTokens[chain]
 	if len(tokens) == 0 {
 		return scanner.ChainConfig{}, false
 	}
 	contracts := make([]string, 0, len(tokens))
 	decimals := make(map[string]int, len(tokens))
-	config := scanner.ChainConfig{Chain: chain, MaxRange: uint64(maxRange)}
+	config := scanner.ChainConfig{Chain: chain, MaxRange: uint64(maxRange), ScanConcurrency: concurrency}
 	for _, token := range tokens {
 		decimals[token.Contract] = token.Decimals
 		if token.Native {
@@ -301,19 +305,25 @@ type Service struct {
 	settings *service.SettingService
 	creditor ledger.Creditor
 
-	mu        sync.RWMutex
-	config    CryptoConfig
-	pools     map[string]*rpc.Pool
-	worker    *scanner.Worker
-	planner   *sweeper.Planner
-	wallet    *wallet.Manager
-	executor  *sweeper.Executor
-	addresses *addresses.Service
+	mu                sync.RWMutex
+	config            CryptoConfig
+	configFingerprint string // Stored config, before the local wallet guard.
+	reloadFailed      bool   // Retry transient load/guard failures without a config change.
+	pools             map[string]*rpc.Pool
+	worker            *scanner.Worker
+	planner           *sweeper.Planner
+	wallet            *wallet.Manager
+	executor          *sweeper.Executor
+	addresses         *addresses.Service
 	// nativePrice is the process-wide market feed. It is rebuilt only when the
 	// configured endpoint changes, so its 60s cache survives scan passes and
 	// manual confirmations share the same observations.
 	nativePrice *nativeprice.Provider
 
+	// configCancel/configDone own the independent config watcher across reloads.
+	configCancel context.CancelFunc
+	configDone   chan struct{}
+	closed       bool
 	// maintCancel stops the pool top-up / scheduled sweep loop.
 	maintCancel     context.CancelFunc
 	securityCancel  context.CancelFunc
@@ -330,16 +340,22 @@ type Service struct {
 	nativeGuardAt  time.Time
 	securityPaused atomic.Bool
 	// push delivers operator alerts (unmatched deposits). Optional.
-	// Keep its lock separate: reload holds mu while waiting for worker.Stop,
-	// and the worker can still deliver an alert before it exits.
+	// Keep notification delivery independent of configuration publication.
 	pushMu sync.RWMutex
 	push   PushNotifier
+	// events delivers best-effort "someone touched the wallet" messages to the
+	// operator's webhook/email. Optional and never blocks an operation.
+	eventsMu sync.RWMutex
+	events   notify.Notifier
 	// sweepMu serialises sweep runs: the manual admin trigger and the
 	// scheduler must never send the same funds twice.
 	sweepMu sync.Mutex
+	// reloadQ coalesces the config applies queued by ReloadWithin.
+	reloadQ reloadQueue
 	// chainMon backs the admin node-status page (probe cache, sample window,
 	// on-demand ticker). Read-only; the zero value is ready to use.
-	chainMon chainMonitor
+	chainMon             chainMonitor
+	depositNetworkStatus *depositNetworkMonitor
 }
 
 // NewService builds the facade and starts the scan worker when enabled.
@@ -349,6 +365,7 @@ func NewService(
 	creditor ledger.Creditor,
 	addressSvc *addresses.Service,
 	appConfig *config.Config,
+	statusRedis ...*redis.Client,
 ) *Service {
 	var masterKey string
 	if appConfig != nil && appConfig.Totp.HasPersistentEncryptionKey() {
@@ -362,12 +379,16 @@ func NewService(
 		wallet:    wallet.New(db, masterKey),
 		addresses: addressSvc,
 	}
+	if len(statusRedis) > 0 && statusRedis[0] != nil {
+		s.depositNetworkStatus = newDepositNetworkMonitor(redisNetworkStatusStore{rdb: statusRedis[0].WithTimeout(depositNetworkIOTimeout)}, time.Now)
+	}
 	s.wallet.EnableSecurityMonitoring()
 	s.hotResolver = &hotAddressResolver{svc: s}
 	if addressSvc != nil {
 		addressSvc.SetSecurityGuards(s.checkWalletActivity, s.validateWalletAssignment)
 	}
 	s.reload(context.Background())
+	s.startConfigPoller(context.Background(), time.Minute)
 	if masterKey != "" && cryptoWorkersAllowed() && service.CryptoInstanceEnabled() {
 		securityCtx, cancel := context.WithCancel(context.Background())
 		s.securityCancel = cancel
@@ -377,25 +398,67 @@ func NewService(
 }
 
 // Reload re-reads config and (re)builds pools and the worker. Called at
-// startup and after every admin config save.
+// startup. It waits for sweepMu without a limit, so an HTTP handler must use
+// ReloadWithin instead: a running sweep would otherwise hang the request.
 func (s *Service) Reload(ctx context.Context) { s.reload(ctx) }
 
 // applyRPCThrottle publishes the configured pacing so every endpoint waits its
-// turn instead of firing together. Zero clears it.
+// turn instead of firing together. Zero (unset) clears it: no pacing.
+//
+// Deliberately NOT paced by default. A scan pass is hundreds of eth_getLogs calls
+// (address batches x stages x chains); a 150ms spacing per endpoint made a single
+// stage over 13 batches take 2.4s instead of 5ms, stretched the idle wallet guard
+// scan - which holds the global scan lock - past its 5s tick, and starved the
+// deposit scan of the lock: BSC, Ethereum and Polygon all stopped advancing
+// (2026-11-24, reverted within 14 minutes). Opt in per deployment with a small
+// rpc_throttle_ms if a provider needs it.
 func applyRPCThrottle(cfg CryptoConfig) {
 	ms := cfg.RPCThrottleMs
 	if ms < 0 {
 		ms = 0
 	}
 	rpc.SetEndpointThrottleInterval(time.Duration(ms) * time.Millisecond)
+	// The adaptive pacing (429 handling) is always on; only its ceiling is configured.
+	rpc.SetEndpointRateCeiling(cfg.RPCRatePerSec)
 }
 
 func (s *Service) reload(ctx context.Context) {
-	cfg, err := LoadConfig(ctx, NewServiceSettingStore(s.settings))
-	if err != nil {
-		slog.Warn("[cryptopay] config load failed", "error", err)
-		return
+	// Serialize config checks with admin reloads, retaining sweepMu -> mu order.
+	s.sweepMu.Lock()
+	defer s.sweepMu.Unlock()
+	_ = s.reloadLocked(ctx) // Reload failures are logged before returning.
+}
+
+// reloadLocked is called with sweepMu held, never with mu held.
+func (s *Service) reloadLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return context.Canceled
+	}
+	cfg, err := LoadConfig(ctx, NewServiceSettingStore(s.settings))
+	var fingerprint string
+	if err == nil {
+		fingerprint, err = configFingerprint(cfg)
+	}
+	if err != nil {
+		s.mu.Lock()
+		s.reloadFailed = true
+		s.mu.Unlock()
+		slog.Error("[cryptopay] config load failed", "error", rpc.SanitizeNodeMessage(err.Error()))
+		return err
+	}
+	return s.applyConfigLocked(ctx, cfg, fingerprint)
+}
+
+// applyConfigLocked applies the already normalized snapshot with sweepMu held,
+// never mu. Stop still completes before the replacement config is published.
+func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, fingerprint string) error {
+	var guardErr error
 	// Two independent decisions share one stored row:
 	//   channelEnabled - the admin switch customers see and the user API serves.
 	//   scanEnabled    - whether THIS host runs the scanner, maintenance and
@@ -406,28 +469,59 @@ func (s *Service) reload(ctx context.Context) {
 	channelEnabled := cfg.Enabled
 	if channelEnabled && !mode.ReadOnly() {
 		guardCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		guardErr := s.checkWalletSecurity(guardCtx)
+		guardErr = s.checkWalletSecurity(guardCtx)
 		cancel()
 		if guardErr != nil {
 			channelEnabled = false
-			slog.Warn("[cryptopay] channel paused by wallet security guard")
+			slog.Error("[cryptopay] channel paused by wallet security guard",
+				"error", rpc.SanitizeNodeMessage(guardErr.Error()))
 		}
 	}
 	cfg.Enabled = channelEnabled
 	scanEnabled := channelEnabled && service.CryptoInstanceEnabled()
 
 	// A queued run must not retain an executor built from obsolete config.
-	s.sweepMu.Lock()
-	defer s.sweepMu.Unlock()
 	// The feed is cheap to build; its quote cache lives inside the provider.
 	priceProvider := nativeprice.New(cfg.NativePriceURL)
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	// Retire the old runtime before publishing new configuration. Its final
+	// own-wallet callback still reads Config/HotAddresses, so Stop must never
+	// wait with mu held. sweepMu continues to serialize reloads and sweeps.
+	oldWorker := s.worker
+	s.worker = nil
+	discoveryCancel, nativeCancel, maintCancel := s.discoveryCancel, s.nativeCancel, s.maintCancel
+	s.discoveryCancel, s.nativeCancel, s.maintCancel = nil, nil, nil
+	s.reloadFailed = true // An interrupted replacement must retry the same config.
+	s.mu.Unlock()
+	for _, cancel := range []context.CancelFunc{discoveryCancel, nativeCancel, maintCancel} {
+		if cancel != nil {
+			cancel()
+		}
+	}
+	if oldWorker != nil {
+		oldWorker.Stop()
+	}
+	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.discoveryCancel != nil {
-		s.discoveryCancel()
-		s.discoveryCancel = nil
+	if s.closed {
+		return context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	s.config = cfg
+	s.configFingerprint = fingerprint
+	// Only a proven security lock suppresses retries; an unavailable or
+	// uninitialized guard must be checked again even if it paused the channel.
+	s.reloadFailed = guardErr != nil && !errors.Is(guardErr, wallet.ErrSecurityLocked)
 	s.nativePrice = priceProvider
 	// An imported hot mnemonic changes the gas wallet address; the next poll
 	// must derive it again instead of trusting the cached one.
@@ -456,18 +550,9 @@ func (s *Service) reload(ctx context.Context) {
 	s.startRPCDiscoveryLocked()
 
 	if !scanEnabled {
-		if s.worker != nil {
-			s.worker.Stop()
-			s.worker = nil
-		}
-		s.stopNativePollerLocked()
-		if s.maintCancel != nil {
-			s.maintCancel()
-			s.maintCancel = nil
-		}
 		s.executor = nil
 		s.planner = nil
-		return
+		return guardErr
 	}
 
 	// The map is immutable per worker; only each Pool's synchronized endpoint
@@ -480,7 +565,7 @@ func (s *Service) reload(ctx context.Context) {
 		if !IsEVMChain(chain) {
 			continue
 		}
-		chainConfig, ok := chainScanConfig(chain, cfg.Confirmations[chain], cfg.ScanRange[chain])
+		chainConfig, ok := chainScanConfig(chain, cfg.Confirmations[chain], cfg.ScanRange[chain], cfg.ScanConcurrency[chain])
 		if !ok {
 			continue
 		}
@@ -494,6 +579,10 @@ func (s *Service) reload(ctx context.Context) {
 	led := ledger.New(s.db, s.creditor, newAddressResolver(s.addresses),
 		cfg.CreditMinAmount, cfg.CreditMaxAmount, cfg.CreditMultiplier)
 	led.SetNativePricer(priceProvider)
+	// Instant credit: the first verified observation lands the balance and a
+	// reorg/failed transaction revokes exactly that credit. Disabled = the
+	// previous confirmation-gated behaviour, unchanged.
+	led.SetInstantCredit(cfg.InstantCreditOn(), cfg.InstantCreditMinAmount)
 	// Funds that arrived but could not be credited are usually a mistyped
 	// deposit or a probe: tell the operator instead of leaving it in a table.
 	led.SetUnmatchedNotifier(func(ctx context.Context, t scanner.Transfer, reason string) {
@@ -519,16 +608,33 @@ func (s *Service) reload(ctx context.Context) {
 		return s.addresses.ActiveAddresses(ctx, family)
 	}
 
-	if s.worker != nil {
-		s.worker.Stop()
-	}
-	// The previous poller writes through the previous worker; retire it before
-	// publishing the replacement.
-	s.stopNativePollerLocked()
 	// 5s poll: finality is decided by the chain's safe tag, so a tighter
 	// interval only shortens detection latency, not safety.
 	s.worker = scanner.NewWorker(s.db, pools, chainConfigs, cursor, led, addressLister, 5*time.Second, 2000)
 	s.worker.SetSecurityGuards(s.checkWalletActivity, s.scanWalletOutflows)
+	s.worker.SetDepositScanObserver(s.depositNetworkStatus.observer(fingerprint))
+	// A gas top-up we send to a deposit address is our own money moving, not a
+	// user deposit. Excluding our wallets here keeps the user's deposit list
+	// free of the phantom pending rows every funded sweep used to create.
+	s.worker.SetOwnWallets(func(ctx context.Context, chain string) ([]string, error) {
+		if !IsEVMChain(chain) {
+			return nil, nil
+		}
+		var own []string
+		if hot := strings.TrimSpace(s.Config().HotWalletEVM); validEVMAddress(hot) {
+			own = append(own, hot)
+		}
+		addr, err := s.HotAddresses(ctx)
+		if err != nil {
+			// The configured hot wallet is still worth excluding even when the
+			// gas payer cannot be resolved right now.
+			return own, nil
+		}
+		if gas := strings.TrimSpace(addr.EVM); validEVMAddress(gas) {
+			own = append(own, gas)
+		}
+		return own, nil
+	})
 	// A reorged credited deposit means we paid out on a block that no longer
 	// exists: the operator must reconcile it by hand.
 	s.worker.SetReorgNotifier(func(chain, txHash string) {
@@ -544,6 +650,41 @@ func (s *Service) reload(ctx context.Context) {
 			"deposit"); err != nil {
 			slog.Warn("[cryptopay] reorg push failed", "error", err)
 		}
+	})
+	// Instant credits are clawed back automatically when the chain invalidates
+	// them (reorg, revert, replacement, missing receipt). A confirmation-gated
+	// credit keeps the manual-reconciliation alert above. Errors are returned to
+	// the scanner so the row stays credited and the claw-back is retried on the
+	// next pass instead of being silently skipped.
+	s.worker.SetProvisionalRevokeNotifier(func(ctx context.Context, chain, txHash string, logIndex int, reason string) (bool, error) {
+		revoker, ok := s.creditor.(interface {
+			RevokeProvisionalDeposit(ctx context.Context, chain, txHash string, logIndex int, reason string) (bool, error)
+		})
+		if !ok {
+			return false, nil
+		}
+		revoked, err := revoker.RevokeProvisionalDeposit(ctx, chain, txHash, logIndex, reason)
+		if err != nil {
+			slog.Error("[cryptopay] provisional credit revoke failed; will retry",
+				"chain", chain, "tx", txHash, "log_index", logIndex, "reason", reason, "cause", err)
+			return false, err
+		}
+		if !revoked {
+			return false, nil
+		}
+		slog.Warn("[cryptopay] instant deposit credit revoked",
+			"chain", chain, "tx", txHash, "log_index", logIndex, "reason", reason)
+		push := s.getPushNotifier()
+		if push == nil {
+			return true, nil
+		}
+		if err := push.PushToAdmins(ctx, "链上回滚：即时入账已扣回",
+			fmt.Sprintf("%s 的交易 %s 未最终确认（%s），已自动扣回临时入账，请核对",
+				chainDisplayName(chain), shortAddr(txHash), reason),
+			"deposit"); err != nil {
+			slog.Warn("[cryptopay] provisional revoke push failed", "error", err)
+		}
+		return true, nil
 	})
 	if cryptoWorkersAllowed() {
 		s.worker.Start()
@@ -604,30 +745,21 @@ func (s *Service) reload(ctx context.Context) {
 		HotWalletEVM:    cfg.HotWalletEVM,
 	}, sweepTokens, newBalanceReader(s.db, sweepDecimals), cfg.HotIndex)
 
-	if s.maintCancel != nil {
-		s.maintCancel()
-	}
 	if cryptoWorkersAllowed() {
 		maintCtx, maintCancel := context.WithCancel(context.Background())
 		s.maintCancel = maintCancel
-		go s.maintenance(maintCtx, cfg)
+		go s.maintenance(maintCtx)
 	}
 	slog.Info("[cryptopay] started", "chains", cfg.Chains)
+	return nil
 }
 
 // maintenance keeps the address pool topped up and, when sweep_auto is on,
 // runs the sweep on a timer. Both are no-ops for deployments that leave the
 // defaults alone.
-func (s *Service) maintenance(ctx context.Context, cfg CryptoConfig) {
+func (s *Service) maintenance(ctx context.Context) {
 	poolTicker := time.NewTicker(10 * time.Minute)
 	defer poolTicker.Stop()
-	// The admin config lives in the database, but the running process only
-	// reads it at startup and on an authenticated save. Patching a row directly
-	// — which is what an operator does at 05:00 when a provider runs out of
-	// quota — therefore did nothing until the next restart, and a restart with
-	// long-lived streams can take many minutes. Poll the stored config on the
-	// same tick as the pool top-up and reload when it actually changed.
-	cfgFingerprint := configFingerprint(cfg)
 	// Sweeps move money: check rarely and only on the hour, so a fork that
 	// enables it never sees more than one automatic run per sweep cycle.
 	sweepTicker := time.NewTicker(time.Hour)
@@ -640,11 +772,6 @@ func (s *Service) maintenance(ctx context.Context, cfg CryptoConfig) {
 			if err := s.addresses.EnsurePool(ctx); err != nil {
 				slog.Warn("[cryptopay] pool top-up failed", "error", err)
 			}
-			if reloaded, err := s.reloadIfConfigChanged(ctx, &cfgFingerprint); err != nil {
-				slog.Warn("[cryptopay] config reload check failed", "error", err)
-			} else if reloaded {
-				slog.Info("[cryptopay] config changed in storage; reloaded")
-			}
 		case <-sweepTicker.C:
 			// A swept record is a claim about the chain, not the chain itself.
 			// Re-read the recent window even when automatic sweeps are off: a
@@ -655,7 +782,24 @@ func (s *Service) maintenance(ctx context.Context, cfg CryptoConfig) {
 				continue
 			}
 			maintCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-			summary, err := s.runSweep(maintCtx, false, false, nil)
+			// A data-key vault only sweeps automatically when the operator
+			// explicitly stored the sealed automatic-sweep share.
+			if s.wallet != nil {
+				if locked, lockErr := s.wallet.SignerLocked(maintCtx); lockErr == nil && locked {
+					if unsealErr := s.wallet.UnlockAutoSigner(maintCtx); unsealErr != nil {
+						slog.Warn("[cryptopay] scheduled sweep paused: signer locked and no automatic share", "error", unsealErr)
+						cancel()
+						continue
+					}
+				}
+			}
+			summary, err := s.runSweep(maintCtx, false, false, nil, "")
+			if err == nil {
+				s.topUpAddressPoolIfUnlocked(maintCtx)
+			}
+			if s.wallet != nil {
+				s.wallet.LockSigner()
+			}
 			cancel()
 			if err != nil {
 				slog.Warn("[cryptopay] scheduled sweep failed", "error", err)
@@ -708,6 +852,7 @@ func (s *Service) Config() CryptoConfig {
 	cfg.RPC = maps.Clone(cfg.RPC)
 	cfg.Confirmations = maps.Clone(cfg.Confirmations)
 	cfg.ScanRange = maps.Clone(cfg.ScanRange)
+	cfg.ScanConcurrency = maps.Clone(cfg.ScanConcurrency)
 	cfg.SweepMinPerAddress = maps.Clone(cfg.SweepMinPerAddress)
 	cfg.GasTopUp = maps.Clone(cfg.GasTopUp)
 	return cfg
@@ -894,38 +1039,66 @@ func (s *Service) InitializeWallet(ctx context.Context, depositMnemonic, hotMnem
 // RunSweep executes the sweep (or a dry-run) and returns the summary.
 // Serialised by the caller via the admin route; sweeps are operator-driven.
 func (s *Service) RunSweep(ctx context.Context, dryRun bool) (summary *sweeper.Summary, err error) {
-	return s.runSweep(ctx, dryRun, true, nil)
+	return s.runSweep(ctx, dryRun, true, nil, "")
 }
 
 // RunSweepChains is RunSweep restricted to the named chains. An empty list
 // keeps the global behaviour, so existing callers are unaffected.
 func (s *Service) RunSweepChains(ctx context.Context, dryRun bool, chains []string) (summary *sweeper.Summary, err error) {
-	return s.runSweep(ctx, dryRun, true, chains)
+	return s.runSweep(ctx, dryRun, true, chains, "")
 }
 
-func (s *Service) runSweep(ctx context.Context, dryRun, manual bool, chains []string) (summary *sweeper.Summary, err error) {
+// RunSweepChainsWithShare is the operator path for a vault sealed with a data
+// key: the recovery share unlocks the signer for this run only.
+func (s *Service) RunSweepChainsWithShare(ctx context.Context, dryRun bool, chains []string, share string) (summary *sweeper.Summary, err error) {
+	return s.runSweep(ctx, dryRun, true, chains, share)
+}
+
+func (s *Service) runSweep(ctx context.Context, dryRun, manual bool, chains []string, share string) (summary *sweeper.Summary, err error) {
 	s.sweepMu.Lock()
 	defer s.sweepMu.Unlock()
-	return s.runSweepLocked(ctx, dryRun, manual, chains)
+	return s.runSweepLocked(ctx, dryRun, manual, chains, share)
 }
 
 // runSweepLocked is shared by synchronous and asynchronous runs. Its caller
 // owns sweepMu; acquiring it again would deadlock every asynchronous run.
-func (s *Service) runSweepLocked(ctx context.Context, dryRun, manual bool, chains []string) (summary *sweeper.Summary, err error) {
+func (s *Service) runSweepLocked(ctx context.Context, dryRun, manual bool, chains []string, share string) (summary *sweeper.Summary, err error) {
 	if !dryRun {
 		// Notify on the common result path: manual runs, scheduled sweeps and
 		// resumption of already-signed jobs must report the same failures.
 		// Notification errors never replace the actual transaction outcome.
-		defer func() { s.reportSweepFailure(ctx, summary, err) }()
+		defer func() {
+			s.reportSweepFailure(ctx, summary, err)
+			s.reportSweepExecuted(ctx, summary, err)
+		}()
 	}
 	if !dryRun {
 		if err := mode.CheckWritable(); err != nil {
+			return nil, err
+		}
+		// The config API already refuses to move a pinned destination; this is
+		// the runtime counterpart for a settings row edited directly (the threat
+		// model is a host compromise). A mismatch stops the run before a single
+		// transaction is signed, and the existing failure notifier tells the
+		// operator.
+		if err := s.Config().EnforceSweepDestinationLock(); err != nil {
 			return nil, err
 		}
 		if s.wallet != nil {
 			if err := s.checkWalletActivity(ctx); err != nil {
 				return nil, err
 			}
+		}
+	}
+	// A data-key vault stays sealed until a recovery share is presented. The
+	// cleanup clears the reconstructed key and cached seeds when the run ends.
+	if !dryRun && s.wallet != nil {
+		cleanup, unsealErr := s.unsealForRun(ctx, manual, share)
+		if unsealErr != nil {
+			return nil, unsealErr
+		}
+		if cleanup != nil {
+			defer cleanup()
 		}
 	}
 	s.mu.RLock()
@@ -948,43 +1121,9 @@ func (s *Service) runSweepLocked(ctx context.Context, dryRun, manual bool, chain
 		exec = exec.WithChains(chains)
 	}
 	if manual && !dryRun {
-		// A single click must clear the whole queue. First put back failures
-		// that never produced a transaction (safe: nothing was broadcast), then
-		// run passes until no new retryable failure appears. Broadcast failures
-		// stay untouched: retrying those needs an on-chain check, not a guess.
-		if _, err := exec.ResetRetryableFailures(ctx, 200); err != nil {
-			return nil, err
-		}
-		merged := &sweeper.Summary{DryRun: false}
-		// Gas top-ups are serialized by the payer nonce, so one pass can only
-		// sweep the addresses whose gas confirmed while it ran. Keep passing
-		// until the queue is empty (or a retryable failure stops being reset),
-		// otherwise a click only ever drains the first handful of addresses.
-		for round := 0; round < 60; round++ {
-			reset, rerr := 0, error(nil)
-			if round > 0 {
-				reset, rerr = exec.ResetRetryableFailures(ctx, 200)
-				if rerr != nil {
-					return merged, rerr
-				}
-				// Give the previous round's gas top-ups time to mine; without
-				// this sleep every extra round just sees the same pending gas.
-				select {
-				case <-time.After(8 * time.Second):
-				case <-ctx.Done():
-					return merged, ctx.Err()
-				}
-			}
-			pass, perr := exec.RunManualAndWait(ctx, dryRun)
-			mergeSweepSummary(merged, pass)
-			if perr != nil {
-				return merged, perr
-			}
-			if pass.Pending == 0 && pass.Planned == 0 && reset == 0 {
-				break
-			}
-		}
-		return merged, nil
+		// A single click must clear the whole queue, and one failing job must not
+		// keep the rest of it waiting (see drainManualSweep).
+		return drainManualSweep(ctx, exec, defaultSweepDrain)
 	}
 	if manual {
 		return exec.RunManualAndWait(ctx, dryRun)
@@ -1022,9 +1161,21 @@ const sweepRunRetention = 20
 // caller can poll. Refuses when a run is already active: two concurrent sweeps
 // would read the same balances and could double-send.
 func (s *Service) StartSweepAsync(dryRun bool, chains []string) (*SweepRunState, error) {
+	return s.startSweepAsync(dryRun, chains, "")
+}
+
+// StartSweepAsyncWithShare is the data-key variant: it unseals the signer in
+// the request (so a wrong share fails immediately) and keeps it unlocked only
+// for the worker.
+func (s *Service) StartSweepAsyncWithShare(dryRun bool, chains []string, share string) (*SweepRunState, error) {
+	return s.startSweepAsync(dryRun, chains, share)
+}
+
+func (s *Service) startSweepAsync(dryRun bool, chains []string, share string) (*SweepRunState, error) {
 	if !s.sweepMu.TryLock() {
 		return nil, ErrScanBusy
 	}
+	cleanup := func() {}
 	// Run the cheap preflight in the request so a disabled wallet/security lock
 	// is returned to the operator now instead of a 202 followed by an in-memory
 	// error they can never see. The worker repeats it while holding the sweep.
@@ -1038,6 +1189,11 @@ func (s *Service) StartSweepAsync(dryRun bool, chains []string) (*SweepRunState,
 				return err
 			}
 			if s.wallet != nil {
+				unsealCleanup, unsealErr := s.unsealForRun(preflightCtx, true, share)
+				if unsealErr != nil {
+					return unsealErr
+				}
+				cleanup = unsealCleanup
 				_, revoke, err := s.wallet.AuthorizeSweep(preflightCtx)
 				if err != nil {
 					return err
@@ -1048,6 +1204,7 @@ func (s *Service) StartSweepAsync(dryRun bool, chains []string) (*SweepRunState,
 		}()
 		cancel()
 		if preErr != nil {
+			cleanup()
 			s.sweepMu.Unlock()
 			return nil, preErr
 		}
@@ -1072,10 +1229,11 @@ func (s *Service) StartSweepAsync(dryRun bool, chains []string) (*SweepRunState,
 
 	go func() {
 		defer s.sweepMu.Unlock()
+		defer cleanup()
 		// Detached from any request: a browser leaving must not cancel the run.
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		summary, err := s.runSweepLocked(ctx, dryRun, true, state.Chains)
+		summary, err := s.runSweepLocked(ctx, dryRun, true, state.Chains, "")
 		sweepRunsMu.Lock()
 		state.Finished = true
 		state.Summary = summary
@@ -1225,6 +1383,16 @@ type DepositRecord struct {
 	NativePriceUSD    string `json:"native_price_usd,omitempty"`
 	NativePriceAt     string `json:"native_price_at,omitempty"`
 	NativePriceSource string `json:"native_price_source,omitempty"`
+	// Instant-credit reconciliation state. provisional=true with revoked_at
+	// empty means the balance was credited at 0 confirmations and is still
+	// inside the risk window; revoked_at non-empty means it was clawed back and
+	// revoke_reason says why. ProvisionalAmount is the frozen credited amount
+	// from the linked payment order.
+	Provisional       bool    `json:"provisional"`
+	ProvisionalAmount float64 `json:"provisional_amount,omitempty"`
+	CreditedAt        string  `json:"credited_at,omitempty"`
+	RevokedAt         string  `json:"revoked_at,omitempty"`
+	RevokeReason      string  `json:"revoke_reason,omitempty"`
 }
 
 // scanDepositPrice fills the native settlement fields from nullable columns.
@@ -1237,6 +1405,35 @@ func (r *DepositRecord) scanDepositPrice(priceUSD sql.NullString, priceAt sql.Nu
 	r.NativePriceSource = source.String
 }
 
+// scanDepositRecord reads one admin deposit row. The column list is shared by
+// the paged list, the unpaged list and the CSV export, so the instant-credit
+// reconciliation fields cannot appear in one surface but not another.
+func scanDepositRecord(rows *sql.Rows) (DepositRecord, error) {
+	var r DepositRecord
+	var created time.Time
+	var priceUSD, source sql.NullString
+	var priceAt, creditedAt, revokedAt sql.NullTime
+	var revokeReason string
+	if err := rows.Scan(&r.ID, &r.Chain, &r.TxHash, &r.LogIndex, &r.FromAddress,
+		&r.ToAddress, &r.Token, &r.Amount, &r.Status, &r.Reason, &created,
+		&priceUSD, &priceAt, &source, &r.Provisional, &r.ProvisionalAmount,
+		&creditedAt, &revokedAt, &revokeReason); err != nil {
+		return r, err
+	}
+	r.TokenSymbol = tokenSymbol(r.Chain, r.Token)
+	r.Amount = trimDecimalZeros(r.Amount)
+	r.CreatedAt = created.UTC().Format(time.RFC3339)
+	r.scanDepositPrice(priceUSD, priceAt, source)
+	if creditedAt.Valid {
+		r.CreditedAt = creditedAt.Time.UTC().Format(time.RFC3339)
+	}
+	if revokedAt.Valid {
+		r.RevokedAt = revokedAt.Time.UTC().Format(time.RFC3339)
+	}
+	r.RevokeReason = revokeReason
+	return r, nil
+}
+
 // ListDeposits returns recent deposit observations, optionally filtered.
 func (s *Service) ListDeposits(ctx context.Context, chain, status string, limit int) ([]DepositRecord, error) {
 	if limit <= 0 || limit > 500 {
@@ -1244,7 +1441,10 @@ func (s *Service) ListDeposits(ctx context.Context, chain, status string, limit 
 	}
 	query := `SELECT id, chain, tx_hash, log_index, from_address, to_address,
 		       token, amount::text, status, reason, created_at,
-		       COALESCE(CAST(native_price_usd AS TEXT), ''), native_price_at, COALESCE(native_price_source, '')
+		       COALESCE(CAST(native_price_usd AS TEXT), ''), native_price_at, COALESCE(native_price_source, ''),
+		       provisional,
+		       COALESCE((SELECT o.amount FROM payment_orders o WHERE o.id = deposit_transactions.order_id), 0) AS provisional_amount,
+		       credited_at, revoked_at, COALESCE(revoke_reason, '')
 	            FROM deposit_transactions WHERE 1=1`
 	args := []any{}
 	if chain != "" {
@@ -1263,21 +1463,10 @@ func (s *Service) ListDeposits(ctx context.Context, chain, status string, limit 
 	defer func() { _ = rows.Close() }()
 	var out []DepositRecord
 	for rows.Next() {
-		var r DepositRecord
-		var created time.Time
-		var priceUSD sql.NullString
-		var priceAt sql.NullTime
-		var source sql.NullString
-		if err := rows.Scan(&r.ID, &r.Chain, &r.TxHash, &r.LogIndex, &r.FromAddress,
-			&r.ToAddress, &r.Token, &r.Amount, &r.Status, &r.Reason, &created,
-			&priceUSD, &priceAt, &source); err != nil {
+		r, err := scanDepositRecord(rows)
+		if err != nil {
 			return nil, err
 		}
-		r.TokenSymbol = tokenSymbol(r.Chain, r.Token)
-		r.Amount = trimDecimalZeros(r.Amount)
-		r.Amount = trimDecimalZeros(r.Amount)
-		r.CreatedAt = created.UTC().Format(time.RFC3339)
-		r.scanDepositPrice(priceUSD, priceAt, source)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -1290,6 +1479,11 @@ type DepositSummary struct {
 	Pending  int64   `json:"pending"`
 	Ignored  int64   `json:"ignored"`
 	Amount   float64 `json:"amount"`
+	// Provisional counts instant credits still inside the 0-confirmation risk
+	// window; Revoked counts credits that were clawed back (a subset of the
+	// reverted rows). Operators watch both when investigating a chain incident.
+	Provisional int64 `json:"provisional"`
+	Revoked     int64 `json:"revoked"`
 }
 
 // ListDepositsPaged returns a page plus whole-set counters. The console needs
@@ -1315,16 +1509,22 @@ func (s *Service) ListDepositsPaged(ctx context.Context, chain, status string, l
 		       COUNT(*) FILTER (WHERE status = 'credited'),
 		       COUNT(*) FILTER (WHERE status = 'pending'),
 		       COUNT(*) FILTER (WHERE status = 'ignored'),
-		       COALESCE(SUM(amount) FILTER (WHERE status = 'credited'), 0)
+		       COALESCE(SUM(amount) FILTER (WHERE status = 'credited'), 0),
+		       COUNT(*) FILTER (WHERE status = 'credited' AND provisional),
+		       COUNT(*) FILTER (WHERE revoked_at IS NOT NULL)
 		  FROM deposit_transactions`+where, args...).
-		Scan(&summary.Total, &summary.Credited, &summary.Pending, &summary.Ignored, &summary.Amount)
+		Scan(&summary.Total, &summary.Credited, &summary.Pending, &summary.Ignored, &summary.Amount,
+			&summary.Provisional, &summary.Revoked)
 	if err != nil {
 		return nil, nil, fmt.Errorf("deposit summary: %w", err)
 	}
 
 	query := `SELECT id, chain, tx_hash, log_index, from_address, to_address,
 	                 token, amount::text, status, reason, created_at,
-	                 COALESCE(CAST(native_price_usd AS TEXT), ''), native_price_at, COALESCE(native_price_source, '')
+	                 COALESCE(CAST(native_price_usd AS TEXT), ''), native_price_at, COALESCE(native_price_source, ''),
+	                 provisional,
+	                 COALESCE((SELECT o.amount FROM payment_orders o WHERE o.id = deposit_transactions.order_id), 0) AS provisional_amount,
+	                 credited_at, revoked_at, COALESCE(revoke_reason, '')
 	            FROM deposit_transactions` + where +
 		fmt.Sprintf(" ORDER BY id DESC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
 	rows, err := s.db.QueryContext(ctx, query, append(args, limit, offset)...)
@@ -1334,21 +1534,10 @@ func (s *Service) ListDepositsPaged(ctx context.Context, chain, status string, l
 	defer func() { _ = rows.Close() }()
 	var out []DepositRecord
 	for rows.Next() {
-		var r DepositRecord
-		var created time.Time
-		var priceUSD sql.NullString
-		var priceAt sql.NullTime
-		var source sql.NullString
-		if err := rows.Scan(&r.ID, &r.Chain, &r.TxHash, &r.LogIndex, &r.FromAddress,
-			&r.ToAddress, &r.Token, &r.Amount, &r.Status, &r.Reason, &created,
-			&priceUSD, &priceAt, &source); err != nil {
+		r, err := scanDepositRecord(rows)
+		if err != nil {
 			return nil, nil, err
 		}
-		r.TokenSymbol = tokenSymbol(r.Chain, r.Token)
-		r.Amount = trimDecimalZeros(r.Amount)
-		r.Amount = trimDecimalZeros(r.Amount)
-		r.CreatedAt = created.UTC().Format(time.RFC3339)
-		r.scanDepositPrice(priceUSD, priceAt, source)
 		out = append(out, r)
 	}
 	return out, &summary, rows.Err()
@@ -1379,7 +1568,10 @@ func (s *Service) ListDepositsExportPage(ctx context.Context, chain, status stri
 	args = append(args, limit)
 	query := `SELECT id, chain, tx_hash, log_index, from_address, to_address,
 	                 token, amount::text, status, reason, created_at,
-	                 COALESCE(CAST(native_price_usd AS TEXT), ''), native_price_at, COALESCE(native_price_source, '')
+	                 COALESCE(CAST(native_price_usd AS TEXT), ''), native_price_at, COALESCE(native_price_source, ''),
+	                 provisional,
+	                 COALESCE((SELECT o.amount FROM payment_orders o WHERE o.id = deposit_transactions.order_id), 0) AS provisional_amount,
+	                 credited_at, revoked_at, COALESCE(revoke_reason, '')
 	            FROM deposit_transactions` + where +
 		fmt.Sprintf(" ORDER BY id DESC LIMIT $%d", len(args))
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -1389,20 +1581,10 @@ func (s *Service) ListDepositsExportPage(ctx context.Context, chain, status stri
 	defer func() { _ = rows.Close() }()
 	var out []DepositRecord
 	for rows.Next() {
-		var r DepositRecord
-		var created time.Time
-		var priceUSD sql.NullString
-		var priceAt sql.NullTime
-		var source sql.NullString
-		if err := rows.Scan(&r.ID, &r.Chain, &r.TxHash, &r.LogIndex, &r.FromAddress,
-			&r.ToAddress, &r.Token, &r.Amount, &r.Status, &r.Reason, &created,
-			&priceUSD, &priceAt, &source); err != nil {
+		r, err := scanDepositRecord(rows)
+		if err != nil {
 			return nil, err
 		}
-		r.TokenSymbol = tokenSymbol(r.Chain, r.Token)
-		r.Amount = trimDecimalZeros(r.Amount)
-		r.CreatedAt = created.UTC().Format(time.RFC3339)
-		r.scanDepositPrice(priceUSD, priceAt, source)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -1455,6 +1637,14 @@ type DepositChain struct {
 	// alongside Tokens so an older client that only reads Tokens still shows
 	// every accepted symbol.
 	Assets []DepositAsset `json:"assets"`
+	// EtaSeconds is the normal-path time to credit on this network, from the
+	// same live measurement the network-status endpoint publishes. Null when
+	// there is no fresh measurement; clients must render an unknown rather than
+	// substitute a guess.
+	EtaSeconds *int64 `json:"eta_seconds"`
+	// InstantCredit reports whether this network credits on first detection
+	// (0 confirmations) instead of waiting for the configured final depth.
+	InstantCredit bool `json:"instant_credit"`
 }
 
 // nativeReferencePriceTimeout caps the whole "about $X" decoration pass, so a
@@ -1466,7 +1656,7 @@ const nativeReferencePriceTimeout = 2 * time.Second
 func (s *Service) DepositInfo(ctx context.Context, userID int64) (*DepositInfo, error) {
 	cfg := s.Config()
 	if !cfg.Enabled {
-		return &DepositInfo{Enabled: false}, nil
+		return &DepositInfo{Enabled: false, Chains: []DepositChain{}}, nil
 	}
 	assigned, err := s.addresses.GetOrAssign(ctx, userID)
 	if err != nil {
@@ -1474,7 +1664,31 @@ func (s *Service) DepositInfo(ctx context.Context, userID int64) (*DepositInfo, 
 	}
 	info := buildDepositInfo(cfg, assigned)
 	s.attachNativeReferencePrices(ctx, info)
+	// ETA decoration is best effort: a missing measurement leaves the field
+	// null, and the page must render without it.
+	s.attachDepositETAs(ctx, info)
 	return info, nil
+}
+
+// attachDepositETAs decorates the deposit page with the same normal-path ETA
+// the network-status endpoint computes, so both surfaces tell one story.
+func (s *Service) attachDepositETAs(ctx context.Context, info *DepositInfo) {
+	if s == nil || info == nil || len(info.Chains) == 0 {
+		return
+	}
+	report := s.DepositNetworkStatus(ctx)
+	byChain := make(map[string]int64, len(report.Networks))
+	for _, row := range report.Networks {
+		if row.EtaSeconds != nil {
+			byChain[row.Chain] = *row.EtaSeconds
+		}
+	}
+	for i := range info.Chains {
+		if eta, ok := byChain[info.Chains[i].Chain]; ok {
+			value := eta
+			info.Chains[i].EtaSeconds = &value
+		}
+	}
 }
 
 // buildDepositInfo renders the public deposit page from config alone. Kept
@@ -1519,7 +1733,13 @@ func buildDepositInfo(cfg CryptoConfig, assigned map[string]string) *DepositInfo
 		if len(symbols) == 0 {
 			continue
 		}
-		info.Chains = append(info.Chains, DepositChain{Chain: chain, Address: address, Tokens: symbols, Assets: assets})
+		info.Chains = append(info.Chains, DepositChain{
+			Chain:         chain,
+			Address:       address,
+			Tokens:        symbols,
+			Assets:        assets,
+			InstantCredit: cfg.InstantCreditOn(),
+		})
 	}
 	return info
 }
@@ -1529,7 +1749,8 @@ func buildDepositInfo(cfg CryptoConfig, assigned map[string]string) *DepositInfo
 // chain, no configured feed or an exhausted time budget all leave the field
 // absent. The deposit page must render with or without a market quote.
 func (s *Service) attachNativeReferencePrices(parent context.Context, info *DepositInfo) {
-	if info == nil || s.nativePrice == nil {
+	pricer := s.liveNativePricer()
+	if info == nil || pricer == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(parent, nativeReferencePriceTimeout)
@@ -1546,7 +1767,7 @@ func (s *Service) attachNativeReferencePrices(parent context.Context, info *Depo
 				// rather than making the page wait for another exchange call.
 				return
 			}
-			quote, err := s.nativePrice.Quote(ctx, chain)
+			quote, err := pricer.Quote(ctx, chain)
 			if err != nil || !quote.Usable(time.Now()) {
 				continue
 			}
@@ -1575,6 +1796,44 @@ type UserDepositRecord struct {
 	BlockNumber           uint64 `json:"block_number"`
 	Confirmations         int    `json:"confirmations"`
 	RequiredConfirmations int    `json:"required_confirmations"`
+	// Instant-credit reconciliation state. Provisional marks a credit that was
+	// added at 0 confirmations and is still inside the risk window; RevokedAt
+	// marks one the chain later invalidated and that was automatically clawed
+	// back. Status is rewritten to "provisional" / "revoked" so clients do not
+	// have to re-derive the user-facing wording from internal ledger columns.
+	Provisional  bool   `json:"provisional"`
+	CreditedAt   string `json:"credited_at,omitempty"`
+	RevokedAt    string `json:"revoked_at,omitempty"`
+	RevokeReason string `json:"revoke_reason,omitempty"`
+}
+
+// User-facing deposit statuses derived from the instant-credit flags. The raw
+// ledger keeps status='credited' + provisional and status='reverted' +
+// revoked_at; users only need to know "临时入账" and "已回滚".
+const (
+	userDepositStatusProvisional = "provisional"
+	userDepositStatusRevoked     = "revoked"
+)
+
+// ownWalletAddresses returns the operator's wallet addresses lowercased for
+// comparison. A lookup failure is reported as an empty list: the deposit list
+// must still render when the wallet service is having a bad minute.
+func (s *Service) ownWalletAddresses(ctx context.Context) []string {
+	var out []string
+	if hot := strings.TrimSpace(s.Config().HotWalletEVM); validEVMAddress(hot) {
+		out = append(out, strings.ToLower(hot))
+	}
+	addr, err := s.HotAddresses(ctx)
+	if err != nil {
+		return out
+	}
+	if gas := strings.TrimSpace(addr.EVM); validEVMAddress(gas) {
+		lowered := strings.ToLower(gas)
+		if len(out) == 0 || out[0] != lowered {
+			out = append(out, lowered)
+		}
+	}
+	return out
 }
 
 // UserDepositHistory lists the caller's deposits against their addresses.
@@ -1582,16 +1841,32 @@ func (s *Service) UserDepositHistory(ctx context.Context, userID int64, limit in
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	// A gas top-up we send to fund a sweep is our own money moving, so it is not
+	// a deposit the user should see — least of all as an uncredited row. Rows
+	// recorded before the scanner learned to skip them are filtered here.
+	query := `
 		SELECT d.chain, d.tx_hash, d.token, d.amount::text, d.status, d.reason, d.created_at,
-		       COALESCE(o.amount, 0), d.log_index, d.order_id, d.block_number, d.confirmations
+		       COALESCE(o.amount, 0), d.log_index, d.order_id, d.block_number, d.confirmations,
+		       d.provisional, d.credited_at, d.revoked_at, COALESCE(d.revoke_reason, '')
 		  FROM deposit_transactions d
 		  JOIN deposit_addresses a ON
 		       (a.chain = 'evm' AND d.chain <> 'solana' AND lower(a.address) = lower(d.to_address))
 		       OR (a.chain = 'solana' AND d.chain = 'solana' AND a.address = d.to_address)
 		  LEFT JOIN payment_orders o ON o.id = d.order_id AND o.user_id = a.user_id
-		 WHERE a.user_id = $1
-		 ORDER BY d.id DESC LIMIT $2`, userID, limit)
+		 WHERE a.user_id = $1`
+	args := []any{userID}
+	if own := s.ownWalletAddresses(ctx); len(own) > 0 {
+		placeholders := make([]string, 0, len(own))
+		for _, addr := range own {
+			args = append(args, addr)
+			placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)))
+		}
+		query += fmt.Sprintf(" AND NOT (d.token = 'native' AND lower(d.from_address) IN (%s))",
+			strings.Join(placeholders, ", "))
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(" ORDER BY d.id DESC LIMIT $%d", len(args))
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("user deposit history: %w", err)
 	}
@@ -1604,9 +1879,17 @@ func (s *Service) UserDepositHistory(ctx context.Context, userID int64, limit in
 		var created time.Time
 		var logIndex int
 		var orderID sql.NullInt64
+		var creditedAt, revokedAt sql.NullTime
+		var provisional bool
+		var revokeReason string
 		if err := rows.Scan(&r.Chain, &r.TxHash, &r.Token, &r.Amount, &r.Status, &r.Reason, &created, &r.Credited, &logIndex, &orderID,
-			&r.BlockNumber, &r.Confirmations); err != nil {
+			&r.BlockNumber, &r.Confirmations, &provisional, &creditedAt, &revokedAt, &revokeReason); err != nil {
 			return nil, err
+		}
+		r.Provisional = provisional
+		r.RevokeReason = revokeReason
+		if creditedAt.Valid {
+			r.CreditedAt = creditedAt.Time.UTC().Format(time.RFC3339)
 		}
 		r.RequiredConfirmations = required[r.Chain]
 		if r.Status == "credited" && r.Confirmations < r.RequiredConfirmations {
@@ -1630,6 +1913,15 @@ func (s *Service) UserDepositHistory(ctx context.Context, userID int64, limit in
 		} else if !orderID.Valid {
 			_, identity := depositOrderIdentity(r.Chain, r.TxHash, logIndex)
 			legacy[identity] = append(legacy[identity], len(out))
+		}
+		// Derive the user-facing state after the raw ledger status has been used
+		// above: a revoked credit is no longer "credited" to the user, and a
+		// provisional one already moved the balance but is not final yet.
+		if revokedAt.Valid {
+			r.RevokedAt = revokedAt.Time.UTC().Format(time.RFC3339)
+			r.Status = userDepositStatusRevoked
+		} else if r.Status == "credited" && r.Provisional {
+			r.Status = userDepositStatusProvisional
 		}
 		out = append(out, r)
 	}
@@ -1689,37 +1981,81 @@ func applyRPCLimits(cfg CryptoConfig) {
 	rpc.ReplaceEndpointLimits(limits)
 }
 
-// reloadIfConfigChanged re-reads the stored config and rebuilds pools and the
-// worker when the operator edited it out-of-band. Returns whether it reloaded.
-//
-// The comparison is against the last fingerprint this process applied, so a
-// successful reload updates the caller's marker: a storage failure then retries
-// on the next tick instead of being masked by a stale marker.
-func (s *Service) reloadIfConfigChanged(ctx context.Context, last *string) (bool, error) {
-	stored, err := LoadConfig(ctx, NewServiceSettingStore(s.settings))
-	if err != nil {
-		return false, err
-	}
-	if configFingerprint(stored) == *last {
-		return false, nil
-	}
-	// Reload reads the config again itself; only the fingerprint matters here.
-	s.Reload(ctx)
-	s.mu.RLock()
-	applied := s.config
-	s.mu.RUnlock()
-	*last = configFingerprint(applied)
-	return true, nil
-}
-
-func mergeSweepSummary(dst, src *sweeper.Summary) {
-	if dst == nil || src == nil {
+// startConfigPoller watches config even when this instance delegates scanning
+// or the initial load failed. Its lifetime is independent of worker reloads.
+func (s *Service) startConfigPoller(parent context.Context, interval time.Duration) {
+	if !cryptoWorkersAllowed() {
 		return
 	}
-	dst.Planned += src.Planned
-	dst.Swept += src.Swept
-	dst.Failed += src.Failed
-	dst.Pending += src.Pending
-	dst.GasTopUp += src.GasTopUp
-	dst.Entries = append(dst.Entries, src.Entries...)
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.configCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	s.configCancel, s.configDone = cancel, done
+	go func() {
+		defer close(done)
+		defer cancel()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				checkCtx, checkCancel := context.WithTimeout(ctx, 30*time.Second)
+				reloaded, err := s.reloadIfConfigChanged(checkCtx)
+				checkCancel()
+				if err != nil && ctx.Err() == nil {
+					slog.Error("[cryptopay] config reload check failed", "error", rpc.SanitizeNodeMessage(err.Error()))
+				} else if reloaded {
+					slog.Info("[cryptopay] stored config applied")
+				}
+			}
+		}
+	}()
+}
+
+// reloadIfConfigChanged compares with the last stored config processed, not the
+// locally paused snapshot. Failed loads and transient guard errors retry; an
+// unchanged config with a real security incident never rebuilds workers.
+func (s *Service) reloadIfConfigChanged(ctx context.Context) (bool, error) {
+	// A long manual sweep may own this lock. Skip this tick rather than
+	// blocking the independent watcher (and its cancellation) behind it.
+	if !s.sweepMu.TryLock() {
+		return false, nil
+	}
+	defer s.sweepMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s.mu.RLock()
+	last, retry, closed := s.configFingerprint, s.reloadFailed, s.closed
+	s.mu.RUnlock()
+	if closed {
+		return false, context.Canceled
+	}
+	stored, err := LoadConfig(ctx, NewServiceSettingStore(s.settings))
+	var fingerprint string
+	if err == nil {
+		fingerprint, err = configFingerprint(stored)
+	}
+	if err != nil {
+		s.mu.Lock()
+		s.reloadFailed = true
+		s.mu.Unlock()
+		return false, err
+	}
+	if fingerprint == last && !retry {
+		return false, nil
+	}
+	if err := s.applyConfigLocked(ctx, stored, fingerprint); err != nil {
+		return false, err
+	}
+	return true, nil
 }

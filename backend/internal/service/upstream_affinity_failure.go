@@ -46,18 +46,30 @@ func PreferAlternativeUpstream(ctx context.Context) bool {
 }
 
 func invalidateUpstreamAffinity(ctx context.Context, cache GatewayCache, groupID *int64, keys []string, account *Account, err error) {
+	invalidateUpstreamAffinityWithCircuit(ctx, cache, groupID, keys, account, err, false)
+}
+
+// invalidateUpstreamAffinityWithCircuit 清理失败账号的会话粘连，并记下「本请求里这个账号失败过」。
+// circuitOpen 为 true（账号刚被错误率断路器停掉）时，该账号不再具备「选号层同账号再试一次」的资格：
+// 否则一个已经被摘掉的账号会在候选耗尽后被兜底逻辑重新选中（快照还没来得及更新的那几毫秒里）。
+func invalidateUpstreamAffinityWithCircuit(ctx context.Context, cache GatewayCache, groupID *int64, keys []string, account *Account, err error, circuitOpen bool) {
 	if account == nil || err == nil || ctx == nil {
 		return
 	}
-	// Local policy and a canceled client are not an upstream failure.
+	// Local policy, client balance hold abort, and a canceled client are not an upstream failure.
 	var policyErr *BetaBlockedError
-	if errors.As(err, &policyErr) || (errors.Is(err, context.Canceled) && ctx.Err() != nil) {
+	if errors.As(err, &policyErr) || isBalanceHoldTopUpError(err) || (errors.Is(err, context.Canceled) && ctx.Err() != nil) {
+		return
+	}
+	// Neither is a provider that went silent on this one request.
+	var waitErr *UpstreamFailoverError
+	if errors.As(err, &waitErr) && waitErr.IsUpstreamWaitLimit() {
 		return
 	}
 	if state, ok := ctx.Value(upstreamAttemptContextKey{}).(*upstreamAttempts); ok {
 		var upstreamErr *UpstreamFailoverError
 		retry := errors.As(err, &upstreamErr) && upstreamErr.ShouldRetryNextAccount() &&
-			upstreamErr.RetryableOnSameAccount && account.GetPoolModeRetryCount() > 0
+			upstreamErr.RetryableOnSameAccount && account.GetPoolModeRetryCount() > 0 && !circuitOpen
 		state.mu.Lock()
 		state.failed[account.ID] = retry
 		if retry {
@@ -85,7 +97,7 @@ func invalidateUpstreamAffinity(ctx context.Context, cache GatewayCache, groupID
 
 func (s *GatewayService) InvalidateUpstreamAffinity(ctx context.Context, groupID *int64, session string, account *Account, err error) {
 	if s != nil {
-		invalidateUpstreamAffinity(ctx, s.cache, groupID, []string{session}, account, err)
+		invalidateUpstreamAffinityWithCircuit(ctx, s.cache, groupID, []string{session}, account, err, account != nil && s.rateLimitService.AccountCircuitOpen(account.ID))
 	}
 }
 
@@ -97,7 +109,7 @@ func (s *OpenAIGatewayService) InvalidateUpstreamAffinity(ctx context.Context, g
 	if legacy := s.openAILegacySessionCacheKey(ctx, session); legacy != "" {
 		keys = append(keys, legacy)
 	}
-	invalidateUpstreamAffinity(ctx, s.cache, groupID, keys, account, err)
+	invalidateUpstreamAffinityWithCircuit(ctx, s.cache, groupID, keys, account, err, account != nil && s.rateLimitService.AccountCircuitOpen(account.ID))
 }
 
 // selectWithUpstreamPreferences preserves all caller exclusions (profit veto,
@@ -176,8 +188,17 @@ func selectWithUpstreamPreferences(ctx context.Context, cache GatewayCache, key 
 		}
 	}
 	state.mu.Unlock()
-	if canRetry && ctx.Err() == nil {
-		return selectOne(strict)
+	if canRetry {
+		// Reserve the request's single fallback without holding mu across selection.
+		// A cooldown-only rejection must leave that reservation for the bypass pass.
+		if ctx.Err() == nil {
+			result, decision, routed, err = selectOne(strict)
+		}
+		if err != nil || result == nil || result.Account == nil {
+			state.mu.Lock()
+			state.fallbackUsed = false
+			state.mu.Unlock()
+		}
 	}
 	return result, decision, routed, err
 }

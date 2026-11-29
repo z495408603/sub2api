@@ -101,19 +101,8 @@
           </template>
 
           <template #cell-code="{ value }">
-            <div class="flex items-center gap-1">
-              <code class="font-mono text-sm text-highlighted">{{ value }}</code>
-              <UButton
-                :color="copiedCode === value ? 'success' : 'neutral'"
-                variant="ghost"
-                size="xs"
-                square
-                :icon="copiedCode === value ? 'i-lucide-check' : 'i-lucide-copy'"
-                :title="copiedCode === value ? t('admin.redeem.copied') : t('keys.copyToClipboard')"
-                :aria-label="copiedCode === value ? t('admin.redeem.copied') : t('keys.copyToClipboard')"
-                @click="copyToClipboard(value)"
-              />
-            </div>
+            <!-- 卡密已哈希化：列表只能拿到掩码（前 4 位 + ****），没有可复制的明文。 -->
+            <code class="font-mono text-sm text-muted">{{ value }}</code>
           </template>
 
           <template #cell-type="{ value }">
@@ -148,11 +137,11 @@
           </template>
 
           <template #cell-used_at="{ value }">
-            <span class="text-muted">{{ value ? formatDateTime(value) : '-' }}</span>
+            <span class="tabular-nums text-muted">{{ value ? formatDateTime(value) : '-' }}</span>
           </template>
 
           <template #cell-expires_at="{ value, row }">
-            <span :class="row.status === 'expired' ? 'text-error' : 'text-muted'">
+            <span class="tabular-nums" :class="row.status === 'expired' ? 'text-error' : 'text-muted'">
               {{ value ? formatDateTime(value) : t('admin.redeem.neverExpires') }}
             </span>
           </template>
@@ -385,14 +374,20 @@
     </BaseDialog>
 
     <!-- Generated Codes Result Dialog -->
+    <!-- 唯一明文入口：强制展示 ≥1 秒，只能复制一次；关闭即永久丢弃。 -->
     <BaseDialog
       :show="showResultDialog"
       :title="t('admin.redeem.generatedSuccessfully')"
       width="normal"
-      close-on-click-outside
+      :close-on-click-outside="canCloseResult"
+      :close-on-escape="canCloseResult"
+      :close-button-disabled="!canCloseResult"
       @close="closeResultDialog"
     >
       <p class="mb-3 text-sm text-muted">{{ t('admin.redeem.codesCreated', { count: generatedCodes.length }) }}</p>
+      <p class="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
+        {{ t('admin.redeem.plaintextOnceOnly') }}
+      </p>
       <UTextarea
         readonly
         :model-value="generatedCodesText"
@@ -407,12 +402,21 @@
             variant="subtle"
             :icon="copiedAll ? 'i-lucide-check' : 'i-lucide-copy'"
             :label="copiedAll ? t('admin.redeem.copied') : t('admin.redeem.copyAll')"
+            :disabled="copiedAll || !canCloseResult"
             @click="copyGeneratedCodes"
           />
-          <UButton icon="i-lucide-download" :label="t('admin.redeem.download')" @click="downloadGeneratedCodes" />
+          <UButton
+            color="neutral"
+            variant="subtle"
+            :label="t('common.close')"
+            :disabled="!canCloseResult"
+            @click="closeResultDialog"
+          />
         </div>
       </template>
     </BaseDialog>
+    <!-- 敏感操作（生成/作废/删除/导出卡密）的 step-up 2FA 弹窗 -->
+    <TotpStepUpDialog :controller="stepUp" />
   </AppLayout>
 </template>
 
@@ -422,6 +426,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useClipboard } from '@/composables/useClipboard'
 import { useDialogDraft } from '@/composables/useDialogDraft'
+import { isStepUpBlocked, isStepUpCancelled, stepUpBlockReason, useStepUp } from '@/composables/useStepUp'
 import { useTableSelection } from '@/composables/useTableSelection'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { adminAPI } from '@/api/admin'
@@ -449,6 +454,7 @@ import Select from '@/components/common/Select.vue'
 import GroupBadge from '@/components/common/GroupBadge.vue'
 import GroupOptionItem from '@/components/common/GroupOptionItem.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
 import type { DropdownMenuItem } from '@nuxt/ui'
@@ -457,8 +463,32 @@ import { useListColumnMenu } from './useListColumnMenu'
 import AdminRowAction from '@/components/admin/page/AdminRowAction.vue'
 const { t } = useI18n()
 const appStore = useAppStore()
+const stepUp = useStepUp()
 const { copyToClipboard: clipboardCopy } = useClipboard()
 const browserTimeZone = getBrowserTimeZone()
+
+// 卡密的生成/改值/作废/删除/导出都会产出或带走可兑价值，后端要求 step-up 2FA。
+// 统一封装：命中 403 STEP_UP_REQUIRED 时弹 TOTP 并在验证后自动重试一次；
+// 用户取消时提示"未执行"，机器凭据/未启用 TOTP 给出对应提示，其它错误继续上抛。
+async function withStepUp<T>(action: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await stepUp.run(action)
+  } catch (error: any) {
+    if (isStepUpCancelled(error)) {
+      appStore.showInfo(t('stepUp.cancelled'))
+      return undefined
+    }
+    if (isStepUpBlocked(error)) {
+      appStore.showError(
+        stepUpBlockReason(error) === 'STEP_UP_ADMIN_API_KEY_FORBIDDEN'
+          ? t('stepUp.adminApiKeyForbidden')
+          : t('stepUp.notEnabled')
+      )
+      return undefined
+    }
+    throw error
+  }
+}
 
 const MAX_REDEEM_CODES_PER_BATCH = 1000
 
@@ -513,33 +543,44 @@ const textareaHeight = computed(() => {
 })
 
 const copiedAll = ref(false)
+// 生成回执是系统里唯一能看到完整卡密的地方：强制展示 ≥1 秒再允许关闭，
+// 避免「手快点了关闭、卡密永久丢失」；复制只允许一次，防止明文被反复外带。
+const RESULT_DIALOG_MIN_VISIBLE_MS = 1000
+const canCloseResult = ref(false)
+let resultUnlockTimer: ReturnType<typeof setTimeout> | null = null
+
+const openResultDialog = (codes: RedeemCode[]) => {
+  generatedCodes.value = codes
+  copiedAll.value = false
+  canCloseResult.value = false
+  showResultDialog.value = true
+  if (resultUnlockTimer) clearTimeout(resultUnlockTimer)
+  resultUnlockTimer = setTimeout(() => {
+    canCloseResult.value = true
+    resultUnlockTimer = null
+  }, RESULT_DIALOG_MIN_VISIBLE_MS)
+}
 
 const closeResultDialog = () => {
+  // 1 秒内任何关闭入口都已禁用，这里再兜一次，防止事件被其它路径触发。
+  if (!canCloseResult.value) return
   showResultDialog.value = false
   generatedCodes.value = []
   copiedAll.value = false
-}
-
-const copyGeneratedCodes = async () => {
-  const success = await clipboardCopy(generatedCodesText.value, t('admin.redeem.copied'))
-  if (success) {
-    copiedAll.value = true
-    setTimeout(() => {
-      copiedAll.value = false
-    }, 2000)
+  canCloseResult.value = false
+  if (resultUnlockTimer) {
+    clearTimeout(resultUnlockTimer)
+    resultUnlockTimer = null
   }
 }
 
-const downloadGeneratedCodes = () => {
-  const blob = new Blob([generatedCodesText.value], { type: 'text/plain' })
-  const url = window.URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = `redeem-codes-${new Date().toISOString().split('T')[0]}.txt`
-  document.body.appendChild(link)
-  link.click()
-  document.body.removeChild(link)
-  window.URL.revokeObjectURL(url)
+const copyGeneratedCodes = async () => {
+  if (copiedAll.value) return
+  const success = await clipboardCopy(generatedCodesText.value, t('admin.redeem.copied'))
+  if (success) {
+    // 复制一次即锁定：按钮置灰，不能再复制第二次。
+    copiedAll.value = true
+  }
 }
 
 const allColumns = computed<Column[]>(() => [
@@ -621,7 +662,6 @@ const showDeleteDialog = ref(false)
 const showDeleteUnusedDialog = ref(false)
 const showBatchUpdateDialog = ref(false)
 const deletingCode = ref<RedeemCode | null>(null)
-const copiedCode = ref<string | null>(null)
 
 const {
   selectedSet: selectedCodeIds,
@@ -713,15 +753,18 @@ const loadCodes = async () => {
   abortController = currentController
   loading.value = true
   try {
-    const response = await adminAPI.redeem.list(
-      pagination.page,
-      pagination.page_size,
-      buildRedeemQueryFilters(),
-      {
-        signal: currentController.signal
-      }
+    // 卡密列表返回明文 code，属于敏感读：命中 403 STEP_UP_REQUIRED 时弹码并自动重试。
+    const response = await withStepUp(() =>
+      adminAPI.redeem.list(
+        pagination.page,
+        pagination.page_size,
+        buildRedeemQueryFilters(),
+        {
+          signal: currentController.signal
+        }
+      )
     )
-    if (currentController.signal.aborted) {
+    if (!response || currentController.signal.aborted) {
       return
     }
     codes.value = response.items
@@ -922,19 +965,22 @@ const handleGenerateCodes = async () => {
 
   generating.value = true
   try {
-    const result = await adminAPI.redeem.generate(
-      generateForm.count,
-      generateForm.type,
-      generateForm.value,
-      generateForm.type === 'subscription' ? generateForm.group_id : undefined,
-      generateForm.type === 'subscription' ? generateForm.validity_days : undefined,
-      expiresInDays
+    const result = await withStepUp(() =>
+      adminAPI.redeem.generate(
+        generateForm.count,
+        generateForm.type,
+        generateForm.value,
+        generateForm.type === 'subscription' ? generateForm.group_id : undefined,
+        generateForm.type === 'subscription' ? generateForm.validity_days : undefined,
+        expiresInDays
+      )
     )
+    if (!result) return
     showGenerateDialog.value = false
     // Submitted, not abandoned: the draft must not come back on the next open.
     generateDraft.markSubmitted()
     generatedCodes.value = result
-    showResultDialog.value = true
+    openResultDialog(result)
     // 重置表单
     generateForm.group_id = null
     generateForm.validity_days = 30
@@ -949,19 +995,10 @@ const handleGenerateCodes = async () => {
   }
 }
 
-const copyToClipboard = async (text: string) => {
-  const success = await clipboardCopy(text, t('admin.redeem.copied'))
-  if (success) {
-    copiedCode.value = text
-    setTimeout(() => {
-      copiedCode.value = null
-    }, 2000)
-  }
-}
-
 const handleExportCodes = async () => {
   try {
-    const blob = await adminAPI.redeem.exportCodes(buildRedeemQueryFilters())
+    const blob = await withStepUp(() => adminAPI.redeem.exportCodes(buildRedeemQueryFilters()))
+    if (!blob) return
 
     // Create download link
     const url = window.URL.createObjectURL(blob)
@@ -987,9 +1024,11 @@ const handleDelete = (code: RedeemCode) => {
 
 const confirmDelete = async () => {
   if (!deletingCode.value) return
+  const code = deletingCode.value
 
   try {
-    await adminAPI.redeem.delete(deletingCode.value.id)
+    const deleted = await withStepUp(() => adminAPI.redeem.delete(code.id))
+    if (!deleted) return
     appStore.showSuccess(t('admin.redeem.codeDeleted'))
     showDeleteDialog.value = false
     deletingCode.value = null
@@ -1014,7 +1053,8 @@ const confirmDeleteUnused = async () => {
       return
     }
 
-    const result = await adminAPI.redeem.batchDelete(unusedCodeIds)
+    const result = await withStepUp(() => adminAPI.redeem.batchDelete(unusedCodeIds))
+    if (!result) return
     appStore.showSuccess(t('admin.redeem.codesDeleted', { count: result.deleted }))
     showDeleteUnusedDialog.value = false
     loadCodes()
@@ -1048,7 +1088,8 @@ const handleBatchUpdate = async () => {
 
   batchUpdating.value = true
   try {
-    const result = await adminAPI.redeem.batchUpdate(ids, fields)
+    const result = await withStepUp(() => adminAPI.redeem.batchUpdate(ids, fields))
+    if (!result) return
     appStore.showSuccess(t('admin.redeem.batchUpdateSuccess', { count: result.updated }))
     // Submitted successfully: clear the draft instead of keeping it for the next open.
     batchUpdateDraft.markSubmitted()
@@ -1080,6 +1121,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   clearTimeout(searchTimeout)
+  if (resultUnlockTimer) clearTimeout(resultUnlockTimer)
   abortController?.abort()
 })
 </script>

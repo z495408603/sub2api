@@ -56,11 +56,11 @@
               </span>
               <!-- Tooltip（向下显示避免被弹窗裁剪） -->
               <div
-                class="pointer-events-none absolute left-0 top-full z-100 mt-1.5 w-72 rounded-sm bg-inverted px-3 py-2 text-xs text-inverted opacity-0 transition-opacity group-hover:opacity-100"
+                class="pointer-events-none absolute left-0 top-full z-50 mt-1.5 w-72 rounded-sm bg-inverted px-3 py-2 text-xs text-inverted opacity-0 transition-opacity group-hover:opacity-100"
               >
                 {{ t('admin.accounts.mixedSchedulingTooltip') }}
                 <div
-                  class="absolute bottom-full left-3 border-4 border-transparent border-b-gray-900"
+                  class="absolute bottom-full left-3 border-4 border-transparent border-b-(--ui-bg-inverted)"
                 ></div>
               </div>
             </div>
@@ -74,11 +74,11 @@
                 ?
               </span>
               <div
-                class="pointer-events-none absolute left-0 top-full z-100 mt-1.5 w-72 rounded-sm bg-inverted px-3 py-2 text-xs text-inverted opacity-0 transition-opacity group-hover:opacity-100"
+                class="pointer-events-none absolute left-0 top-full z-50 mt-1.5 w-72 rounded-sm bg-inverted px-3 py-2 text-xs text-inverted opacity-0 transition-opacity group-hover:opacity-100"
               >
                 {{ t('admin.accounts.allowOveragesTooltip') }}
                 <div
-                  class="absolute bottom-full left-3 border-4 border-transparent border-b-gray-900"
+                  class="absolute bottom-full left-3 border-4 border-transparent border-b-(--ui-bg-inverted)"
                 ></div>
               </div>
             </div>
@@ -210,7 +210,7 @@
                   <li>{{ t('admin.accounts.cnProviders.zhipuTeam.help.step3') }}</li>
                   <li>{{ t('admin.accounts.cnProviders.zhipuTeam.help.step4') }}</li>
                 </ol>
-                <p class="mt-2 break-all rounded-sm bg-inverted p-1.5 font-mono text-[11px] leading-relaxed">
+                <p class="mt-2 wrap-anywhere rounded-sm bg-inverted p-1.5 font-mono text-[11px] leading-relaxed">
                   {{ t('admin.accounts.cnProviders.zhipuTeam.help.example') }}
                 </p>
               </HelpTooltip>
@@ -1669,6 +1669,23 @@
                 </SettingRow>
               </div>
 
+              <!-- OpenAI images: size tier routing -->
+              <div v-if="account?.platform === 'openai'">
+                <SettingRow
+                  :label="t('admin.accounts.openai.imageSizeTiers')"
+                  :hint="t('admin.accounts.openai.imageSizeTiersDesc')"
+                  :on="openAIImageSizeTiers.length < OPENAI_IMAGE_SIZE_TIERS.length"
+                  :summary="openAIImageSizeTiers.join(' / ')"
+                  :persistent-summary="true"
+                  wide-control
+                  test-id="edit-openai-image-size-tiers"
+                >
+                  <template #control>
+                    <OpenAIImageSizeTiersField v-model="openAIImageSizeTiers" hide-label />
+                  </template>
+                </SettingRow>
+              </div>
+
               <!-- Anthropic API Key 自动透传开关 -->
               <div v-if="account?.platform === 'anthropic' && account?.type === 'apikey'">
                 <SettingRow
@@ -1909,7 +1926,7 @@
             :title="t('admin.accounts.formSections.limits')"
             :description="account?.platform === 'anthropic' && (account?.type === 'oauth' || account?.type === 'setup-token') ? t('admin.accounts.quotaControl.hint') : undefined"
           >
-            <div v-if="[(account?.platform === 'anthropic' && (account?.type === 'apikey' || account?.type === 'bedrock')), (account?.type === 'apikey' || account?.type === 'cloudflare' || account?.type === 'bedrock'), (account?.platform === 'anthropic' && (account?.type === 'oauth' || account?.type === 'setup-token'))].some(Boolean)">
+            <div v-if="[(account?.platform === 'anthropic' && (account?.type === 'apikey' || account?.type === 'bedrock')), (supportsAccountQuota(account?.type) || account?.type === 'cloudflare'), (account?.platform === 'anthropic' && (account?.type === 'oauth' || account?.type === 'setup-token'))].some(Boolean)">
               <!-- 配额控制 (Anthropic apikey/bedrock: 配额限制 + 亲和) -->
               <div v-if="account?.platform === 'anthropic' && (account?.type === 'apikey' || account?.type === 'bedrock')" class="pb-3">
                 <QuotaLimitCard
@@ -1953,8 +1970,8 @@
                   @update:quotaNotifyTotalThresholdType="quotaNotifyState.total.thresholdType = $event"
                 />
               </div>
-              <!-- 配额控制 (非 Anthropic apikey/bedrock) -->
-              <div v-else-if="account?.type === 'apikey' || account?.type === 'cloudflare' || account?.type === 'bedrock'" class="pb-3">
+              <!-- 配额控制 (非 Anthropic apikey/bedrock，以及 Vertex service_account) -->
+              <div v-else-if="supportsAccountQuota(account?.type) || account?.type === 'cloudflare'" class="pb-3">
                 <QuotaLimitCard
                   :hint="t('admin.accounts.quotaLimitHint')"
                   :totalLimit="editQuotaLimit"
@@ -2356,6 +2373,13 @@ import SettingPanel from '@/components/common/SettingPanel.vue'
 import SettingGroup from '@/components/common/SettingGroup.vue'
 import SettingRow from '@/components/common/SettingRow.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
+import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiersField.vue'
+import {
+  OPENAI_IMAGE_SIZE_TIERS,
+  applyOpenAIImageSizeTiersToExtra,
+  readOpenAIImageSizeTiers,
+  type OpenAIImageSizeTier
+} from '@/components/account/openaiImageSizeTiers'
 import Toggle from '@/components/common/Toggle.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
@@ -2398,6 +2422,7 @@ import {
   parseDateTimeLocalInput
 } from '@/utils/format'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
+import { supportsAccountQuota } from '@/utils/accountQuota'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
 import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
@@ -2965,6 +2990,8 @@ const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 // Images 非流式响应缺 b64_json 时由网关下载 url 回填（仅 OpenAI API Key）。
 const openAIImagesUrlToB64JsonEnabled = ref(false)
+// 生图尺寸档位：限制本账号承接的 1K/2K/4K 请求，全选即不限。
+const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
 const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_completions', 'embeddings'])
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
@@ -3423,6 +3450,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	allowOverages.value = extra?.allow_overages === true
 	upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
 	openAIImagesUrlToB64JsonEnabled.value = extra?.images_url_to_b64_json === true
+	openAIImageSizeTiers.value = readOpenAIImageSizeTiers(extra)
 	autoPause5hThreshold.value = typeof extra?.auto_pause_5h_threshold === 'number' ? extra.auto_pause_5h_threshold * 100 : null
 	autoPause7dThreshold.value = typeof extra?.auto_pause_7d_threshold === 'number' ? extra.auto_pause_7d_threshold * 100 : null
 	autoPause5hDisabled.value = extra?.auto_pause_5h_disabled === true
@@ -3530,8 +3558,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     }
   }
 
-  // Load quota limit for apikey/bedrock accounts (bedrock quota is also loaded in its own branch above)
-  if (newAccount.type === 'apikey' || newAccount.type === 'bedrock') {
+  // Load quota limit for apikey/bedrock/service_account accounts (bedrock quota is also loaded in its own branch above)
+  if (supportsAccountQuota(newAccount.type)) {
     const quotaVal = extra?.quota_limit as number | undefined
     editQuotaLimit.value = (quotaVal && quotaVal > 0) ? quotaVal : null
     const dailyVal = extra?.quota_daily_limit as number | undefined
@@ -4934,6 +4962,7 @@ const handleSubmit = async () => {
       } else {
         newExtra.openai_compact_mode = openAICompactMode.value
       }
+      applyOpenAIImageSizeTiersToExtra(newExtra, openAIImageSizeTiers.value)
 		if (props.account.type === 'apikey') {
         if (!openAITextGenerationCapabilityEnabled.value || openAIResponsesMode.value === 'auto') {
           delete newExtra.openai_responses_mode
@@ -5021,8 +5050,8 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    // For apikey/bedrock accounts, handle quota_limit in extra
-    if (props.account.type === 'apikey' || props.account.type === 'cloudflare' || props.account.type === 'bedrock') {
+    // For apikey/bedrock/service_account accounts, handle quota_limit in extra
+    if (supportsAccountQuota(props.account.type) || props.account.type === 'cloudflare') {
       const currentExtra = (updatePayload.extra as Record<string, unknown>) ||
         (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }

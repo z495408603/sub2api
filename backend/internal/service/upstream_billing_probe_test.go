@@ -260,7 +260,7 @@ func TestAccountTestValidateUpstreamBaseURLRejectsPrivateTargets(t *testing.T) {
 	svc := &AccountTestService{cfg: cfg}
 
 	for _, raw := range []string{
-		"http://127.0.0.1:17778",
+		"http://127.0.0.1:8080",
 		"http://localhost:8080/v1",
 		"http://172.17.0.1:80",
 		"http://169.254.169.254/latest/meta-data",
@@ -270,10 +270,10 @@ func TestAccountTestValidateUpstreamBaseURLRejectsPrivateTargets(t *testing.T) {
 		require.ErrorIs(t, err, errTestTargetNotAllowed, "target %s must be rejected", raw)
 	}
 
-	// 公网地址仍可通过格式校验（这里不断言能出网，只断言没被策略拦）。
-	if _, err := svc.validateUpstreamBaseURL("https://api.example.com/v1"); err != nil {
-		require.NotErrorIs(t, err, errTestTargetNotAllowed, "public host must not be policy-blocked")
-	}
+	// 解析结果固定为公网地址（不依赖真实 DNS；解析失败现在按拒绝处理）：公网主机必须通过。
+	stubOutboundResolver(t, "93.184.216.34")
+	_, err := svc.validateUpstreamBaseURL("https://api.example.com/v1")
+	require.NoError(t, err, "public host must not be policy-blocked")
 }
 
 func TestUpstreamBillingProbeSettingsDefaultsAndValidation(t *testing.T) {
@@ -1359,4 +1359,77 @@ func TestUpstreamBillingProbeLeaderLockCoversStaggeredInstancesInCadenceWindow(t
 	staggered.SetLeaderLock(cache, nil)
 	require.NoError(t, staggered.RunDue(context.Background()))
 	require.Equal(t, int64(1), upstream.probes.Load(), "a staggered instance must not start a second batch inside the cadence window")
+}
+
+type contextCapturingBillingProbeUpstream struct {
+	mu       sync.Mutex
+	requests []*http.Request
+}
+
+func (u *contextCapturingBillingProbeUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	u.mu.Lock()
+	u.requests = append(u.requests, req)
+	u.mu.Unlock()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"isValid":true,"remaining":5,"unit":"USD"}`)),
+	}, nil
+}
+
+func (u *contextCapturingBillingProbeUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
+func TestUpstreamBillingProbeMarksRequestsPublicHostsOnlyAndNoRedirects(t *testing.T) {
+	repo := &upstreamBillingProbeAccountRepo{}
+	settingsRepo := &upstreamBillingProbeSettingRepo{}
+	upstream := &contextCapturingBillingProbeUpstream{}
+	svc := newUpstreamBillingProbeTestService(repo, upstream, settingsRepo)
+
+	account := &Account{
+		ID:          99,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Concurrency: 1,
+	}
+	res := svc.fetchUpstreamProbeBody(
+		context.Background(),
+		account,
+		upstreamBillingProbeTarget{apiKey: "test-probe-token"},
+		"https://relay.example.com/v1/sub2api/billing",
+		4096,
+	)
+	require.Empty(t, res.failure)
+	require.Len(t, upstream.requests, 1)
+	reqCtx := upstream.requests[0].Context()
+	require.True(t, HTTPUpstreamPublicHostsOnly(reqCtx), "billing probe requests must enforce public-hosts-only dial/redirect checks")
+	require.True(t, HTTPUpstreamRedirectsDisabled(reqCtx), "billing probe requests must disable redirects")
+
+	// Redirect sanitizer must reject userinfo and control characters even on same-host targets.
+	for _, badLoc := range []string{
+		"https://attacker@relay.example.com/api/usage/token/",
+		"https://relay.example.com/api/usage/token/\r\nX-Inject: 1",
+		`https://relay.example.com\evil`,
+	} {
+		redirectUpstream := &contextCapturingBillingProbeUpstream{}
+		redirectSvc := newUpstreamBillingProbeTestService(repo, redirectUpstream, settingsRepo)
+		res := redirectSvc.fetchUpstreamProbeBodyFollowingRedirects(
+			context.Background(),
+			account,
+			upstreamBillingProbeTarget{apiKey: "test-probe-token"},
+			"https://relay.example.com/api/usage/token",
+			4096,
+		)
+		require.Empty(t, res.failure)
+		parsedCur, parseErr := http.NewRequest(http.MethodGet, "https://relay.example.com/api/usage/token", nil)
+		require.NoError(t, parseErr)
+		next, ok := upstreamProbeRedirectTarget(parsedCur.URL, upstreamBillingProbeHTTPResult{
+			statusCode: http.StatusFound,
+			header:     http.Header{"Location": []string{badLoc}},
+		})
+		require.False(t, ok, "redirect Location %q must be rejected", badLoc)
+		require.Nil(t, next)
+	}
 }

@@ -41,10 +41,9 @@ type SiteThemeSettings struct {
 	DefaultMode string  `json:"theme_default_mode"`
 }
 
-// DefaultSiteThemeSettings matches the look the site shipped with before the
-// theme became configurable.
+// DefaultSiteThemeSettings returns the shipped neutral studio palette with blue accent.
 func DefaultSiteThemeSettings() SiteThemeSettings {
-	return SiteThemeSettings{Primary: "sakura", Neutral: "neutral", Radius: 0.375, Font: "system", DefaultMode: "system"}
+	return SiteThemeSettings{Primary: "blue", Neutral: "neutral", Radius: 0.375, Font: "system", DefaultMode: "system"}
 }
 
 // SiteThemePatch carries the fields of one update; nil leaves a field unchanged.
@@ -171,10 +170,10 @@ func (s *SettingService) UpdateSiteTheme(ctx context.Context, patch SiteThemePat
 		if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
 			return SiteThemeSettings{}, fmt.Errorf("update site theme: %w", err)
 		}
-		// The injected window.__APP_CONFIG__ HTML carries the theme; drop it.
-		if s.onUpdate != nil {
-			s.onUpdate()
-		}
+		// The injected window.__APP_CONFIG__ HTML carries the theme; drop it here
+		// and on the other replicas.
+		s.notifySettingsChanged()
+		s.broadcastSettingsChanged(ctx)
 	}
 	return s.GetSiteTheme(ctx)
 }

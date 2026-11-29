@@ -82,6 +82,10 @@ func (Group) Fields() []ent.Field {
 		field.String("subscription_type").
 			MaxLen(20).
 			Default(domain.SubscriptionTypeStandard),
+		field.String("daily_reset_mode").
+			MaxLen(20).
+			Default(domain.DailyResetModeCalendar).
+			Comment("订阅日额度重置模式：calendar（配置时区每日0点）或 anchored_24h（按订阅开通时刻每24小时刷新）"),
 		field.Float("daily_limit_usd").
 			Optional().
 			Nillable().
@@ -160,13 +164,33 @@ func (Group) Fields() []ent.Field {
 			SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}).
 			Comment("Codex alpha/search 网页搜索单次价格（USD/次）；nil 表示使用默认价 0.01（官方 $10/1000 次）"),
 
-		// 搜索/工具调用显式定价（per 1k calls），用于 Grok web_search 等。
+		// 搜索/工具调用显式定价（per 1k calls），用于 Grok web_search 与 DeepSeek 工具端点。
+		field.Bool("tool_rate_independent").
+			Default(false).
+			Comment("工具端点是否使用独立倍率；false 表示共享分组/用户有效倍率（不含高峰倍率）"),
+		field.Float("tool_rate_multiplier").
+			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}).
+			Default(1.0).
+			Comment("工具端点独立倍率，仅 tool_rate_independent=true 时生效"),
 		field.Float("search_price_per_1k").
 			Optional().
 			Nillable().
 			Min(0).
 			SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}).
 			Comment("搜索工具价格 per 1000 calls（web_search 等）"),
+		field.Float("fetch_price_per_1k").
+			Optional().
+			Nillable().
+			Min(0).
+			SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}).
+			Comment("网页抓取工具价格 per 1,000 calls（DeepSeek /v1/tools/fetch 与托管 web_fetch）；NULL 回落 search_price_per_1k 再回落默认价，0 免费"),
+
+		field.Float("ocr_price_per_1k_pages").
+			Optional().
+			Nillable().
+			Min(0).
+			SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}).
+			Comment("OCR 价格（每 1,000 页，单位与本组其它价格一致）；NULL 使用默认价，0 免费，正数覆盖"),
 
 		// 搜索专用凭据：为空时回落到账号自带的 base_url / api_key。
 		// 用于 DeepSeek /v1/tools/search 这类按次计费的独立搜索接口，
@@ -269,6 +293,9 @@ func (Group) Fields() []ent.Field {
 		field.Bool("return_requested_model").
 			Default(false).
 			Comment("响应模型字段返回请求中的模型名，不改变请求路由、计费或正文"),
+		field.Bool("save_response_msg_id").
+			Default(false).
+			Comment("是否保存 Claude/Anthropic 响应正文中的消息 ID（msg_...）到使用记录"),
 		field.Bool("allow_live").
 			Default(false).
 			Comment("是否允许此 OpenAI 分组访问 Live 接口"),
@@ -278,6 +305,16 @@ func (Group) Fields() []ent.Field {
 		field.Bool("free_openai_fast").
 			Default(false).
 			Comment("是否让此 OpenAI/Composite 分组的 Fast 请求按 Standard 价格计费"),
+		field.Float("openai_fast_multiplier").
+			Optional().
+			Nillable().
+			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}).
+			Comment("OpenAI Fast(priority) 档位倍率：叠加在分组倍率上，NULL=官方默认"),
+		field.Float("openai_ultrafast_multiplier").
+			Optional().
+			Nillable().
+			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}).
+			Comment("OpenAI UltraFast 档位倍率：叠加在分组倍率上，NULL=官方默认"),
 		field.Bool("require_oauth_only").
 			Default(false).
 			Comment("仅允许非 apikey 类型账号关联到此分组"),
@@ -333,6 +370,16 @@ func (Group) Fields() []ent.Field {
 			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}).
 			Default(0).
 			Comment("安全缓冲，小数；与 margin 相加后从下游倍率中扣除，默认 0"),
+
+		// 分站分销白名单与 L0 平台底价倍率（migration 359）。
+		field.Bool("subsite_distributable").
+			Default(false).
+			Comment("是否开放给分站分销"),
+		field.Float("subsite_min_rate_multiplier").
+			Optional().
+			Nillable().
+			SchemaType(map[string]string{dialect.Postgres: "numeric(12,6)"}).
+			Comment("分站分销底价倍率，NULL 表示回退 rate_multiplier"),
 	}
 }
 

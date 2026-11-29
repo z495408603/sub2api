@@ -24,38 +24,47 @@ func NewBatchImageWorkerRuntime(worker *BatchImageWorker, cfg *config.Config) *B
 func ProvideBatchImageWorkerRuntime(
 	repo BatchImageRepository,
 	accountRepo AccountRepository,
+	apiKeyRepo APIKeyRepository,
 	queue BatchImageQueue,
 	billingRepo UsageBillingRepository,
 	usageLogRepo UsageLogRepository,
 	pricing *BatchImageModelPricingResolver,
 	authCache APIKeyAuthCacheInvalidator,
+	subsiteService *SubsiteService,
 	cfg *config.Config,
 ) *BatchImageWorkerRuntime {
+	billingCache := resolveBatchImageBillingCache(nil, authCache)
 	processor := &BatchImagePipelineProcessor{
 		ProviderProcessor: &BatchImageProviderProcessor{
 			Repo:             repo,
 			ProviderRegistry: NewBatchImageProviderRegistryFromConfig(cfg),
 			AccountResolver:  &BatchImageAccountRepositoryResolver{Repo: accountRepo},
 			BillingRepo:      billingRepo,
+			BillingCache:     billingCache,
 			AuthCache:        authCache,
 		},
 		SettlementService: &BatchImageSettlementService{
-			Repo:         repo,
-			BillingRepo:  billingRepo,
-			UsageLogRepo: usageLogRepo,
-			Pricing:      pricing,
-			AuthCache:    authCache,
-			Config:       cfg,
+			Repo:               repo,
+			BillingRepo:        billingRepo,
+			UsageLogRepo:       usageLogRepo,
+			Pricing:            pricing,
+			BillingCache:       billingCache,
+			APIKeyQuotaUpdater: resolveBatchImageAPIKeyQuotaUpdater(nil, authCache),
+			APIKeyRepo:         apiKeyRepo,
+			AuthCache:          authCache,
+			SubsiteService:     subsiteService,
+			Config:             cfg,
 		},
 	}
 	runtime := NewBatchImageWorkerRuntime(NewBatchImageWorker(queue, processor, NewBatchImageWorkerOptionsFromConfig(cfg)), cfg)
 	runtime.billingRecovery = &BatchImageBillingRecoveryService{
-		Repo:       repo,
-		Billing:    billingRepo,
-		AuthCache:  authCache,
-		Queue:      queue,
-		StaleAfter: NewBatchImageWorkerOptionsFromConfig(cfg).StaleActiveAfter,
-		Limit:      NewBatchImageWorkerOptionsFromConfig(cfg).RecoverLimit,
+		Repo:         repo,
+		Billing:      billingRepo,
+		BillingCache: billingCache,
+		AuthCache:    authCache,
+		Queue:        queue,
+		StaleAfter:   NewBatchImageWorkerOptionsFromConfig(cfg).StaleActiveAfter,
+		Limit:        NewBatchImageWorkerOptionsFromConfig(cfg).RecoverLimit,
 	}
 	startBackgroundJob(runtime.Start)
 	return runtime

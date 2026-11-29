@@ -53,24 +53,52 @@ type AdminUser struct {
 	RestrictPublicGroups bool `json:"restrict_public_groups"`
 }
 
+// APIKey 是 API Key 的对外展示模型。
+//
+// 明文 key 只有两个出口：创建和轮换的当次响应（见 APIKeySecret）。
+// 列表、详情、管理员视图、导出、usage 等所有其它出口一律只带
+// KeyPrefix（前 8 位）与 KeyMasked（前 8 + **** + 后 4）。
+// 这里刻意不存在 Key 字段：脱敏发生在 DTO 边界，任何映射疏漏都无法
+// 把明文塞进响应。
 type APIKey struct {
-	ConcurrencyLimit int        `json:"concurrency_limit"`
-	ID               int64      `json:"id"`
-	UserID           int64      `json:"user_id"`
-	Key              string     `json:"key"`
-	Name             string     `json:"name"`
-	GroupID          *int64     `json:"group_id"`
-	GroupIDs         []int64    `json:"group_ids,omitempty"`
-	Status           string     `json:"status"`
-	IPWhitelist      []string   `json:"ip_whitelist"`
-	IPBlacklist      []string   `json:"ip_blacklist"`
-	LastUsedAt       *time.Time `json:"last_used_at"`
-	LastUsedIP       *string    `json:"last_used_ip"`
-	Quota            float64    `json:"quota"`      // Quota limit in USD (0 = unlimited)
-	QuotaUsed        float64    `json:"quota_used"` // Used quota amount in USD
-	ExpiresAt        *time.Time `json:"expires_at"` // Expiration time (nil = never expires)
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
+	ConcurrencyLimit int     `json:"concurrency_limit"`
+	ID               int64   `json:"id"`
+	UserID           int64   `json:"user_id"`
+	KeyPrefix        string  `json:"key_prefix"`
+	KeyMasked        string  `json:"key_masked"`
+	Name             string  `json:"name"`
+	GroupID          *int64  `json:"group_id"`
+	GroupIDs         []int64 `json:"group_ids,omitempty"`
+	// RouteMode 是管理端列表展示用的分组路由模式：none / single / smart。
+	// 判定与网关选路同源（service.APIKey.RouteMode → CandidateGroupIDs），
+	// 前端不再自己数 group_ids，旧服务缺字段时前端回退到 group_ids。
+	RouteMode string `json:"route_mode"`
+	// RouteGroupCount 是去重后的候选分组数量（主分组 + 备用路由）。
+	RouteGroupCount int `json:"route_group_count"`
+	// IsSmartRouting 等价于 route_mode == smart，保留布尔字段方便徽章直接渲染。
+	IsSmartRouting bool       `json:"is_smart_routing"`
+	Status         string     `json:"status"`
+	IPWhitelist    []string   `json:"ip_whitelist"`
+	IPBlacklist    []string   `json:"ip_blacklist"`
+	LastUsedAt     *time.Time `json:"last_used_at"`
+	LastUsedIP     *string    `json:"last_used_ip"`
+	Quota          float64    `json:"quota"`      // Quota limit in USD (0 = unlimited)
+	QuotaUsed      float64    `json:"quota_used"` // Used quota amount in USD
+	ExpiresAt      *time.Time `json:"expires_at"` // Expiration time (nil = never expires)
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	KeyRotatedAt   *time.Time `json:"key_rotated_at,omitempty"` // Last successful credential replacement, not a metadata edit.
+	// NeedsRotation 为 true 时表示这把启用中的 Key 仍在充值/兑换门禁的待整改
+	// 名单里（创建/轮换时间早于门槛且没有 IP 白名单）。判定与门禁同源。
+	NeedsRotation bool `json:"needs_rotation"`
+	// HasSealedSecret 表示这把 Key 有浏览器端封存的密文，用户可以在输入登录
+	// 密码后重新查看明文。它只暴露布尔值：密文本体只有 GET secret-seal 才能取。
+	HasSealedSecret bool `json:"has_sealed_secret"`
+	// SealAuthFactor 是封存时授权的因子（password/totp/passkey）；空串表示
+	// 改造前的旧密文（无因子记录，查看时不限制因子）。前端据此预选同一因子。
+	SealAuthFactor string `json:"seal_auth_factor,omitempty"`
+	// RotationReasons 是待整改原因分类：created_before_cutoff / no_ip_allowlist。
+	RotationReasons []string `json:"rotation_reasons,omitempty"`
 	// CurrentConcurrency is the real-time active request count for this API key.
 	CurrentConcurrency int `json:"current_concurrency"`
 
@@ -103,6 +131,31 @@ type APIKey struct {
 	Group *Group `json:"group,omitempty"`
 }
 
+// APIKeyUsageOverview 是一屏概览里「近 24h」的批量统计项。
+// 只对 Key 的所有者返回，且只有计数与用户口径费用，不含账号成本/模型/IP。
+type APIKeyUsageOverview struct {
+	ID          int64   `json:"id"`
+	Requests24h int64   `json:"requests_24h"`
+	Cost24h     float64 `json:"cost_24h"`
+}
+
+// APIKeySecret 是「密钥明文唯一一次出口」的响应模型：只在创建（POST /api/v1/keys）// 与轮换（PUT /api/v1/keys/:id 且 regenerate_key=true）的当次响应里使用。
+// 其它任何接口都必须返回 APIKey（只含 key_prefix / key_masked）。
+// 新代码不要复用这个类型，除非确实是"刚刚生成/替换了凭据"的那一次回执。
+type APIKeySecret struct {
+	APIKey
+	Key string `json:"key"`
+}
+
+// ToAPIKey 丢弃明文，只保留脱敏视图（需要把创建结果并回列表时使用）。
+func (s *APIKeySecret) ToAPIKey() *APIKey {
+	if s == nil {
+		return nil
+	}
+	base := s.APIKey
+	return &base
+}
+
 type Group struct {
 	ID             int64   `json:"id"`
 	Name           string  `json:"name"`
@@ -113,6 +166,7 @@ type Group struct {
 	Status         string  `json:"status"`
 
 	SubscriptionType          string   `json:"subscription_type"`
+	DailyResetMode            string   `json:"daily_reset_mode"`
 	DailyLimitUSD             *float64 `json:"daily_limit_usd"`
 	WeeklyLimitUSD            *float64 `json:"weekly_limit_usd"`
 	MonthlyLimitUSD           *float64 `json:"monthly_limit_usd"`
@@ -142,7 +196,11 @@ type Group struct {
 	VideoModelPrices map[string]map[string]float64 `json:"video_model_prices,omitempty"`
 	// Codex alpha/search 网页搜索单次价格（USD/次）；null 表示使用默认价 0.01
 	WebSearchPricePerCall *float64 `json:"web_search_price_per_call"`
+	ToolRateIndependent   bool     `json:"tool_rate_independent"`
+	ToolRateMultiplier    float64  `json:"tool_rate_multiplier"`
 	SearchPricePer1k      *float64 `json:"search_price_per_1k"`
+	FetchPricePer1k       *float64 `json:"fetch_price_per_1k"`
+	OCRPricePer1kPages    *float64 `json:"ocr_price_per_1k_pages"`
 	// GrokModerationRefusalPrice Grok 安全拒绝单次扣费（USD/次）；nil 使用默认 0.1，0 表示不扣费。
 	GrokModerationRefusalPrice   *float64 `json:"grok_moderation_refusal_price"`
 	AudioRealtimePricePerMin     *float64 `json:"audio_realtime_price_per_min"`
@@ -150,10 +208,7 @@ type Group struct {
 	AudioSttPricePerHour         *float64 `json:"audio_stt_price_per_hour"`
 
 	// Claude Code 客户端限制
-	ClaudeCodeOnly  bool   `json:"claude_code_only"`
-	FallbackGroupID *int64 `json:"fallback_group_id"`
-	// 无效请求兜底分组
-	FallbackGroupIDOnInvalidRequest *int64 `json:"fallback_group_id_on_invalid_request"`
+	ClaudeCodeOnly bool `json:"claude_code_only"`
 
 	// OpenAI Messages 调度开关（用户侧需要此字段判断是否展示 Claude Code 教程）
 	AllowMessagesDispatch bool `json:"allow_messages_dispatch"`
@@ -162,18 +217,12 @@ type Group struct {
 	// OpenAI Live 接口开关
 	AllowLive bool `json:"allow_live"`
 
-	// 账号过滤控制（仅 OpenAI/Antigravity 平台有效）
-	RequireOAuthOnly  bool `json:"require_oauth_only"`
-	RequirePrivacySet bool `json:"require_privacy_set"`
-
 	// RPMLimit 分组级每分钟请求数上限（0 = 不限制），设置后覆盖用户级 rpm_limit。
 	RPMLimit int `json:"rpm_limit"`
 	// MaxReasoningEffort Anthropic/OpenAI 请求的推理强度上限，空字符串表示不限制。
 	MaxReasoningEffort string `json:"max_reasoning_effort"`
 	// MaxReasoningEffortOverLimit 超过上限时的访问控制：downgrade（默认）或 deny。
 	MaxReasoningEffortOverLimit string `json:"max_reasoning_effort_over_limit"`
-	// ReasoningEffortMappings Anthropic/OpenAI 推理强度映射，可按模型精确名、前缀或后缀限定。
-	ReasoningEffortMappings []domain.ReasoningEffortMapping `json:"reasoning_effort_mappings"`
 
 	// Display hints for the viewer, filled only by GET /groups/available. They
 	// never affect pricing. recent_rate_change is the latest base rate edit of
@@ -201,8 +250,16 @@ type GroupRecentRateChange struct {
 // 注意：普通用户接口不得返回 model_routing/account_count/account_groups 等内部信息。
 type AdminGroup struct {
 	Group
+	// 内部故障转移与账号过滤调度策略（仅管理端可见，不下发到普通用户分组目录）。
+	FallbackGroupID                 *int64                          `json:"fallback_group_id"`
+	FallbackGroupIDOnInvalidRequest *int64                          `json:"fallback_group_id_on_invalid_request"`
+	RequireOAuthOnly                bool                            `json:"require_oauth_only"`
+	RequirePrivacySet               bool                            `json:"require_privacy_set"`
+	ReasoningEffortMappings         []domain.ReasoningEffortMapping `json:"reasoning_effort_mappings"`
 	// ReturnRequestedModel controls response model metadata for this group.
 	ReturnRequestedModel bool `json:"return_requested_model"`
+	// SaveResponseMsgID controls persisting Claude/Anthropic response message IDs on usage logs.
+	SaveResponseMsgID bool `json:"save_response_msg_id"`
 	// 搜索上游配置仅供主管理员读取，普通分组及其嵌套 DTO 不携带。
 	// 密钥本身永不返回，只暴露是否已配置。
 	SearchProviderBaseURL   *string `json:"search_provider_base_url"`
@@ -211,6 +268,9 @@ type AdminGroup struct {
 	ForceOpenAIFast bool `json:"force_openai_fast"`
 	// FreeOpenAIFast 是管理端计费策略，用户侧分组 DTO 无需暴露。
 	FreeOpenAIFast bool `json:"free_openai_fast"`
+	// OpenAIFastMultiplier / OpenAIUltrafastMultiplier 是管理端档位倍率（叠加在分组倍率上），null=官方档位价。
+	OpenAIFastMultiplier      *float64 `json:"openai_fast_multiplier"`
+	OpenAIUltrafastMultiplier *float64 `json:"openai_ultrafast_multiplier"`
 
 	// 分组利润控制（五个 token 平台分组可启用；margin/buffer 为小数存储）。
 	// 仅管理员可见：这三个字段与同响应中的 rate_multiplier 相乘即可反推出
@@ -544,15 +604,20 @@ type ProxyAccountSummary struct {
 }
 
 type RedeemCode struct {
-	ID        int64      `json:"id"`
-	Code      string     `json:"code"`
-	Type      string     `json:"type"`
-	Value     float64    `json:"value"`
-	Status    string     `json:"status"`
-	UsedBy    *int64     `json:"used_by"`
-	UsedAt    *time.Time `json:"used_at"`
-	CreatedAt time.Time  `json:"created_at"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	ID int64 `json:"id"`
+	// Code 永远只是掩码（前 4 位 + ****）。完整卡密只在「生成」接口的当次响应里
+	// 出现一次，任何列表 / 详情 / 历史 / 导出都不会、也不得返回明文。
+	Code string `json:"code"`
+	// CodePrefix 是落库的展示前缀（前 8 位）。它不是凭据，只用于后台识别与搜索；
+	// 短于 8 位的自定义卡密没有前缀。
+	CodePrefix string     `json:"code_prefix,omitempty"`
+	Type       string     `json:"type"`
+	Value      float64    `json:"value"`
+	Status     string     `json:"status"`
+	UsedBy     *int64     `json:"used_by"`
+	UsedAt     *time.Time `json:"used_at"`
+	CreatedAt  time.Time  `json:"created_at"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 
 	GroupID      *int64 `json:"group_id"`
 	ValidityDays int    `json:"validity_days"`
@@ -565,12 +630,33 @@ type RedeemCode struct {
 	Group *Group `json:"group,omitempty"`
 }
 
+// GeneratedRedeemCode 是「生成卡密」接口的一次性响应元素。
+//
+// 它是整个系统里唯一携带完整卡密明文的 DTO：只由 Generate handler 在首次执行时
+// 构造，绝不用于列表 / 详情 / 导出 / 幂等重放（重放走 AdminRedeemCode 掩码形态）。
+type GeneratedRedeemCode struct {
+	ID           int64      `json:"id"`
+	Code         string     `json:"code"`
+	CodePrefix   string     `json:"code_prefix,omitempty"`
+	Type         string     `json:"type"`
+	Value        float64    `json:"value"`
+	Status       string     `json:"status"`
+	CreatedAt    time.Time  `json:"created_at"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+	GroupID      *int64     `json:"group_id,omitempty"`
+	ValidityDays int        `json:"validity_days"`
+}
+
 // AdminRedeemCode 是管理员接口使用的 redeem code DTO（包含 notes 等字段）。
 // 注意：普通用户接口不得返回 notes 等内部信息。
 type AdminRedeemCode struct {
 	RedeemCode
 
 	Notes string `json:"notes"`
+	// SourceRef 是合成流水行的结构化来源引用（当前只有链上充值扣回：
+	// crypto_deposit:<deposit_id>:<chain>:<tx_hash>:<log_index>）。
+	// 它是审计/对账指针，不是凭据；真实卡密行不带。
+	SourceRef string `json:"source_ref,omitempty"`
 }
 
 type NullableTimeField struct {
@@ -626,19 +712,27 @@ type BatchUpdateRedeemCodesRequest struct {
 	Fields BatchUpdateRedeemCodeFields `json:"fields" binding:"required"`
 }
 
-// UsageLog 是普通用户接口使用的 usage log DTO（不包含管理员字段）。
+// UsageLog 是普通用户接口使用的 usage log DTO（不包含管理员字段与上游账号 ID）。
 type UsageLog struct {
 	ID        int64  `json:"id"`
 	UserID    int64  `json:"user_id"`
 	APIKeyID  int64  `json:"api_key_id"`
-	AccountID int64  `json:"account_id"`
 	RequestID string `json:"request_id"`
-	Model     string `json:"model"`
+	// ResponseRequestID is the final X-Request-Id response header returned to the client.
+	ResponseRequestID *string `json:"response_request_id,omitempty"`
+	// ClientRequestID is the X-Client-Request-Id response header returned to the client.
+	ClientRequestID *string `json:"client_request_id,omitempty"`
+	// ResponseMsgID is the Claude/Anthropic message id (e.g. msg_...) when enabled on the group.
+	ResponseMsgID *string `json:"response_msg_id,omitempty"`
+	Model         string  `json:"model"`
 	// Associated semantic error code, not wire HTTP status or proof of delivery.
 	// Only status is exposed; raw provider errors remain in Ops.
 	FailureStatusCode *int `json:"failure_status_code,omitempty"`
 	// ServiceTier records the OpenAI service tier used for billing, e.g. "priority" / "flex".
 	ServiceTier *string `json:"service_tier,omitempty"`
+	// ServiceTierMultiplier is the multiplier applied to the customer charge of a
+	// Fast/UltraFast request on top of the group rate (null when not recorded).
+	ServiceTierMultiplier *float64 `json:"service_tier_multiplier,omitempty"`
 	// ReasoningEffort is the client-requested effort (mapping-hidden, like Model).
 	// OpenAI: "low"/"medium"/"high"/"xhigh"; Claude: "low"/"medium"/"high"/"max".
 	// Historical rows without requested_reasoning_effort fall back to the stored effective value.
@@ -754,9 +848,12 @@ type UsageSubscriptionSummary struct {
 	Status  string `json:"status"`
 }
 
-// AdminUsageLog 是管理员接口使用的 usage log DTO（包含管理员字段）。
+// AdminUsageLog 是管理员接口使用的 usage log DTO（包含管理员字段与上游账号 ID）。
 type AdminUsageLog struct {
 	UsageLog
+
+	// AccountID 上游调度账号 ID（仅管理员/观察者可见，普通用户接口不暴露号池结构）。
+	AccountID int64 `json:"account_id"`
 
 	// UpstreamModel is the actual model sent to the upstream provider after mapping.
 	// Omitted when no mapping was applied (requested model was used as-is).
@@ -791,16 +888,28 @@ type AdminUsageLog struct {
 }
 
 type UsageCleanupFilters struct {
-	StartTime   time.Time `json:"start_time"`
-	EndTime     time.Time `json:"end_time"`
-	UserID      *int64    `json:"user_id,omitempty"`
-	APIKeyID    *int64    `json:"api_key_id,omitempty"`
-	AccountID   *int64    `json:"account_id,omitempty"`
-	GroupID     *int64    `json:"group_id,omitempty"`
-	Model       *string   `json:"model,omitempty"`
-	RequestType *string   `json:"request_type,omitempty"`
-	Stream      *bool     `json:"stream,omitempty"`
-	BillingType *int8     `json:"billing_type,omitempty"`
+	StartTime             time.Time `json:"start_time"`
+	EndTime               time.Time `json:"end_time"`
+	UserID                *int64    `json:"user_id,omitempty"`
+	APIKeyID              *int64    `json:"api_key_id,omitempty"`
+	AccountID             *int64    `json:"account_id,omitempty"`
+	GroupID               *int64    `json:"group_id,omitempty"`
+	Model                 *string   `json:"model,omitempty"`
+	RequestID             *string   `json:"request_id,omitempty"`
+	RequestType           *string   `json:"request_type,omitempty"`
+	Stream                *bool     `json:"stream,omitempty"`
+	NativeCompactionV2    *bool     `json:"native_compaction_v2,omitempty"`
+	BillingType           *int8     `json:"billing_type,omitempty"`
+	BillingMode           *string   `json:"billing_mode,omitempty"`
+	UpstreamModelMismatch *bool     `json:"upstream_model_mismatch,omitempty"`
+}
+
+type UsageCleanupPreview struct {
+	MatchedRows  int64     `json:"matched_rows"`
+	Truncated    bool      `json:"truncated"`
+	MaxRangeDays int       `json:"max_range_days"`
+	StartTime    time.Time `json:"start_time"`
+	EndTime      time.Time `json:"end_time"`
 }
 
 type UsageCleanupTask struct {
@@ -842,6 +951,7 @@ type UserSubscription struct {
 	Status    string    `json:"status"`
 
 	DailyWindowStart   *time.Time `json:"daily_window_start"`
+	NextDailyResetAt   *time.Time `json:"next_daily_reset_at,omitempty"`
 	WeeklyWindowStart  *time.Time `json:"weekly_window_start"`
 	MonthlyWindowStart *time.Time `json:"monthly_window_start"`
 

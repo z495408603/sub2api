@@ -103,6 +103,7 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetIsExclusive(groupIn.IsExclusive).
 		SetStatus(groupIn.Status).
 		SetSubscriptionType(groupIn.SubscriptionType).
+		SetDailyResetMode(service.NormalizeDailyResetMode(groupIn.DailyResetMode)).
 		SetNillableDailyLimitUsd(groupIn.DailyLimitUSD).
 		SetNillableWeeklyLimitUsd(groupIn.WeeklyLimitUSD).
 		SetNillableMonthlyLimitUsd(groupIn.MonthlyLimitUSD).
@@ -122,7 +123,11 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetNillableVideoPrice1080p(groupIn.VideoPrice1080P).
 		SetVideoModelPrices(service.NormalizeVideoModelPrices(groupIn.VideoModelPrices)).
 		SetNillableWebSearchPricePerCall(groupIn.WebSearchPricePerCall).
+		SetToolRateIndependent(groupIn.ToolRateIndependent).
+		SetToolRateMultiplier(groupIn.ToolRateMultiplier).
 		SetNillableSearchPricePer1k(groupIn.SearchPricePer1k).
+		SetNillableFetchPricePer1k(groupIn.FetchPricePer1k).
+		SetNillableOcrPricePer1kPages(groupIn.OCRPricePer1kPages).
 		SetNillableSearchProviderBaseURL(groupIn.SearchProviderBaseURL).
 		SetNillableSearchProviderAPIKey(groupIn.SearchProviderAPIKey).
 		SetNillableGrokModerationRefusalPrice(groupIn.GrokModerationRefusalPrice).
@@ -140,9 +145,12 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetAllowMessagesDispatch(groupIn.AllowMessagesDispatch).
 		SetCrossProtocolConversionEnabled(groupIn.CrossProtocolConversionEnabled).
 		SetReturnRequestedModel(groupIn.ReturnRequestedModel).
+		SetSaveResponseMsgID(groupIn.SaveResponseMsgID).
 		SetAllowLive(groupIn.AllowLive).
 		SetForceOpenaiFast(groupIn.ForceOpenAIFast).
 		SetFreeOpenaiFast(groupIn.FreeOpenAIFast).
+		SetNillableOpenaiFastMultiplier(groupIn.OpenAIFastMultiplier).
+		SetNillableOpenaiUltrafastMultiplier(groupIn.OpenAIUltrafastMultiplier).
 		SetRequireOauthOnly(groupIn.RequireOAuthOnly).
 		SetRequirePrivacySet(groupIn.RequirePrivacySet).
 		SetDefaultMappedModel(groupIn.DefaultMappedModel).
@@ -296,6 +304,7 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetIsExclusive(groupIn.IsExclusive).
 		SetStatus(groupIn.Status).
 		SetSubscriptionType(groupIn.SubscriptionType).
+		SetDailyResetMode(service.NormalizeDailyResetMode(groupIn.DailyResetMode)).
 		SetNillableDailyLimitUsd(groupIn.DailyLimitUSD).
 		SetNillableWeeklyLimitUsd(groupIn.WeeklyLimitUSD).
 		SetNillableMonthlyLimitUsd(groupIn.MonthlyLimitUSD).
@@ -314,6 +323,8 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetNillableVideoPrice720p(groupIn.VideoPrice720P).
 		SetNillableVideoPrice1080p(groupIn.VideoPrice1080P).
 		SetVideoModelPrices(service.NormalizeVideoModelPrices(groupIn.VideoModelPrices)).
+		SetToolRateIndependent(groupIn.ToolRateIndependent).
+		SetToolRateMultiplier(groupIn.ToolRateMultiplier).
 		SetLongContextPricingEnabled(groupIn.LongContextPricingEnabled).
 		SetModelPricing(modelPricing).
 		SetDefaultValidityDays(groupIn.DefaultValidityDays).
@@ -323,6 +334,7 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetAllowMessagesDispatch(groupIn.AllowMessagesDispatch).
 		SetCrossProtocolConversionEnabled(groupIn.CrossProtocolConversionEnabled).
 		SetReturnRequestedModel(groupIn.ReturnRequestedModel).
+		SetSaveResponseMsgID(groupIn.SaveResponseMsgID).
 		SetAllowLive(groupIn.AllowLive).
 		SetForceOpenaiFast(groupIn.ForceOpenAIFast).
 		SetFreeOpenaiFast(groupIn.FreeOpenAIFast).
@@ -345,6 +357,16 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetProfitSafetyBuffer(groupIn.ProfitSafetyBuffer)
 
 	// 显式处理可空字段：nil 需要 clear，非 nil 需要 set。
+	if groupIn.OpenAIFastMultiplier != nil {
+		builder = builder.SetOpenaiFastMultiplier(*groupIn.OpenAIFastMultiplier)
+	} else {
+		builder = builder.ClearOpenaiFastMultiplier()
+	}
+	if groupIn.OpenAIUltrafastMultiplier != nil {
+		builder = builder.SetOpenaiUltrafastMultiplier(*groupIn.OpenAIUltrafastMultiplier)
+	} else {
+		builder = builder.ClearOpenaiUltrafastMultiplier()
+	}
 	if groupIn.DailyLimitUSD != nil {
 		builder = builder.SetDailyLimitUsd(*groupIn.DailyLimitUSD)
 	} else {
@@ -399,6 +421,16 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		builder = builder.SetSearchPricePer1k(*groupIn.SearchPricePer1k)
 	} else {
 		builder = builder.ClearSearchPricePer1k()
+	}
+	if groupIn.FetchPricePer1k != nil {
+		builder = builder.SetFetchPricePer1k(*groupIn.FetchPricePer1k)
+	} else {
+		builder = builder.ClearFetchPricePer1k()
+	}
+	if groupIn.OCRPricePer1kPages != nil {
+		builder = builder.SetOcrPricePer1kPages(*groupIn.OCRPricePer1kPages)
+	} else {
+		builder = builder.ClearOcrPricePer1kPages()
 	}
 	if groupIn.GrokModerationRefusalPrice != nil {
 		builder = builder.SetGrokModerationRefusalPrice(*groupIn.GrokModerationRefusalPrice)

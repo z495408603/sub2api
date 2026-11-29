@@ -55,6 +55,13 @@ const (
 	// expensive. Kedaya's default view is 90m; historical cards can wait.
 	channelMonitorV2BusyOverlap    = 8 * time.Second
 	channelMonitorV2BackfillMinGap = 15 * time.Minute
+
+	// 稳态保留期清理的节奏。历史回填走完以后，RecomputeLiveRange 不清理、RecomputeRange 也不再被调用，
+	// 1m 事实表和汇总表会一直涨过保留期（生产上 1m 事实最老的行是 11 天前、保留 7 天，
+	// error_metrics_1m 跨度 23 天，汇总表跨度 104 天、保留 90 天）。由持有 leader 锁的那一轮 tick
+	// 在实时窗口刷新之后调用有界的 PruneRetention，最多每 30 分钟一次；单次调用的批数、时长和
+	// 语句超时上限在仓储里，没删完的下个周期接着删，积压是慢慢清掉的，不会一次写爆 WAL/IO。
+	channelMonitorV2PruneInterval = 30 * time.Minute
 )
 
 // channelMonitorRuntimeSubscriber is the optional settings hook that lets the
@@ -68,6 +75,7 @@ type ChannelMonitorV2Aggregator struct {
 	db         *sql.DB
 	lockCache  LeaderLockCache
 	settings   channelMonitorRuntimeReader
+	groupWatch GroupMonitorWatchEvaluator
 	instanceID string
 	stopCh     chan struct{}
 	// kickCh wakes the loop early after a settings change (buffered 1).
@@ -87,6 +95,9 @@ type ChannelMonitorV2Aggregator struct {
 	// lastBackfillAt is the last time this process attempted a historical chunk.
 	// Live 90m ticks do not update it.
 	lastBackfillAt time.Time
+	// lastPruneAt is the last time this process attempted a steady-state
+	// retention prune (success or failure); see channelMonitorV2PruneInterval.
+	lastPruneAt time.Time
 	// nextWaitFloor is applied after runOnce when failures require backoff.
 	nextWaitFloor time.Duration
 	// cursorLoaded is true after the first successful watermark read (or init).
@@ -120,6 +131,17 @@ func (s *ChannelMonitorV2Aggregator) SetLeaderLock(lockCache LeaderLockCache, db
 	if db != nil {
 		s.db = db
 	}
+}
+
+// SetGroupWatchEvaluator injects the optional group-watch evaluator that checks
+// black/green visual transitions for subscribed groups under the same leader lock.
+func (s *ChannelMonitorV2Aggregator) SetGroupWatchEvaluator(e GroupMonitorWatchEvaluator) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.groupWatch = e
+	s.mu.Unlock()
 }
 
 func (s *ChannelMonitorV2Aggregator) Start() {
@@ -285,9 +307,22 @@ func (s *ChannelMonitorV2Aggregator) runOnce() {
 	// 运维想把 data_through 往回拨来回填历史空洞时，**必须重启进程才生效**。而生产
 	// 要求 24h 不停机、只接受滚动上线，重启是被严格限制的操作——不该为了补数据而重启。
 	// 一次单行读的开销相对每分钟一次聚合可以忽略。
-	if wm, wmErr := s.repo.GetAggregationWatermark(ctx); wmErr == nil && wm != nil && !wm.DataThrough.IsZero() {
+	if wm, wmErr := s.repo.GetAggregationWatermark(ctx); wmErr == nil && wm != nil {
 		s.mu.Lock()
-		s.liveThrough = wm.DataThrough.UTC().Truncate(time.Minute)
+		if !wm.DataThrough.IsZero() {
+			s.liveThrough = wm.DataThrough.UTC().Truncate(time.Minute)
+		}
+		// 历史回填游标同理：另一个实例可能已经把历史走到了更早的位置，走完以后稳态清理会删掉
+		// 那些区间的 1m 行（清理读的就是库里的游标）。本进程的内存游标只在启动时读过一次，
+		// 不跟上就会对已被清理的区间重新 RecomputeRange，把 12h / 1d 汇总重建成残缺值，
+		// 整天对齐的回放还会删掉已有的 1d 行（审计 AUD-7）。回填只会往更早走（库里用 LEAST 推进），
+		// 所以只采纳「更早」的库游标；库游标为空（被运维清空）或更晚时保持内存游标不变，
+		// 不凭空放行任何回放。
+		if !wm.BackfillCursor.IsZero() && !s.backfillAt.IsZero() {
+			if dbCursor := wm.BackfillCursor.UTC().Truncate(time.Minute); dbCursor.Before(s.backfillAt) {
+				s.backfillAt = dbCursor
+			}
+		}
 		s.mu.Unlock()
 	}
 
@@ -328,12 +363,21 @@ func (s *ChannelMonitorV2Aggregator) runOnce() {
 		logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] overlap aggregation failed: %v", err)
 		return
 	}
+	// 实时窗口本身花了多久：历史回填和保留期清理都据此判断数据库是否忙，
+	// 要在清理开始之前取，别把清理自己的耗时算进回填的门槛。
+	liveElapsed := time.Since(startedLive)
 	s.mu.Lock()
 	// 成功后推进内存水位，下一次 tick 只需覆盖 now-RecentOverlap。
 	s.liveThrough = now
 	lastBackfill := s.lastBackfillAt
+	groupWatch := s.groupWatch
 	s.mu.Unlock()
-	if !channelMonitorV2AllowBackfill(time.Since(startedLive), lastBackfill, now) {
+	if groupWatch != nil {
+		groupWatch.EvaluateMonitorTransitions(ctx, now)
+	}
+	// 与实时窗口刷新在同一个 goroutine、同一把 leader 锁之内顺序执行，不会与它并发。
+	s.maybePruneRetention(ctx, now, liveElapsed)
+	if !channelMonitorV2AllowBackfill(liveElapsed, lastBackfill, now) {
 		if lastBackfill.IsZero() {
 			s.mu.Lock()
 			if s.lastBackfillAt.IsZero() {
@@ -386,6 +430,38 @@ func (s *ChannelMonitorV2Aggregator) runOnce() {
 		return
 	}
 	s.recordBackfillSuccess(start, time.Since(started), now)
+}
+
+// maybePruneRetention 在稳态下清掉超过保留期的行，最多每 channelMonitorV2PruneInterval 一次。
+// 历史回填还没走完时由仓储自己跳过（回填要拿旧的 1m 行重建日汇总）。
+// 失败只记日志、不影响聚合：失败也算一次尝试，下个周期再来。
+func (s *ChannelMonitorV2Aggregator) maybePruneRetention(ctx context.Context, now time.Time, liveElapsed time.Duration) {
+	// 实时窗口这一轮已经很慢（数据库忙）：和历史回填一样让路，不记时间戳，下一轮再看。
+	if liveElapsed > channelMonitorV2BusyOverlap {
+		return
+	}
+	s.mu.Lock()
+	if !s.lastPruneAt.IsZero() && now.Sub(s.lastPruneAt) < channelMonitorV2PruneInterval {
+		s.mu.Unlock()
+		return
+	}
+	s.lastPruneAt = now
+	s.mu.Unlock()
+
+	res, err := s.repo.PruneRetention(ctx, now)
+	if err != nil {
+		logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] retention prune failed (deleted=%d batches=%d): %v", res.Deleted, res.Batches, err)
+		return
+	}
+	if res.Deleted > 0 || res.Backlog {
+		logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] retention prune: deleted=%d batches=%d backlog_left=%t", res.Deleted, res.Batches, res.Backlog)
+	}
+	s.mu.Lock()
+	groupWatch := s.groupWatch
+	s.mu.Unlock()
+	if groupWatch != nil {
+		groupWatch.PruneOldNotifications(ctx, now)
+	}
 }
 
 // channelMonitorV2MaxChunkForDepth returns the hard ceiling for a historical

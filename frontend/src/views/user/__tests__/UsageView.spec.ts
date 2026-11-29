@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 
 import UsageView from '../UsageView.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
@@ -39,6 +39,8 @@ const messages: Record<string, string> = {
   'admin.dashboard.day': 'Day',
   'admin.dashboard.hour': 'Hour',
   'admin.users.columnSettings': 'Columns',
+  'admin.usage.requestId': 'Request ID',
+  'admin.usage.responseMsgId': 'Message ID',
   'admin.usage.group': 'Group',
   'admin.usage.billingType': 'Billing type',
   'admin.usage.billingMode': 'Billing mode',
@@ -69,6 +71,8 @@ const messages: Record<string, string> = {
   'usage.exporting': 'Exporting',
   'usage.exportCsv': 'Export CSV',
   'usage.failedToLoad': 'Failed to load',
+  'usage.statsBusy': 'Statistics are busy, retrying shortly',
+  'usage.statsBusyGaveUp': 'Statistics are still busy, showing the previous data',
   'usage.noDataToExport': 'No data',
   'usage.preparingExport': 'Preparing export',
   'usage.exportSuccess': 'Export success',
@@ -112,9 +116,11 @@ vi.mock('vue-i18n', async () => {
 
 const simpleStub = { template: '<div><slot /></div>' }
 const chartStub = { template: '<div />' }
+const statsCardsStub = { props: ['stats', 'loading'], template: '<div data-testid="stats-cards" />' }
+const endpointChartStub = { props: ['endpointStats', 'loading'], template: '<div data-testid="endpoint-chart" />' }
 const usageTableStub = {
   props: ['data', 'columns', 'showAccountBilling', 'showUpstreamEndpoint'],
-  emits: ['sort', 'ipGeoBatchFailed'],
+  emits: ['sort', 'ipGeoBatchFailed', 'requestIdClick'],
   template: '<div />',
 }
 
@@ -159,12 +165,12 @@ function mountUsageView() {
         Select: true,
         DateRangePicker: true,
         Icon: true,
-        UsageStatsCards: chartStub,
+        UsageStatsCards: statsCardsStub,
         UsageTable: usageTableStub,
         UserErrorRequestsTable: chartStub,
         ModelDistributionChart: chartStub,
         GroupDistributionChart: chartStub,
-        EndpointDistributionChart: chartStub,
+        EndpointDistributionChart: endpointChartStub,
         TokenUsageTrend: chartStub,
       },
     },
@@ -285,6 +291,84 @@ describe('user UsageView', () => {
     expect(list).toHaveBeenCalledTimes(1)
     expect(list).toHaveBeenCalledWith(1, 100)
     expect(getAvailable).toHaveBeenCalled()
+  })
+
+  it('asks for the totals and the endpoint breakdown separately, so the cards do not wait for the slow half', async () => {
+    mountUsageView()
+    await flushPromises()
+
+    const scopes = getStats.mock.calls.map(([params]) => (params as { scope?: string }).scope).sort()
+    expect(scopes).toEqual(['endpoints', 'summary'])
+    // Both carry the same filters.
+    const [first, second] = getStats.mock.calls.map(([params]) => params as Record<string, unknown>)
+    expect({ ...first, scope: undefined }).toEqual({ ...second, scope: undefined })
+  })
+
+  it('shows the totals as soon as they arrive, while the endpoint chart is still loading', async () => {
+    let finishEndpoints: (value: unknown) => void = () => {}
+    getStats.mockImplementation((params: { scope?: string }) => params.scope === 'endpoints'
+      ? new Promise((resolve) => { finishEndpoints = resolve })
+      : Promise.resolve({ total_requests: 7, total_tokens: 70, total_cost: 1, total_actual_cost: 1, average_duration_ms: 5 }))
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    const cards = wrapper.getComponent('[data-testid="stats-cards"]')
+    const chart = wrapper.getComponent('[data-testid="endpoint-chart"]')
+    expect(cards.props('loading')).toBe(false)
+    expect(cards.props('stats')).toMatchObject({ total_requests: 7 })
+    expect(chart.props('loading')).toBe(true)
+
+    finishEndpoints({ endpoints: [{ endpoint: '/v1/messages', requests: 7, total_tokens: 70, cost: 1, actual_cost: 1 }] })
+    await flushPromises()
+
+    expect(chart.props('loading')).toBe(false)
+    expect(chart.props('endpointStats')).toEqual([expect.objectContaining({ endpoint: '/v1/messages' })])
+    expect(cards.props('stats')).toMatchObject({ total_requests: 7 })
+    wrapper.unmount()
+  })
+
+  it('marks the cards as loading until the totals arrive, and ignores a slower answer for older filters', async () => {
+    const pending: Array<(value: unknown) => void> = []
+    getStats.mockImplementation((params: { scope?: string }) => params.scope === 'summary'
+      ? new Promise((resolve) => { pending.push(resolve) })
+      : Promise.resolve({ endpoints: [] }))
+    const wrapper = mountUsageView()
+    await flushPromises()
+    const cards = wrapper.getComponent('[data-testid="stats-cards"]')
+    expect(cards.props('loading')).toBe(true)
+    expect(cards.props('stats')).toBeNull()
+    // The endpoint chart does not wait for the totals either.
+    expect(wrapper.getComponent('[data-testid="endpoint-chart"]').props('loading')).toBe(false)
+
+    ;(wrapper.vm as any).applyFilters()
+    await flushPromises()
+    expect(pending).toHaveLength(2)
+
+    pending[1]({ total_requests: 2 }) // the newer request answers first
+    await flushPromises()
+    expect(cards.props('loading')).toBe(false)
+    expect(cards.props('stats')).toMatchObject({ total_requests: 2 })
+
+    pending[0]({ total_requests: 1 }) // the older one arrives late and must not win
+    await flushPromises()
+    expect(cards.props('stats')).toMatchObject({ total_requests: 2 })
+    expect(cards.props('loading')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('stops showing the loading placeholders when the totals request fails', async () => {
+    getStats.mockImplementation((params: { scope?: string }) => params.scope === 'summary'
+      ? Promise.reject(new Error('boom'))
+      : Promise.resolve({ endpoints: [] }))
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    const cards = wrapper.getComponent('[data-testid="stats-cards"]')
+    expect(cards.props('loading')).toBe(false)
+    expect(error).toHaveBeenCalledWith('Failed to load usage summary:', expect.any(Error))
+    error.mockRestore()
+    wrapper.unmount()
   })
 
   it('includes API keys after the first page in both record filters and queries by the selected key', async () => {
@@ -447,13 +531,13 @@ describe('user UsageView', () => {
       sort_by: 'created_at',
       sort_order: 'desc',
       native_compaction_v2: true,
-    }))
+    }), expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect(clickSpy).toHaveBeenCalled()
     expect(showSuccess).toHaveBeenCalled()
     expect(csvContent.startsWith('\uFEFF')).toBe(true)
     expect(csvContent.slice(1)).toBe([
-      'Time,API Key Name,Model,Reasoning Effort,Inbound Endpoint,IP Address,Type,Billing Mode,Input Tokens,Output Tokens,Cache Read Tokens,Cache Creation Tokens,Rate Multiplier,Billed Cost,Original Cost,First Token (ms),Duration (ms)',
-      '2026-03-08T00:00:00Z,demo-key,gpt-5.4,"\'-",,203.0.113.10,Sync,Token,4057,101,278272,4,1,0.09288300,0.09288300,12,345',
+      'Time,API Key Name,Model,Reasoning Effort,Inbound Endpoint,IP Address,Type,Billing Mode,Input Tokens,Output Tokens,Cache Read Tokens,Cache Creation Tokens,Rate Multiplier,Billed Cost,Original Cost,First Token (ms),Duration (ms),X-Request-Id,X-Client-Request-Id,Message ID',
+      '2026-03-08T00:00:00Z,demo-key,gpt-5.4,"\'-",,203.0.113.10,Sync,Token,4057,101,278272,4,1,0.09288300,0.09288300,12,345,,,',
     ].join('\n'))
     expect(csvContent).toContain('IP Address')
     expect(csvContent).toContain('203.0.113.10')
@@ -485,9 +569,18 @@ describe('user UsageView', () => {
     let resolveFirstPage!: (value: typeof pageResponse) => void
     const firstPage = new Promise<typeof pageResponse>((resolve) => { resolveFirstPage = resolve })
     query.mockClear()
+    let exportSignal: AbortSignal | undefined
     query.mockImplementation((params, options) => {
-      if (!options && params.page === 1) return firstPage
-      if (!options && params.page === 3) return Promise.resolve({ ...pageResponse, items: [{ ...usageLog, id: 101 }] })
+      if (params.page === 1 && params.page_size === 100) {
+        exportSignal = options?.signal
+        return firstPage
+      }
+      if (exportSignal && options?.signal === exportSignal && params.page === 2) {
+        return Promise.resolve({ ...pageResponse, page: 2, items: Array.from({ length: 50 }, (_, id) => ({ ...usageLog, id: id + 51 })) })
+      }
+      if (exportSignal && options?.signal === exportSignal && params.page === 3) {
+        return Promise.resolve({ ...pageResponse, page: 3, items: [{ ...usageLog, id: 101 }] })
+      }
       return Promise.resolve(pageResponse)
     })
     const originalCreateObjectURL = window.URL.createObjectURL
@@ -523,11 +616,12 @@ describe('user UsageView', () => {
       resolveFirstPage(pageResponse)
       await flushPromises()
 
-      const exportCalls = query.mock.calls.filter((call) => call.length === 1)
+      expect(exportSignal).toBeInstanceOf(AbortSignal)
+      const exportCalls = query.mock.calls.filter(([, options]) => options?.signal === exportSignal).map(([params]) => params)
       expect.soft(exportCalls).toEqual([
-        [initialParams],
-        [{ ...initialParams, page: 2, page_size: 50 }],
-        [{ ...initialParams, page: 3, page_size: 50 }],
+        initialParams,
+        { ...initialParams, page: 2, page_size: 50 },
+        { ...initialParams, page: 3, page_size: 50 },
       ])
       expect.soft(filename).toBe('usage_2026-03-01_to_2026-03-08.csv')
       expect(showSuccess).toHaveBeenCalledWith('Export success')
@@ -591,6 +685,198 @@ describe('user UsageView', () => {
     window.URL.revokeObjectURL = originalRevokeObjectURL
     vi.unstubAllGlobals()
     clickSpy.mockRestore()
+  })
+
+  describe('when the backend turns an aggregate away (429 USAGE_STATS_BUSY)', () => {
+    // What the API client rejects with for that answer: the Retry-After header is already read into retryAfter.
+    const busy = (retryAfter = '2') => ({
+      status: 429, code: 429, reason: 'USAGE_STATS_BUSY', retryAfter, message: 'Usage statistics are busy',
+    })
+    const trendPoint = (date: string) => ({
+      date, requests: 1, input_tokens: 1, output_tokens: 1, cache_creation_tokens: 0, cache_read_tokens: 0,
+      total_tokens: 2, cost: 0.1, actual_cost: 0.1,
+    })
+    const groupRow = { group_id: 1, group_name: 'default', requests: 1, total_tokens: 2, cost: 0.1, actual_cost: 0.1 }
+    const hint = (wrapper: ReturnType<typeof mountUsageView>) => wrapper.find('[data-testid="usage-stats-busy"]')
+
+    // The first load runs on real timers (flushPromises needs them); the busy answer arrives after fake timers
+    // are installed, so Retry-After can be stepped through exactly.
+    async function mountLoaded() {
+      getDashboardSnapshotV2.mockResolvedValue({ trend: [trendPoint('2026-03-08')], groups: [groupRow] })
+      const wrapper = mountUsageView()
+      await flushPromises()
+      const vm = wrapper.vm as any
+      expect(vm.trendData).toHaveLength(1)
+      expect(vm.groupStats).toHaveLength(1)
+      vi.useFakeTimers()
+      getDashboardSnapshotV2.mockClear()
+      return { wrapper, vm }
+    }
+    async function settle() {
+      await vi.advanceTimersByTimeAsync(0)
+      await nextTick()
+    }
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('keeps the charts on screen, shows a hint, and retries once after Retry-After', async () => {
+      const { wrapper, vm } = await mountLoaded()
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+      getDashboardSnapshotV2.mockRejectedValueOnce(busy('2'))
+
+      vm.refreshData()
+      await settle()
+
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
+      expect(vm.trendData).toHaveLength(1)
+      expect(vm.groupStats).toHaveLength(1)
+      expect(hint(wrapper).text()).toBe('Statistics are busy, retrying shortly')
+      expect(consoleError).not.toHaveBeenCalled()
+      expect(showError).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(1999)
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
+
+      getDashboardSnapshotV2.mockResolvedValueOnce({ trend: [trendPoint('2026-03-09'), trendPoint('2026-03-10')], groups: [] })
+      await vi.advanceTimersByTimeAsync(1)
+      await nextTick()
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(2)
+      expect(vm.trendData).toHaveLength(2)
+      expect(hint(wrapper).exists()).toBe(false)
+      consoleError.mockRestore()
+      wrapper.unmount()
+    })
+
+    it('retries only once: a second busy answer only changes the hint', async () => {
+      const { wrapper, vm } = await mountLoaded()
+      getDashboardSnapshotV2.mockRejectedValue(busy('1'))
+
+      vm.refreshData()
+      await settle()
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(1000)
+      await nextTick()
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(2)
+      expect(hint(wrapper).text()).toBe('Statistics are still busy, showing the previous data')
+
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(2)
+      expect(vm.trendData).toHaveLength(1)
+      expect(vm.groupStats).toHaveLength(1)
+      wrapper.unmount()
+    })
+
+    it('waits as long as Retry-After says', async () => {
+      const { wrapper, vm } = await mountLoaded()
+      getDashboardSnapshotV2.mockRejectedValueOnce(busy('5'))
+
+      vm.refreshData()
+      await settle()
+      await vi.advanceTimersByTimeAsync(4999)
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(2)
+      wrapper.unmount()
+    })
+
+    it('retries every busy part of the page together, once, and keeps what each one already shows', async () => {
+      const { wrapper, vm } = await mountLoaded()
+      const statsBefore = vm.usageStats
+      expect(statsBefore).not.toBeNull()
+      const endpointStats = [{ endpoint: '/v1/messages', requests: 1, total_tokens: 2, cost: 0.1, actual_cost: 0.1 }]
+      getStats.mockClear()
+      getDashboardModels.mockClear()
+      query.mockClear()
+      getStats.mockRejectedValueOnce(busy('2')).mockRejectedValueOnce(busy('2'))
+      getDashboardModels.mockRejectedValueOnce(busy('2'))
+      query.mockRejectedValueOnce(busy('2'))
+      getDashboardSnapshotV2.mockRejectedValueOnce(busy('2'))
+
+      vm.refreshData()
+      await settle()
+      // Five answers turned away, one hint.
+      expect(wrapper.findAll('[data-testid="usage-stats-busy"]')).toHaveLength(1)
+      expect(vm.usageStats).toEqual(statsBefore)
+      expect(vm.requestedModelStats).toHaveLength(1)
+      expect(vm.usageLogs).toHaveLength(1)
+      expect(showError).not.toHaveBeenCalled()
+
+      getStats.mockResolvedValue({ total_requests: 9, endpoints: endpointStats })
+      await vi.advanceTimersByTimeAsync(2000)
+      await nextTick()
+      // One automatic retry of each part (summary + endpoints, models, records, charts), not a loop.
+      expect(getStats).toHaveBeenCalledTimes(4)
+      expect(getDashboardModels).toHaveBeenCalledTimes(2)
+      expect(query).toHaveBeenCalledTimes(2)
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(2)
+      expect(vm.usageStats).toMatchObject({ total_requests: 9 })
+      expect(hint(wrapper).exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(getStats).toHaveBeenCalledTimes(4)
+      wrapper.unmount()
+    })
+
+    it('does not show the load-failed toast when the record list is turned away, and retries it once', async () => {
+      const { wrapper, vm } = await mountLoaded()
+      const rows = vm.usageLogs
+      query.mockClear()
+      query.mockRejectedValueOnce(busy('2'))
+
+      vm.refreshData()
+      await settle()
+      expect(showError).not.toHaveBeenCalled()
+      expect(vm.usageLogs).toEqual(rows)
+      expect(vm.loading).toBe(false)
+      expect(hint(wrapper).exists()).toBe(true)
+
+      query.mockResolvedValueOnce({ items: [usageLog, { ...usageLog, id: 2 }], total: 2, pages: 1 })
+      await vi.advanceTimersByTimeAsync(2000)
+      await nextTick()
+      expect(query).toHaveBeenCalledTimes(2)
+      expect(vm.usageLogs).toHaveLength(2)
+      expect(vm.pagination.total).toBe(2)
+      wrapper.unmount()
+    })
+
+    it('a refresh the user starts cancels the pending automatic retry', async () => {
+      const { wrapper, vm } = await mountLoaded()
+      getDashboardSnapshotV2.mockRejectedValueOnce(busy('2'))
+      vm.refreshData()
+      await settle()
+      expect(hint(wrapper).exists()).toBe(true)
+
+      await vi.advanceTimersByTimeAsync(500)
+      vm.refreshData() // answered normally this time
+      await settle()
+      expect(hint(wrapper).exists()).toBe(false)
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(2)
+
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(2)
+      wrapper.unmount()
+    })
+
+    it('leaves every other failure as it was: charts cleared, error logged, no hint, no retry', async () => {
+      const { wrapper, vm } = await mountLoaded()
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+      // The per-user panel limit is also a 429 but a different answer: it is not this page's busy state.
+      getDashboardSnapshotV2.mockRejectedValueOnce({ status: 429, code: 429, reason: 'RATE_LIMITED', retryAfter: '30' })
+
+      vm.refreshData()
+      await settle()
+      expect(vm.trendData).toEqual([])
+      expect(vm.groupStats).toEqual([])
+      expect(consoleError).toHaveBeenCalledWith('Failed to load chart data:', expect.objectContaining({ reason: 'RATE_LIMITED' }))
+      expect(hint(wrapper).exists()).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
+      consoleError.mockRestore()
+      wrapper.unmount()
+    })
   })
 })
 
@@ -666,5 +952,76 @@ describe('user UsageView refresh window', () => {
     expect(after.end_date).toBe(initial.end_date)
     expect(query).toHaveBeenCalledTimes(1)
     wrapper.unmount()
+  })
+
+  it('exposes request_id and response_msg_id columns and filters on requestIdClick', async () => {
+    const wrapper = mountWithSlider(sliderDateRangeStub(null))
+    await flushPromises()
+    const vm = wrapper.vm as any
+    const visibleKeys = vm.visibleColumns.map((col: { key: string }) => col.key)
+    expect(visibleKeys).toEqual(expect.arrayContaining(['request_id', 'response_msg_id']))
+
+    query.mockClear()
+    getStats.mockClear()
+    getDashboardModels.mockClear()
+    getDashboardSnapshotV2.mockClear()
+    vm.handleRequestIdClick('msg_011ChSwsWaLgTDX3Ay9jabZw')
+    await flushPromises()
+    expect(query).toHaveBeenLastCalledWith(
+      expect.objectContaining({ page: 1, request_id: '=msg_011ChSwsWaLgTDX3Ay9jabZw' }),
+      expect.anything(),
+    )
+    expect(getStats).not.toHaveBeenCalled()
+    expect(getDashboardModels).not.toHaveBeenCalled()
+    expect(getDashboardSnapshotV2).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('clamps the teleported column dropdown to available viewport height, flips origin-bottom, and tracks scroll', async () => {
+    const originalInnerWidth = window.innerWidth
+    const originalInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 667 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 375 })
+
+    const wrapper = mountWithSlider(sliderDateRangeStub(null))
+    await flushPromises()
+
+    const triggerBtn = wrapper.get('[data-testid="usage-column-settings"]')
+    const triggerWrap = triggerBtn.element.parentElement!
+    let topPos = 315
+    vi.spyOn(triggerWrap, 'getBoundingClientRect').mockImplementation(() => ({
+      x: 580,
+      y: topPos,
+      top: topPos,
+      bottom: topPos + 40,
+      left: 580,
+      right: 624,
+      width: 44,
+      height: 40,
+      toJSON: () => ({}),
+    }))
+
+    await triggerBtn.trigger('click')
+    await nextTick()
+
+    const el = document.body.querySelector('[data-testid="usage-column-dropdown"]') as HTMLElement
+    expect(el).not.toBeNull()
+    expect(el.classList.contains('origin-bottom')).toBe(true)
+    expect(el.classList.contains('origin-top')).toBe(false)
+    expect(Number.parseFloat(el.style.bottom)).toBeGreaterThanOrEqual(8)
+    expect(Number.parseFloat(el.style.maxHeight)).toBe(303)
+
+    // Scroll shifts trigger toward the top -> flips downward and updates top/origin-top
+    topPos = 40
+    window.dispatchEvent(new Event('scroll'))
+    await nextTick()
+
+    expect(el.classList.contains('origin-top')).toBe(true)
+    expect(Number.parseFloat(el.style.top)).toBe(84)
+    expect(Number.parseFloat(el.style.maxHeight)).toBe(283)
+
+    wrapper.unmount()
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: originalInnerHeight })
   })
 })

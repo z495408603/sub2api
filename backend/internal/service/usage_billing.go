@@ -190,10 +190,15 @@ type AccountQuotaState struct {
 type UsageBillingApplyResult struct {
 	Applied                    bool
 	BalanceFinalizationPending bool
-	APIKeyQuotaExhausted       bool
-	NewBalance                 *float64           // post-deduction balance (nil = no balance deduction)
-	BalanceOverdrafted         bool               // true when the sufficient-balance guard missed and debt was still recorded
-	QuotaState                 *AccountQuotaState // post-increment quota state (nil = no quota increment)
+	// BalanceSettlementDeferred is true when the balance charge was committed to
+	// the durable billing_balance_settlements queue (balance merge settlement)
+	// instead of being deducted by this transaction. The charge is already
+	// persisted and will be applied by the settlement worker; NewBalance is nil.
+	BalanceSettlementDeferred bool
+	APIKeyQuotaExhausted      bool
+	NewBalance                *float64           // post-deduction balance (nil = no balance deduction)
+	BalanceOverdrafted        bool               // true when the sufficient-balance guard missed and debt was still recorded
+	QuotaState                *AccountQuotaState // post-increment quota state (nil = no quota increment)
 }
 
 type BalancePreauthorizationCommand struct {
@@ -228,6 +233,11 @@ type BatchImageBalanceHoldCommand struct {
 	BatchID            string
 	HoldAmount         float64
 	ActualAmount       float64
+	// PreauthRequestID optionally binds a Redis live_wallet direct-PG hold row
+	// (billing_balance_settlements.request_id = "pg-hold:...") into the same PG
+	// balance-freeze transaction, skipping the PG outbox trigger and moving the
+	// settlement row atomically from Authorized -> FinalizationPending.
+	PreauthRequestID string
 }
 
 func (c *BatchImageBalanceHoldCommand) Normalize() {
@@ -303,7 +313,17 @@ type UsageBalanceSettlementResult struct {
 	UserID     int64
 	EventCount int
 	Amount     float64
+	// NewBalance is the user's balance right after the settlement UPDATE (read via
+	// RETURNING); the balance right before it is exactly NewBalance + Amount.
 	NewBalance float64
+
+	// Low-balance alert preferences read from the same row by the same UPDATE ...
+	// RETURNING, so the settlement observer can tell whether this flush moved the
+	// balance across the alert threshold without any additional query.
+	NotifyEnabled       bool
+	NotifyThreshold     *float64
+	NotifyThresholdType string
+	TotalRecharged      float64
 }
 
 // UsageBalanceSettlementRepository is the durable consumer side of balance

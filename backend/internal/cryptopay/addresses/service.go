@@ -102,44 +102,36 @@ func (s *Service) GetOrAssign(ctx context.Context, userID int64) (map[string]str
 	}
 	out := map[string]string{}
 	for _, family := range s.familiesSnapshot() {
-		existing, err := s.repo.ExistingAssignment(ctx, userID, family)
-		if err != nil {
-			return nil, err
-		}
-		if existing != nil {
-			if validate != nil {
-				if err := validate(ctx, *existing); err != nil {
-					return nil, err
-				}
-			}
-			// A disabled address must not be handed out again: the scanner
-			// stops watching it, so a deposit would vanish without a record.
-			if existing.Status != "active" {
-				return nil, fmt.Errorf("your %s deposit address is disabled; contact the operator", family)
-			}
-			out[family] = existing.Address
-			continue
-		}
-		assignment, err := s.repo.AssignFromPool(ctx, userID, family)
+		assignment, err := s.repo.ExistingAssignment(ctx, userID, family)
 		if err != nil {
 			return nil, err
 		}
 		if assignment == nil {
-			if err := s.topUp(ctx); err != nil {
-				return nil, fmt.Errorf("top up pool: %w", err)
-			}
 			assignment, err = s.repo.AssignFromPool(ctx, userID, family)
 			if err != nil {
 				return nil, err
 			}
 			if assignment == nil {
-				return nil, fmt.Errorf("address pool exhausted for %s", family)
+				if err := s.topUp(ctx); err != nil {
+					return nil, fmt.Errorf("top up pool: %w", err)
+				}
+				assignment, err = s.repo.AssignFromPool(ctx, userID, family)
+				if err != nil {
+					return nil, err
+				}
+				if assignment == nil {
+					return nil, fmt.Errorf("address pool exhausted for %s", family)
+				}
 			}
 		}
 		if validate != nil {
 			if err := validate(ctx, *assignment); err != nil {
 				return nil, err
 			}
+		}
+		// The allocator may also return a disabled assignment found after the first lookup.
+		if assignment.Status != "active" {
+			return nil, fmt.Errorf("your %s deposit address is disabled; contact the operator", family)
 		}
 		out[family] = assignment.Address
 	}
@@ -215,6 +207,33 @@ func (s *Service) EnsurePool(ctx context.Context) error {
 			return err
 		}
 		if count < s.lowWatermark {
+			if err := s.topUp(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// TopUpTo grows the free pool to at least target entries per family. It is the
+// unlocked-window prewarm for a vault whose data key is not resident: callers
+// must hold the wallet data key (the deriver fails closed otherwise).
+func (s *Service) TopUpTo(ctx context.Context, target int64) error {
+	if err := mode.CheckWritable(); err != nil {
+		return err
+	}
+	if target <= 0 || target > 100000 {
+		return fmt.Errorf("invalid pool target")
+	}
+	for _, family := range []string{FamilyEVM, FamilySolana} {
+		for round := 0; round < 200; round++ {
+			count, err := s.repo.FreePoolCount(ctx, family)
+			if err != nil {
+				return err
+			}
+			if count >= target {
+				break
+			}
 			if err := s.topUp(ctx); err != nil {
 				return err
 			}

@@ -14,17 +14,18 @@ const (
 type RequestType int16
 
 const (
-	RequestTypeUnknown      RequestType = 0
-	RequestTypeSync         RequestType = 1
-	RequestTypeStream       RequestType = 2
-	RequestTypeWSV2         RequestType = 3
-	RequestTypeCyberBlocked RequestType = 4 // cyber_policy 命中（透传但被上游安全策略拒绝）
-	RequestTypeLive         RequestType = 5
+	RequestTypeUnknown       RequestType = 0
+	RequestTypeSync          RequestType = 1
+	RequestTypeStream        RequestType = 2
+	RequestTypeWSV2          RequestType = 3
+	RequestTypeCyberBlocked  RequestType = 4 // cyber_policy 命中（透传但被上游安全策略拒绝）
+	RequestTypeLive          RequestType = 5
+	RequestTypeClaudeRefusal RequestType = 6 // Claude 以 stop_reason=refusal 结束（违规拒答，上游照常收费，只打类型标记）
 )
 
 func (t RequestType) IsValid() bool {
 	switch t {
-	case RequestTypeUnknown, RequestTypeSync, RequestTypeStream, RequestTypeWSV2, RequestTypeCyberBlocked, RequestTypeLive:
+	case RequestTypeUnknown, RequestTypeSync, RequestTypeStream, RequestTypeWSV2, RequestTypeCyberBlocked, RequestTypeLive, RequestTypeClaudeRefusal:
 		return true
 	default:
 		return false
@@ -50,6 +51,8 @@ func (t RequestType) String() string {
 		return "cyber"
 	case RequestTypeLive:
 		return "live"
+	case RequestTypeClaudeRefusal:
+		return "claude_refusal"
 	default:
 		return "unknown"
 	}
@@ -73,8 +76,10 @@ func ParseUsageRequestType(value string) (RequestType, error) {
 		return RequestTypeCyberBlocked, nil
 	case "live":
 		return RequestTypeLive, nil
+	case "claude_refusal":
+		return RequestTypeClaudeRefusal, nil
 	default:
-		return RequestTypeUnknown, fmt.Errorf("invalid request_type, allowed values: unknown, sync, stream, ws_v2, cyber, live")
+		return RequestTypeUnknown, fmt.Errorf("invalid request_type, allowed values: unknown, sync, stream, ws_v2, cyber, live, claude_refusal")
 	}
 }
 
@@ -107,7 +112,14 @@ type UsageLog struct {
 	APIKeyID  int64
 	AccountID int64
 	RequestID string
-	Model     string
+	// ResponseRequestID records the final X-Request-Id response header returned to the client.
+	ResponseRequestID *string
+	// ClientRequestID records the X-Client-Request-Id response header returned to the client.
+	ClientRequestID *string
+	// ResponseMsgID records the Claude/Anthropic response body message id (e.g. msg_...)
+	// when the group has save_response_msg_id enabled.
+	ResponseMsgID *string
+	Model         string
 	// FailureStatusCode is best-effort read-time correlation with a terminal Ops
 	// error, not a wire HTTP status or a durable delivery outcome. Nil means no
 	// unambiguous retained match was found, never an assertion of success.
@@ -135,6 +147,10 @@ type UsageLog struct {
 	// ServiceTier records the billable request tier, e.g. OpenAI "priority" / "flex"
 	// or Anthropic "fast".
 	ServiceTier *string
+	// ServiceTierMultiplier is the multiplier applied to the customer charge of a
+	// priority/ultrafast request: the group's override, else the official tier
+	// ratio. nil when the row has no premium tier or predates the column.
+	ServiceTierMultiplier *float64
 	// ReasoningEffort is the effective effort recorded for this request after
 	// group policy rewriting and model-family remapping (e.g. max -> xhigh).
 	// OpenAI: "low" / "medium" / "high" / "xhigh"; Claude: "low" / "medium" / "high" / "max".

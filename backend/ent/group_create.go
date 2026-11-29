@@ -232,6 +232,20 @@ func (_c *GroupCreate) SetNillableSubscriptionType(v *string) *GroupCreate {
 	return _c
 }
 
+// SetDailyResetMode sets the "daily_reset_mode" field.
+func (_c *GroupCreate) SetDailyResetMode(v string) *GroupCreate {
+	_c.mutation.SetDailyResetMode(v)
+	return _c
+}
+
+// SetNillableDailyResetMode sets the "daily_reset_mode" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableDailyResetMode(v *string) *GroupCreate {
+	if v != nil {
+		_c.SetDailyResetMode(*v)
+	}
+	return _c
+}
+
 // SetDailyLimitUsd sets the "daily_limit_usd" field.
 func (_c *GroupCreate) SetDailyLimitUsd(v float64) *GroupCreate {
 	_c.mutation.SetDailyLimitUsd(v)
@@ -504,6 +518,34 @@ func (_c *GroupCreate) SetNillableWebSearchPricePerCall(v *float64) *GroupCreate
 	return _c
 }
 
+// SetToolRateIndependent sets the "tool_rate_independent" field.
+func (_c *GroupCreate) SetToolRateIndependent(v bool) *GroupCreate {
+	_c.mutation.SetToolRateIndependent(v)
+	return _c
+}
+
+// SetNillableToolRateIndependent sets the "tool_rate_independent" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableToolRateIndependent(v *bool) *GroupCreate {
+	if v != nil {
+		_c.SetToolRateIndependent(*v)
+	}
+	return _c
+}
+
+// SetToolRateMultiplier sets the "tool_rate_multiplier" field.
+func (_c *GroupCreate) SetToolRateMultiplier(v float64) *GroupCreate {
+	_c.mutation.SetToolRateMultiplier(v)
+	return _c
+}
+
+// SetNillableToolRateMultiplier sets the "tool_rate_multiplier" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableToolRateMultiplier(v *float64) *GroupCreate {
+	if v != nil {
+		_c.SetToolRateMultiplier(*v)
+	}
+	return _c
+}
+
 // SetSearchPricePer1k sets the "search_price_per_1k" field.
 func (_c *GroupCreate) SetSearchPricePer1k(v float64) *GroupCreate {
 	_c.mutation.SetSearchPricePer1k(v)
@@ -514,6 +556,34 @@ func (_c *GroupCreate) SetSearchPricePer1k(v float64) *GroupCreate {
 func (_c *GroupCreate) SetNillableSearchPricePer1k(v *float64) *GroupCreate {
 	if v != nil {
 		_c.SetSearchPricePer1k(*v)
+	}
+	return _c
+}
+
+// SetFetchPricePer1k sets the "fetch_price_per_1k" field.
+func (_c *GroupCreate) SetFetchPricePer1k(v float64) *GroupCreate {
+	_c.mutation.SetFetchPricePer1k(v)
+	return _c
+}
+
+// SetNillableFetchPricePer1k sets the "fetch_price_per_1k" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableFetchPricePer1k(v *float64) *GroupCreate {
+	if v != nil {
+		_c.SetFetchPricePer1k(*v)
+	}
+	return _c
+}
+
+// SetOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field.
+func (_c *GroupCreate) SetOcrPricePer1kPages(v float64) *GroupCreate {
+	_c.mutation.SetOcrPricePer1kPages(v)
+	return _c
+}
+
+// SetNillableOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableOcrPricePer1kPages(v *float64) *GroupCreate {
+	if v != nil {
+		_c.SetOcrPricePer1kPages(*v)
 	}
 	return _c
 }
@@ -760,6 +830,20 @@ func (_c *GroupCreate) SetNillableReturnRequestedModel(v *bool) *GroupCreate {
 	return _c
 }
 
+// SetSaveResponseMsgID sets the "save_response_msg_id" field.
+func (_c *GroupCreate) SetSaveResponseMsgID(v bool) *GroupCreate {
+	_c.mutation.SetSaveResponseMsgID(v)
+	return _c
+}
+
+// SetNillableSaveResponseMsgID sets the "save_response_msg_id" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableSaveResponseMsgID(v *bool) *GroupCreate {
+	if v != nil {
+		_c.SetSaveResponseMsgID(*v)
+	}
+	return _c
+}
+
 // SetAllowLive sets the "allow_live" field.
 func (_c *GroupCreate) SetAllowLive(v bool) *GroupCreate {
 	_c.mutation.SetAllowLive(v)
@@ -798,6 +882,34 @@ func (_c *GroupCreate) SetFreeOpenaiFast(v bool) *GroupCreate {
 func (_c *GroupCreate) SetNillableFreeOpenaiFast(v *bool) *GroupCreate {
 	if v != nil {
 		_c.SetFreeOpenaiFast(*v)
+	}
+	return _c
+}
+
+// SetOpenaiFastMultiplier sets the "openai_fast_multiplier" field.
+func (_c *GroupCreate) SetOpenaiFastMultiplier(v float64) *GroupCreate {
+	_c.mutation.SetOpenaiFastMultiplier(v)
+	return _c
+}
+
+// SetNillableOpenaiFastMultiplier sets the "openai_fast_multiplier" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableOpenaiFastMultiplier(v *float64) *GroupCreate {
+	if v != nil {
+		_c.SetOpenaiFastMultiplier(*v)
+	}
+	return _c
+}
+
+// SetOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field.
+func (_c *GroupCreate) SetOpenaiUltrafastMultiplier(v float64) *GroupCreate {
+	_c.mutation.SetOpenaiUltrafastMultiplier(v)
+	return _c
+}
+
+// SetNillableOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableOpenaiUltrafastMultiplier(v *float64) *GroupCreate {
+	if v != nil {
+		_c.SetOpenaiUltrafastMultiplier(*v)
 	}
 	return _c
 }
@@ -972,6 +1084,34 @@ func (_c *GroupCreate) SetProfitSafetyBuffer(v float64) *GroupCreate {
 func (_c *GroupCreate) SetNillableProfitSafetyBuffer(v *float64) *GroupCreate {
 	if v != nil {
 		_c.SetProfitSafetyBuffer(*v)
+	}
+	return _c
+}
+
+// SetSubsiteDistributable sets the "subsite_distributable" field.
+func (_c *GroupCreate) SetSubsiteDistributable(v bool) *GroupCreate {
+	_c.mutation.SetSubsiteDistributable(v)
+	return _c
+}
+
+// SetNillableSubsiteDistributable sets the "subsite_distributable" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableSubsiteDistributable(v *bool) *GroupCreate {
+	if v != nil {
+		_c.SetSubsiteDistributable(*v)
+	}
+	return _c
+}
+
+// SetSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field.
+func (_c *GroupCreate) SetSubsiteMinRateMultiplier(v float64) *GroupCreate {
+	_c.mutation.SetSubsiteMinRateMultiplier(v)
+	return _c
+}
+
+// SetNillableSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableSubsiteMinRateMultiplier(v *float64) *GroupCreate {
+	if v != nil {
+		_c.SetSubsiteMinRateMultiplier(*v)
 	}
 	return _c
 }
@@ -1153,6 +1293,10 @@ func (_c *GroupCreate) defaults() error {
 		v := group.DefaultSubscriptionType
 		_c.mutation.SetSubscriptionType(v)
 	}
+	if _, ok := _c.mutation.DailyResetMode(); !ok {
+		v := group.DefaultDailyResetMode
+		_c.mutation.SetDailyResetMode(v)
+	}
 	if _, ok := _c.mutation.DefaultValidityDays(); !ok {
 		v := group.DefaultDefaultValidityDays
 		_c.mutation.SetDefaultValidityDays(v)
@@ -1189,6 +1333,14 @@ func (_c *GroupCreate) defaults() error {
 		v := group.DefaultVideoRateMultiplier
 		_c.mutation.SetVideoRateMultiplier(v)
 	}
+	if _, ok := _c.mutation.ToolRateIndependent(); !ok {
+		v := group.DefaultToolRateIndependent
+		_c.mutation.SetToolRateIndependent(v)
+	}
+	if _, ok := _c.mutation.ToolRateMultiplier(); !ok {
+		v := group.DefaultToolRateMultiplier
+		_c.mutation.SetToolRateMultiplier(v)
+	}
 	if _, ok := _c.mutation.LongContextPricingEnabled(); !ok {
 		v := group.DefaultLongContextPricingEnabled
 		_c.mutation.SetLongContextPricingEnabled(v)
@@ -1224,6 +1376,10 @@ func (_c *GroupCreate) defaults() error {
 	if _, ok := _c.mutation.ReturnRequestedModel(); !ok {
 		v := group.DefaultReturnRequestedModel
 		_c.mutation.SetReturnRequestedModel(v)
+	}
+	if _, ok := _c.mutation.SaveResponseMsgID(); !ok {
+		v := group.DefaultSaveResponseMsgID
+		_c.mutation.SetSaveResponseMsgID(v)
 	}
 	if _, ok := _c.mutation.AllowLive(); !ok {
 		v := group.DefaultAllowLive
@@ -1288,6 +1444,10 @@ func (_c *GroupCreate) defaults() error {
 	if _, ok := _c.mutation.ProfitSafetyBuffer(); !ok {
 		v := group.DefaultProfitSafetyBuffer
 		_c.mutation.SetProfitSafetyBuffer(v)
+	}
+	if _, ok := _c.mutation.SubsiteDistributable(); !ok {
+		v := group.DefaultSubsiteDistributable
+		_c.mutation.SetSubsiteDistributable(v)
 	}
 	return nil
 }
@@ -1365,6 +1525,14 @@ func (_c *GroupCreate) check() error {
 			return &ValidationError{Name: "subscription_type", err: fmt.Errorf(`ent: validator failed for field "Group.subscription_type": %w`, err)}
 		}
 	}
+	if _, ok := _c.mutation.DailyResetMode(); !ok {
+		return &ValidationError{Name: "daily_reset_mode", err: errors.New(`ent: missing required field "Group.daily_reset_mode"`)}
+	}
+	if v, ok := _c.mutation.DailyResetMode(); ok {
+		if err := group.DailyResetModeValidator(v); err != nil {
+			return &ValidationError{Name: "daily_reset_mode", err: fmt.Errorf(`ent: validator failed for field "Group.daily_reset_mode": %w`, err)}
+		}
+	}
 	if _, ok := _c.mutation.DefaultValidityDays(); !ok {
 		return &ValidationError{Name: "default_validity_days", err: errors.New(`ent: missing required field "Group.default_validity_days"`)}
 	}
@@ -1392,9 +1560,25 @@ func (_c *GroupCreate) check() error {
 	if _, ok := _c.mutation.VideoRateMultiplier(); !ok {
 		return &ValidationError{Name: "video_rate_multiplier", err: errors.New(`ent: missing required field "Group.video_rate_multiplier"`)}
 	}
+	if _, ok := _c.mutation.ToolRateIndependent(); !ok {
+		return &ValidationError{Name: "tool_rate_independent", err: errors.New(`ent: missing required field "Group.tool_rate_independent"`)}
+	}
+	if _, ok := _c.mutation.ToolRateMultiplier(); !ok {
+		return &ValidationError{Name: "tool_rate_multiplier", err: errors.New(`ent: missing required field "Group.tool_rate_multiplier"`)}
+	}
 	if v, ok := _c.mutation.SearchPricePer1k(); ok {
 		if err := group.SearchPricePer1kValidator(v); err != nil {
 			return &ValidationError{Name: "search_price_per_1k", err: fmt.Errorf(`ent: validator failed for field "Group.search_price_per_1k": %w`, err)}
+		}
+	}
+	if v, ok := _c.mutation.FetchPricePer1k(); ok {
+		if err := group.FetchPricePer1kValidator(v); err != nil {
+			return &ValidationError{Name: "fetch_price_per_1k", err: fmt.Errorf(`ent: validator failed for field "Group.fetch_price_per_1k": %w`, err)}
+		}
+	}
+	if v, ok := _c.mutation.OcrPricePer1kPages(); ok {
+		if err := group.OcrPricePer1kPagesValidator(v); err != nil {
+			return &ValidationError{Name: "ocr_price_per_1k_pages", err: fmt.Errorf(`ent: validator failed for field "Group.ocr_price_per_1k_pages": %w`, err)}
 		}
 	}
 	if v, ok := _c.mutation.GrokModerationRefusalPrice(); ok {
@@ -1443,6 +1627,9 @@ func (_c *GroupCreate) check() error {
 	}
 	if _, ok := _c.mutation.ReturnRequestedModel(); !ok {
 		return &ValidationError{Name: "return_requested_model", err: errors.New(`ent: missing required field "Group.return_requested_model"`)}
+	}
+	if _, ok := _c.mutation.SaveResponseMsgID(); !ok {
+		return &ValidationError{Name: "save_response_msg_id", err: errors.New(`ent: missing required field "Group.save_response_msg_id"`)}
 	}
 	if _, ok := _c.mutation.AllowLive(); !ok {
 		return &ValidationError{Name: "allow_live", err: errors.New(`ent: missing required field "Group.allow_live"`)}
@@ -1506,6 +1693,9 @@ func (_c *GroupCreate) check() error {
 	}
 	if _, ok := _c.mutation.ProfitSafetyBuffer(); !ok {
 		return &ValidationError{Name: "profit_safety_buffer", err: errors.New(`ent: missing required field "Group.profit_safety_buffer"`)}
+	}
+	if _, ok := _c.mutation.SubsiteDistributable(); !ok {
+		return &ValidationError{Name: "subsite_distributable", err: errors.New(`ent: missing required field "Group.subsite_distributable"`)}
 	}
 	return nil
 }
@@ -1594,6 +1784,10 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 		_spec.SetField(group.FieldSubscriptionType, field.TypeString, value)
 		_node.SubscriptionType = value
 	}
+	if value, ok := _c.mutation.DailyResetMode(); ok {
+		_spec.SetField(group.FieldDailyResetMode, field.TypeString, value)
+		_node.DailyResetMode = value
+	}
 	if value, ok := _c.mutation.DailyLimitUsd(); ok {
 		_spec.SetField(group.FieldDailyLimitUsd, field.TypeFloat64, value)
 		_node.DailyLimitUsd = &value
@@ -1674,9 +1868,25 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 		_spec.SetField(group.FieldWebSearchPricePerCall, field.TypeFloat64, value)
 		_node.WebSearchPricePerCall = &value
 	}
+	if value, ok := _c.mutation.ToolRateIndependent(); ok {
+		_spec.SetField(group.FieldToolRateIndependent, field.TypeBool, value)
+		_node.ToolRateIndependent = value
+	}
+	if value, ok := _c.mutation.ToolRateMultiplier(); ok {
+		_spec.SetField(group.FieldToolRateMultiplier, field.TypeFloat64, value)
+		_node.ToolRateMultiplier = value
+	}
 	if value, ok := _c.mutation.SearchPricePer1k(); ok {
 		_spec.SetField(group.FieldSearchPricePer1k, field.TypeFloat64, value)
 		_node.SearchPricePer1k = &value
+	}
+	if value, ok := _c.mutation.FetchPricePer1k(); ok {
+		_spec.SetField(group.FieldFetchPricePer1k, field.TypeFloat64, value)
+		_node.FetchPricePer1k = &value
+	}
+	if value, ok := _c.mutation.OcrPricePer1kPages(); ok {
+		_spec.SetField(group.FieldOcrPricePer1kPages, field.TypeFloat64, value)
+		_node.OcrPricePer1kPages = &value
 	}
 	if value, ok := _c.mutation.SearchProviderBaseURL(); ok {
 		_spec.SetField(group.FieldSearchProviderBaseURL, field.TypeString, value)
@@ -1754,6 +1964,10 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 		_spec.SetField(group.FieldReturnRequestedModel, field.TypeBool, value)
 		_node.ReturnRequestedModel = value
 	}
+	if value, ok := _c.mutation.SaveResponseMsgID(); ok {
+		_spec.SetField(group.FieldSaveResponseMsgID, field.TypeBool, value)
+		_node.SaveResponseMsgID = value
+	}
 	if value, ok := _c.mutation.AllowLive(); ok {
 		_spec.SetField(group.FieldAllowLive, field.TypeBool, value)
 		_node.AllowLive = value
@@ -1765,6 +1979,14 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.FreeOpenaiFast(); ok {
 		_spec.SetField(group.FieldFreeOpenaiFast, field.TypeBool, value)
 		_node.FreeOpenaiFast = value
+	}
+	if value, ok := _c.mutation.OpenaiFastMultiplier(); ok {
+		_spec.SetField(group.FieldOpenaiFastMultiplier, field.TypeFloat64, value)
+		_node.OpenaiFastMultiplier = &value
+	}
+	if value, ok := _c.mutation.OpenaiUltrafastMultiplier(); ok {
+		_spec.SetField(group.FieldOpenaiUltrafastMultiplier, field.TypeFloat64, value)
+		_node.OpenaiUltrafastMultiplier = &value
 	}
 	if value, ok := _c.mutation.RequireOauthOnly(); ok {
 		_spec.SetField(group.FieldRequireOauthOnly, field.TypeBool, value)
@@ -1817,6 +2039,14 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ProfitSafetyBuffer(); ok {
 		_spec.SetField(group.FieldProfitSafetyBuffer, field.TypeFloat64, value)
 		_node.ProfitSafetyBuffer = value
+	}
+	if value, ok := _c.mutation.SubsiteDistributable(); ok {
+		_spec.SetField(group.FieldSubsiteDistributable, field.TypeBool, value)
+		_node.SubsiteDistributable = value
+	}
+	if value, ok := _c.mutation.SubsiteMinRateMultiplier(); ok {
+		_spec.SetField(group.FieldSubsiteMinRateMultiplier, field.TypeFloat64, value)
+		_node.SubsiteMinRateMultiplier = &value
 	}
 	if nodes := _c.mutation.APIKeysIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -2151,6 +2381,18 @@ func (u *GroupUpsert) SetSubscriptionType(v string) *GroupUpsert {
 // UpdateSubscriptionType sets the "subscription_type" field to the value that was provided on create.
 func (u *GroupUpsert) UpdateSubscriptionType() *GroupUpsert {
 	u.SetExcluded(group.FieldSubscriptionType)
+	return u
+}
+
+// SetDailyResetMode sets the "daily_reset_mode" field.
+func (u *GroupUpsert) SetDailyResetMode(v string) *GroupUpsert {
+	u.Set(group.FieldDailyResetMode, v)
+	return u
+}
+
+// UpdateDailyResetMode sets the "daily_reset_mode" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateDailyResetMode() *GroupUpsert {
+	u.SetExcluded(group.FieldDailyResetMode)
 	return u
 }
 
@@ -2550,6 +2792,36 @@ func (u *GroupUpsert) ClearWebSearchPricePerCall() *GroupUpsert {
 	return u
 }
 
+// SetToolRateIndependent sets the "tool_rate_independent" field.
+func (u *GroupUpsert) SetToolRateIndependent(v bool) *GroupUpsert {
+	u.Set(group.FieldToolRateIndependent, v)
+	return u
+}
+
+// UpdateToolRateIndependent sets the "tool_rate_independent" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateToolRateIndependent() *GroupUpsert {
+	u.SetExcluded(group.FieldToolRateIndependent)
+	return u
+}
+
+// SetToolRateMultiplier sets the "tool_rate_multiplier" field.
+func (u *GroupUpsert) SetToolRateMultiplier(v float64) *GroupUpsert {
+	u.Set(group.FieldToolRateMultiplier, v)
+	return u
+}
+
+// UpdateToolRateMultiplier sets the "tool_rate_multiplier" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateToolRateMultiplier() *GroupUpsert {
+	u.SetExcluded(group.FieldToolRateMultiplier)
+	return u
+}
+
+// AddToolRateMultiplier adds v to the "tool_rate_multiplier" field.
+func (u *GroupUpsert) AddToolRateMultiplier(v float64) *GroupUpsert {
+	u.Add(group.FieldToolRateMultiplier, v)
+	return u
+}
+
 // SetSearchPricePer1k sets the "search_price_per_1k" field.
 func (u *GroupUpsert) SetSearchPricePer1k(v float64) *GroupUpsert {
 	u.Set(group.FieldSearchPricePer1k, v)
@@ -2571,6 +2843,54 @@ func (u *GroupUpsert) AddSearchPricePer1k(v float64) *GroupUpsert {
 // ClearSearchPricePer1k clears the value of the "search_price_per_1k" field.
 func (u *GroupUpsert) ClearSearchPricePer1k() *GroupUpsert {
 	u.SetNull(group.FieldSearchPricePer1k)
+	return u
+}
+
+// SetFetchPricePer1k sets the "fetch_price_per_1k" field.
+func (u *GroupUpsert) SetFetchPricePer1k(v float64) *GroupUpsert {
+	u.Set(group.FieldFetchPricePer1k, v)
+	return u
+}
+
+// UpdateFetchPricePer1k sets the "fetch_price_per_1k" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateFetchPricePer1k() *GroupUpsert {
+	u.SetExcluded(group.FieldFetchPricePer1k)
+	return u
+}
+
+// AddFetchPricePer1k adds v to the "fetch_price_per_1k" field.
+func (u *GroupUpsert) AddFetchPricePer1k(v float64) *GroupUpsert {
+	u.Add(group.FieldFetchPricePer1k, v)
+	return u
+}
+
+// ClearFetchPricePer1k clears the value of the "fetch_price_per_1k" field.
+func (u *GroupUpsert) ClearFetchPricePer1k() *GroupUpsert {
+	u.SetNull(group.FieldFetchPricePer1k)
+	return u
+}
+
+// SetOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field.
+func (u *GroupUpsert) SetOcrPricePer1kPages(v float64) *GroupUpsert {
+	u.Set(group.FieldOcrPricePer1kPages, v)
+	return u
+}
+
+// UpdateOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateOcrPricePer1kPages() *GroupUpsert {
+	u.SetExcluded(group.FieldOcrPricePer1kPages)
+	return u
+}
+
+// AddOcrPricePer1kPages adds v to the "ocr_price_per_1k_pages" field.
+func (u *GroupUpsert) AddOcrPricePer1kPages(v float64) *GroupUpsert {
+	u.Add(group.FieldOcrPricePer1kPages, v)
+	return u
+}
+
+// ClearOcrPricePer1kPages clears the value of the "ocr_price_per_1k_pages" field.
+func (u *GroupUpsert) ClearOcrPricePer1kPages() *GroupUpsert {
+	u.SetNull(group.FieldOcrPricePer1kPages)
 	return u
 }
 
@@ -2904,6 +3224,18 @@ func (u *GroupUpsert) UpdateReturnRequestedModel() *GroupUpsert {
 	return u
 }
 
+// SetSaveResponseMsgID sets the "save_response_msg_id" field.
+func (u *GroupUpsert) SetSaveResponseMsgID(v bool) *GroupUpsert {
+	u.Set(group.FieldSaveResponseMsgID, v)
+	return u
+}
+
+// UpdateSaveResponseMsgID sets the "save_response_msg_id" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateSaveResponseMsgID() *GroupUpsert {
+	u.SetExcluded(group.FieldSaveResponseMsgID)
+	return u
+}
+
 // SetAllowLive sets the "allow_live" field.
 func (u *GroupUpsert) SetAllowLive(v bool) *GroupUpsert {
 	u.Set(group.FieldAllowLive, v)
@@ -2937,6 +3269,54 @@ func (u *GroupUpsert) SetFreeOpenaiFast(v bool) *GroupUpsert {
 // UpdateFreeOpenaiFast sets the "free_openai_fast" field to the value that was provided on create.
 func (u *GroupUpsert) UpdateFreeOpenaiFast() *GroupUpsert {
 	u.SetExcluded(group.FieldFreeOpenaiFast)
+	return u
+}
+
+// SetOpenaiFastMultiplier sets the "openai_fast_multiplier" field.
+func (u *GroupUpsert) SetOpenaiFastMultiplier(v float64) *GroupUpsert {
+	u.Set(group.FieldOpenaiFastMultiplier, v)
+	return u
+}
+
+// UpdateOpenaiFastMultiplier sets the "openai_fast_multiplier" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateOpenaiFastMultiplier() *GroupUpsert {
+	u.SetExcluded(group.FieldOpenaiFastMultiplier)
+	return u
+}
+
+// AddOpenaiFastMultiplier adds v to the "openai_fast_multiplier" field.
+func (u *GroupUpsert) AddOpenaiFastMultiplier(v float64) *GroupUpsert {
+	u.Add(group.FieldOpenaiFastMultiplier, v)
+	return u
+}
+
+// ClearOpenaiFastMultiplier clears the value of the "openai_fast_multiplier" field.
+func (u *GroupUpsert) ClearOpenaiFastMultiplier() *GroupUpsert {
+	u.SetNull(group.FieldOpenaiFastMultiplier)
+	return u
+}
+
+// SetOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field.
+func (u *GroupUpsert) SetOpenaiUltrafastMultiplier(v float64) *GroupUpsert {
+	u.Set(group.FieldOpenaiUltrafastMultiplier, v)
+	return u
+}
+
+// UpdateOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateOpenaiUltrafastMultiplier() *GroupUpsert {
+	u.SetExcluded(group.FieldOpenaiUltrafastMultiplier)
+	return u
+}
+
+// AddOpenaiUltrafastMultiplier adds v to the "openai_ultrafast_multiplier" field.
+func (u *GroupUpsert) AddOpenaiUltrafastMultiplier(v float64) *GroupUpsert {
+	u.Add(group.FieldOpenaiUltrafastMultiplier, v)
+	return u
+}
+
+// ClearOpenaiUltrafastMultiplier clears the value of the "openai_ultrafast_multiplier" field.
+func (u *GroupUpsert) ClearOpenaiUltrafastMultiplier() *GroupUpsert {
+	u.SetNull(group.FieldOpenaiUltrafastMultiplier)
 	return u
 }
 
@@ -3111,6 +3491,42 @@ func (u *GroupUpsert) UpdateProfitSafetyBuffer() *GroupUpsert {
 // AddProfitSafetyBuffer adds v to the "profit_safety_buffer" field.
 func (u *GroupUpsert) AddProfitSafetyBuffer(v float64) *GroupUpsert {
 	u.Add(group.FieldProfitSafetyBuffer, v)
+	return u
+}
+
+// SetSubsiteDistributable sets the "subsite_distributable" field.
+func (u *GroupUpsert) SetSubsiteDistributable(v bool) *GroupUpsert {
+	u.Set(group.FieldSubsiteDistributable, v)
+	return u
+}
+
+// UpdateSubsiteDistributable sets the "subsite_distributable" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateSubsiteDistributable() *GroupUpsert {
+	u.SetExcluded(group.FieldSubsiteDistributable)
+	return u
+}
+
+// SetSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field.
+func (u *GroupUpsert) SetSubsiteMinRateMultiplier(v float64) *GroupUpsert {
+	u.Set(group.FieldSubsiteMinRateMultiplier, v)
+	return u
+}
+
+// UpdateSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateSubsiteMinRateMultiplier() *GroupUpsert {
+	u.SetExcluded(group.FieldSubsiteMinRateMultiplier)
+	return u
+}
+
+// AddSubsiteMinRateMultiplier adds v to the "subsite_min_rate_multiplier" field.
+func (u *GroupUpsert) AddSubsiteMinRateMultiplier(v float64) *GroupUpsert {
+	u.Add(group.FieldSubsiteMinRateMultiplier, v)
+	return u
+}
+
+// ClearSubsiteMinRateMultiplier clears the value of the "subsite_min_rate_multiplier" field.
+func (u *GroupUpsert) ClearSubsiteMinRateMultiplier() *GroupUpsert {
+	u.SetNull(group.FieldSubsiteMinRateMultiplier)
 	return u
 }
 
@@ -3369,6 +3785,20 @@ func (u *GroupUpsertOne) SetSubscriptionType(v string) *GroupUpsertOne {
 func (u *GroupUpsertOne) UpdateSubscriptionType() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateSubscriptionType()
+	})
+}
+
+// SetDailyResetMode sets the "daily_reset_mode" field.
+func (u *GroupUpsertOne) SetDailyResetMode(v string) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetDailyResetMode(v)
+	})
+}
+
+// UpdateDailyResetMode sets the "daily_reset_mode" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateDailyResetMode() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateDailyResetMode()
 	})
 }
 
@@ -3834,6 +4264,41 @@ func (u *GroupUpsertOne) ClearWebSearchPricePerCall() *GroupUpsertOne {
 	})
 }
 
+// SetToolRateIndependent sets the "tool_rate_independent" field.
+func (u *GroupUpsertOne) SetToolRateIndependent(v bool) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetToolRateIndependent(v)
+	})
+}
+
+// UpdateToolRateIndependent sets the "tool_rate_independent" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateToolRateIndependent() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateToolRateIndependent()
+	})
+}
+
+// SetToolRateMultiplier sets the "tool_rate_multiplier" field.
+func (u *GroupUpsertOne) SetToolRateMultiplier(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetToolRateMultiplier(v)
+	})
+}
+
+// AddToolRateMultiplier adds v to the "tool_rate_multiplier" field.
+func (u *GroupUpsertOne) AddToolRateMultiplier(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddToolRateMultiplier(v)
+	})
+}
+
+// UpdateToolRateMultiplier sets the "tool_rate_multiplier" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateToolRateMultiplier() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateToolRateMultiplier()
+	})
+}
+
 // SetSearchPricePer1k sets the "search_price_per_1k" field.
 func (u *GroupUpsertOne) SetSearchPricePer1k(v float64) *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
@@ -3859,6 +4324,62 @@ func (u *GroupUpsertOne) UpdateSearchPricePer1k() *GroupUpsertOne {
 func (u *GroupUpsertOne) ClearSearchPricePer1k() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.ClearSearchPricePer1k()
+	})
+}
+
+// SetFetchPricePer1k sets the "fetch_price_per_1k" field.
+func (u *GroupUpsertOne) SetFetchPricePer1k(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetFetchPricePer1k(v)
+	})
+}
+
+// AddFetchPricePer1k adds v to the "fetch_price_per_1k" field.
+func (u *GroupUpsertOne) AddFetchPricePer1k(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddFetchPricePer1k(v)
+	})
+}
+
+// UpdateFetchPricePer1k sets the "fetch_price_per_1k" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateFetchPricePer1k() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateFetchPricePer1k()
+	})
+}
+
+// ClearFetchPricePer1k clears the value of the "fetch_price_per_1k" field.
+func (u *GroupUpsertOne) ClearFetchPricePer1k() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearFetchPricePer1k()
+	})
+}
+
+// SetOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field.
+func (u *GroupUpsertOne) SetOcrPricePer1kPages(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetOcrPricePer1kPages(v)
+	})
+}
+
+// AddOcrPricePer1kPages adds v to the "ocr_price_per_1k_pages" field.
+func (u *GroupUpsertOne) AddOcrPricePer1kPages(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddOcrPricePer1kPages(v)
+	})
+}
+
+// UpdateOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateOcrPricePer1kPages() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateOcrPricePer1kPages()
+	})
+}
+
+// ClearOcrPricePer1kPages clears the value of the "ocr_price_per_1k_pages" field.
+func (u *GroupUpsertOne) ClearOcrPricePer1kPages() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearOcrPricePer1kPages()
 	})
 }
 
@@ -4247,6 +4768,20 @@ func (u *GroupUpsertOne) UpdateReturnRequestedModel() *GroupUpsertOne {
 	})
 }
 
+// SetSaveResponseMsgID sets the "save_response_msg_id" field.
+func (u *GroupUpsertOne) SetSaveResponseMsgID(v bool) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetSaveResponseMsgID(v)
+	})
+}
+
+// UpdateSaveResponseMsgID sets the "save_response_msg_id" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateSaveResponseMsgID() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateSaveResponseMsgID()
+	})
+}
+
 // SetAllowLive sets the "allow_live" field.
 func (u *GroupUpsertOne) SetAllowLive(v bool) *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
@@ -4286,6 +4821,62 @@ func (u *GroupUpsertOne) SetFreeOpenaiFast(v bool) *GroupUpsertOne {
 func (u *GroupUpsertOne) UpdateFreeOpenaiFast() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateFreeOpenaiFast()
+	})
+}
+
+// SetOpenaiFastMultiplier sets the "openai_fast_multiplier" field.
+func (u *GroupUpsertOne) SetOpenaiFastMultiplier(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetOpenaiFastMultiplier(v)
+	})
+}
+
+// AddOpenaiFastMultiplier adds v to the "openai_fast_multiplier" field.
+func (u *GroupUpsertOne) AddOpenaiFastMultiplier(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddOpenaiFastMultiplier(v)
+	})
+}
+
+// UpdateOpenaiFastMultiplier sets the "openai_fast_multiplier" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateOpenaiFastMultiplier() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateOpenaiFastMultiplier()
+	})
+}
+
+// ClearOpenaiFastMultiplier clears the value of the "openai_fast_multiplier" field.
+func (u *GroupUpsertOne) ClearOpenaiFastMultiplier() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearOpenaiFastMultiplier()
+	})
+}
+
+// SetOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field.
+func (u *GroupUpsertOne) SetOpenaiUltrafastMultiplier(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetOpenaiUltrafastMultiplier(v)
+	})
+}
+
+// AddOpenaiUltrafastMultiplier adds v to the "openai_ultrafast_multiplier" field.
+func (u *GroupUpsertOne) AddOpenaiUltrafastMultiplier(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddOpenaiUltrafastMultiplier(v)
+	})
+}
+
+// UpdateOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateOpenaiUltrafastMultiplier() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateOpenaiUltrafastMultiplier()
+	})
+}
+
+// ClearOpenaiUltrafastMultiplier clears the value of the "openai_ultrafast_multiplier" field.
+func (u *GroupUpsertOne) ClearOpenaiUltrafastMultiplier() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearOpenaiUltrafastMultiplier()
 	})
 }
 
@@ -4489,6 +5080,48 @@ func (u *GroupUpsertOne) AddProfitSafetyBuffer(v float64) *GroupUpsertOne {
 func (u *GroupUpsertOne) UpdateProfitSafetyBuffer() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateProfitSafetyBuffer()
+	})
+}
+
+// SetSubsiteDistributable sets the "subsite_distributable" field.
+func (u *GroupUpsertOne) SetSubsiteDistributable(v bool) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetSubsiteDistributable(v)
+	})
+}
+
+// UpdateSubsiteDistributable sets the "subsite_distributable" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateSubsiteDistributable() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateSubsiteDistributable()
+	})
+}
+
+// SetSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field.
+func (u *GroupUpsertOne) SetSubsiteMinRateMultiplier(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetSubsiteMinRateMultiplier(v)
+	})
+}
+
+// AddSubsiteMinRateMultiplier adds v to the "subsite_min_rate_multiplier" field.
+func (u *GroupUpsertOne) AddSubsiteMinRateMultiplier(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddSubsiteMinRateMultiplier(v)
+	})
+}
+
+// UpdateSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateSubsiteMinRateMultiplier() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateSubsiteMinRateMultiplier()
+	})
+}
+
+// ClearSubsiteMinRateMultiplier clears the value of the "subsite_min_rate_multiplier" field.
+func (u *GroupUpsertOne) ClearSubsiteMinRateMultiplier() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearSubsiteMinRateMultiplier()
 	})
 }
 
@@ -4913,6 +5546,20 @@ func (u *GroupUpsertBulk) SetSubscriptionType(v string) *GroupUpsertBulk {
 func (u *GroupUpsertBulk) UpdateSubscriptionType() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateSubscriptionType()
+	})
+}
+
+// SetDailyResetMode sets the "daily_reset_mode" field.
+func (u *GroupUpsertBulk) SetDailyResetMode(v string) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetDailyResetMode(v)
+	})
+}
+
+// UpdateDailyResetMode sets the "daily_reset_mode" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateDailyResetMode() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateDailyResetMode()
 	})
 }
 
@@ -5378,6 +6025,41 @@ func (u *GroupUpsertBulk) ClearWebSearchPricePerCall() *GroupUpsertBulk {
 	})
 }
 
+// SetToolRateIndependent sets the "tool_rate_independent" field.
+func (u *GroupUpsertBulk) SetToolRateIndependent(v bool) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetToolRateIndependent(v)
+	})
+}
+
+// UpdateToolRateIndependent sets the "tool_rate_independent" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateToolRateIndependent() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateToolRateIndependent()
+	})
+}
+
+// SetToolRateMultiplier sets the "tool_rate_multiplier" field.
+func (u *GroupUpsertBulk) SetToolRateMultiplier(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetToolRateMultiplier(v)
+	})
+}
+
+// AddToolRateMultiplier adds v to the "tool_rate_multiplier" field.
+func (u *GroupUpsertBulk) AddToolRateMultiplier(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddToolRateMultiplier(v)
+	})
+}
+
+// UpdateToolRateMultiplier sets the "tool_rate_multiplier" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateToolRateMultiplier() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateToolRateMultiplier()
+	})
+}
+
 // SetSearchPricePer1k sets the "search_price_per_1k" field.
 func (u *GroupUpsertBulk) SetSearchPricePer1k(v float64) *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
@@ -5403,6 +6085,62 @@ func (u *GroupUpsertBulk) UpdateSearchPricePer1k() *GroupUpsertBulk {
 func (u *GroupUpsertBulk) ClearSearchPricePer1k() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.ClearSearchPricePer1k()
+	})
+}
+
+// SetFetchPricePer1k sets the "fetch_price_per_1k" field.
+func (u *GroupUpsertBulk) SetFetchPricePer1k(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetFetchPricePer1k(v)
+	})
+}
+
+// AddFetchPricePer1k adds v to the "fetch_price_per_1k" field.
+func (u *GroupUpsertBulk) AddFetchPricePer1k(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddFetchPricePer1k(v)
+	})
+}
+
+// UpdateFetchPricePer1k sets the "fetch_price_per_1k" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateFetchPricePer1k() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateFetchPricePer1k()
+	})
+}
+
+// ClearFetchPricePer1k clears the value of the "fetch_price_per_1k" field.
+func (u *GroupUpsertBulk) ClearFetchPricePer1k() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearFetchPricePer1k()
+	})
+}
+
+// SetOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field.
+func (u *GroupUpsertBulk) SetOcrPricePer1kPages(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetOcrPricePer1kPages(v)
+	})
+}
+
+// AddOcrPricePer1kPages adds v to the "ocr_price_per_1k_pages" field.
+func (u *GroupUpsertBulk) AddOcrPricePer1kPages(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddOcrPricePer1kPages(v)
+	})
+}
+
+// UpdateOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateOcrPricePer1kPages() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateOcrPricePer1kPages()
+	})
+}
+
+// ClearOcrPricePer1kPages clears the value of the "ocr_price_per_1k_pages" field.
+func (u *GroupUpsertBulk) ClearOcrPricePer1kPages() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearOcrPricePer1kPages()
 	})
 }
 
@@ -5791,6 +6529,20 @@ func (u *GroupUpsertBulk) UpdateReturnRequestedModel() *GroupUpsertBulk {
 	})
 }
 
+// SetSaveResponseMsgID sets the "save_response_msg_id" field.
+func (u *GroupUpsertBulk) SetSaveResponseMsgID(v bool) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetSaveResponseMsgID(v)
+	})
+}
+
+// UpdateSaveResponseMsgID sets the "save_response_msg_id" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateSaveResponseMsgID() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateSaveResponseMsgID()
+	})
+}
+
 // SetAllowLive sets the "allow_live" field.
 func (u *GroupUpsertBulk) SetAllowLive(v bool) *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
@@ -5830,6 +6582,62 @@ func (u *GroupUpsertBulk) SetFreeOpenaiFast(v bool) *GroupUpsertBulk {
 func (u *GroupUpsertBulk) UpdateFreeOpenaiFast() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateFreeOpenaiFast()
+	})
+}
+
+// SetOpenaiFastMultiplier sets the "openai_fast_multiplier" field.
+func (u *GroupUpsertBulk) SetOpenaiFastMultiplier(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetOpenaiFastMultiplier(v)
+	})
+}
+
+// AddOpenaiFastMultiplier adds v to the "openai_fast_multiplier" field.
+func (u *GroupUpsertBulk) AddOpenaiFastMultiplier(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddOpenaiFastMultiplier(v)
+	})
+}
+
+// UpdateOpenaiFastMultiplier sets the "openai_fast_multiplier" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateOpenaiFastMultiplier() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateOpenaiFastMultiplier()
+	})
+}
+
+// ClearOpenaiFastMultiplier clears the value of the "openai_fast_multiplier" field.
+func (u *GroupUpsertBulk) ClearOpenaiFastMultiplier() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearOpenaiFastMultiplier()
+	})
+}
+
+// SetOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field.
+func (u *GroupUpsertBulk) SetOpenaiUltrafastMultiplier(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetOpenaiUltrafastMultiplier(v)
+	})
+}
+
+// AddOpenaiUltrafastMultiplier adds v to the "openai_ultrafast_multiplier" field.
+func (u *GroupUpsertBulk) AddOpenaiUltrafastMultiplier(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddOpenaiUltrafastMultiplier(v)
+	})
+}
+
+// UpdateOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateOpenaiUltrafastMultiplier() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateOpenaiUltrafastMultiplier()
+	})
+}
+
+// ClearOpenaiUltrafastMultiplier clears the value of the "openai_ultrafast_multiplier" field.
+func (u *GroupUpsertBulk) ClearOpenaiUltrafastMultiplier() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearOpenaiUltrafastMultiplier()
 	})
 }
 
@@ -6033,6 +6841,48 @@ func (u *GroupUpsertBulk) AddProfitSafetyBuffer(v float64) *GroupUpsertBulk {
 func (u *GroupUpsertBulk) UpdateProfitSafetyBuffer() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateProfitSafetyBuffer()
+	})
+}
+
+// SetSubsiteDistributable sets the "subsite_distributable" field.
+func (u *GroupUpsertBulk) SetSubsiteDistributable(v bool) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetSubsiteDistributable(v)
+	})
+}
+
+// UpdateSubsiteDistributable sets the "subsite_distributable" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateSubsiteDistributable() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateSubsiteDistributable()
+	})
+}
+
+// SetSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field.
+func (u *GroupUpsertBulk) SetSubsiteMinRateMultiplier(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetSubsiteMinRateMultiplier(v)
+	})
+}
+
+// AddSubsiteMinRateMultiplier adds v to the "subsite_min_rate_multiplier" field.
+func (u *GroupUpsertBulk) AddSubsiteMinRateMultiplier(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddSubsiteMinRateMultiplier(v)
+	})
+}
+
+// UpdateSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateSubsiteMinRateMultiplier() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateSubsiteMinRateMultiplier()
+	})
+}
+
+// ClearSubsiteMinRateMultiplier clears the value of the "subsite_min_rate_multiplier" field.
+func (u *GroupUpsertBulk) ClearSubsiteMinRateMultiplier() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearSubsiteMinRateMultiplier()
 	})
 }
 

@@ -9,8 +9,8 @@
 
       <!-- Settings Form -->
       <UForm v-else :state="form" :disabled="saving" class="space-y-6" novalidate @submit="saveSettings">
-        <!-- Toolbar: tab bar on the left, the form save action on the right (template settings toolbar) -->
-        <div class="settings-toolbar relative z-10 flex min-h-14 flex-wrap items-center gap-3 border-b border-default bg-(--ui-bg) px-1 py-1">
+        <!-- Toolbar: sticky translucent tab bar on the left, the form save action on the right -->
+        <div class="settings-toolbar sticky top-0 z-20 flex min-h-14 flex-wrap items-center gap-3 border-b border-default bg-(--ui-bg)/90 px-1 py-1 backdrop-blur-md">
           <UTabs
             :model-value="activeTab"
             :items="settingsTabItems"
@@ -44,6 +44,9 @@
         <!-- Tab: Security — Admin API Key -->
         <div v-show="activeTab === 'security'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
           <GatewayIPNoticeSettings />
+          <KeyRotationRiskAckSettings />
+          <!-- 分权管理密钥：多 key、范围/过期/IP 白名单/撤销审计 -->
+          <AdminAccessKeysSettings />
           <!-- Admin API Key Settings -->
           <SettingsSection
             id="settings-admin-api-key"
@@ -72,18 +75,14 @@
                   :in-summary="false"
                 >
                   <template #control>
-                    <UButton
-                      :loading="adminApiKeyOperating"
-                      @click="createAdminApiKey"
-                      :disabled="adminApiKeyOperating"
-                      size="sm"
-                    >
-                      {{
-                        adminApiKeyOperating
-                          ? t("admin.settings.adminApiKey.creating")
-                          : t("admin.settings.adminApiKey.create")
-                      }}
-                    </UButton>
+                    <UBadge color="neutral" variant="subtle" size="sm">
+                      {{ t("admin.settings.adminApiKey.retiredBadge") }}
+                    </UBadge>
+                  </template>
+                  <template #status>
+                    <p class="pb-3 text-sm text-muted">
+                      {{ t("admin.settings.adminApiKey.retiredHint") }}
+                    </p>
                   </template>
                 </SettingRow>
               </SettingGroup>
@@ -97,29 +96,21 @@
                   :in-summary="false"
                 >
                   <template #control>
-                    <div class="flex gap-2">
-                      <UButton
-                        @click="regenerateAdminApiKey"
-                        :disabled="adminApiKeyOperating"
-                        color="neutral"
-                        variant="outline"
-                        size="sm"
-                      >
-                        {{
-                          adminApiKeyOperating
-                            ? t("admin.settings.adminApiKey.regenerating")
-                            : t("admin.settings.adminApiKey.regenerate")
-                        }}
-                      </UButton>
-                      <UButton
-                        @click="deleteAdminApiKey"
-                        :disabled="adminApiKeyOperating"
-                        color="error"
-                        variant="soft"
-                        size="sm"
-                      >
-                        {{ t("admin.settings.adminApiKey.delete") }}
-                      </UButton>
+                    <div class="flex flex-col gap-2">
+                      <div class="flex gap-2">
+                        <UButton
+                          @click="deleteAdminApiKey"
+                          :disabled="adminApiKeyOperating"
+                          color="error"
+                          variant="soft"
+                          size="sm"
+                        >
+                          {{ t("admin.settings.adminApiKey.delete") }}
+                        </UButton>
+                      </div>
+                      <p class="text-sm text-muted">
+                        {{ t("admin.settings.adminApiKey.retiredHint") }}
+                      </p>
                     </div>
                   </template>
                   <!-- Newly Generated Key Display: live state, never folded away -->
@@ -130,7 +121,7 @@
                       </p>
                       <div class="flex items-center gap-2">
                         <code
-                          class="min-w-0 flex-1 select-all break-all rounded-sm border border-success/30 bg-default px-3 py-2 font-mono text-sm"
+                          class="min-w-0 flex-1 select-all wrap-anywhere rounded-sm border border-success/30 bg-default px-3 py-2 font-mono text-sm"
                         >
                           {{ newAdminApiKey }}
                         </code>
@@ -366,6 +357,19 @@
                   :on="rectifierForm.enabled">
                   <template #control>
                     <Toggle v-model="rectifierForm.enabled" />
+                  </template>
+                </SettingRow>
+                <!-- Anthropic thinking rewrite: default off = verbatim passthrough.
+                     Kept outside the master-switch block so it stays visible and
+                     independently controllable. -->
+                <SettingRow
+                  :label="t('admin.settings.rectifier.anthropicThinkingRewrite')"
+                  :hint="t('admin.settings.rectifier.anthropicThinkingRewriteHint')"
+                  :on="rectifierForm.anthropic_thinking_rewrite_enabled">
+                  <template #control>
+                    <Toggle
+                      v-model="rectifierForm.anthropic_thinking_rewrite_enabled"
+                      data-testid="rectifier-anthropic-thinking-rewrite" />
                   </template>
                 </SettingRow>
                 <!-- Sub-toggles (only show when master is enabled) -->
@@ -945,6 +949,8 @@
                     </span>
                     <span class="block mt-1">
                       {{ t( "admin.settings.registration.emailSuffixWhitelistInputHint", ) }}
+              <!-- Exact Email Blacklist -->
+              <RegistrationEmailBlacklistEditor />
                     </span>
                   </template>
                   <template #fields>
@@ -1098,11 +1104,11 @@
                             : t("admin.settings.security.passkeyNotConfigured")
                         }}
                       </p>
-                      <p class="break-all text-muted">
+                      <p class="wrap-anywhere text-muted">
                         {{ t("admin.settings.security.passkeyRPID") }}:
                         {{ form.passkey_rp_id || t("admin.settings.security.passkeyValueNotConfigured") }}
                       </p>
-                      <p class="break-all text-muted">
+                      <p class="wrap-anywhere text-muted">
                         {{ t("admin.settings.security.passkeyOrigins") }}:
                         {{
                           form.passkey_rp_origins.length > 0
@@ -1128,6 +1134,15 @@
                   :on="form.step_up_enabled">
                   <template #control>
                     <Toggle v-model="form.step_up_enabled" />
+                  </template>
+                </SettingRow>
+                <!-- 登录首步凭据无效挑战稳定伪装（审计 A-P1-02，默认关闭） -->
+                <SettingRow
+                  :label="t('admin.settings.security.loginShapeDisguise')"
+                  :hint="t('admin.settings.security.loginShapeDisguiseHint')"
+                  :on="form.login_shape_disguise_enabled">
+                  <template #control>
+                    <Toggle v-model="form.login_shape_disguise_enabled" data-testid="login-shape-disguise-toggle" />
                   </template>
                 </SettingRow>
                 <!-- 会话 IP/UA 绑定 -->
@@ -1343,6 +1358,137 @@
             </SettingPanel>
           </SettingsSection>
 
+          <!-- Admin 401/403 Probe Alert Settings -->
+          <SettingsSection
+            id="settings-admin-auth-probe"
+            :title="t('admin.settings.adminAuthProbe.title')"
+            :description="t('admin.settings.adminAuthProbe.description')"
+            :loading="adminAuthProbeLoading"
+          >
+            <template #actions>
+              <UButton
+                :loading="adminAuthProbeSaving"
+                data-testid="admin-auth-probe-save"
+                @click="saveAdminAuthProbeSettings"
+                :disabled="adminAuthProbeSaving"
+              >
+                {{ adminAuthProbeSaving ? t("common.saving") : t("common.save") }}
+              </UButton>
+            </template>
+            <SettingPanel hide-summary>
+              <UAlert
+                color="warning"
+                variant="subtle"
+                icon="i-lucide-shield-alert"
+                :description="t('admin.settings.adminAuthProbe.privacyNote')"
+              />
+              <SettingGroup>
+                <SettingRow
+                  :label="t('admin.settings.adminAuthProbe.enabled')"
+                  :hint="t('admin.settings.adminAuthProbe.enabledHint')"
+                  :on="adminAuthProbeForm.enabled">
+                  <template #control>
+                    <Toggle v-model="adminAuthProbeForm.enabled" data-testid="admin-auth-probe-enabled" />
+                  </template>
+                </SettingRow>
+                <template v-if="adminAuthProbeForm.enabled">
+                  <SettingRow
+                    :label="t('admin.settings.adminAuthProbe.threshold')"
+                    :hint="t('admin.settings.adminAuthProbe.thresholdHint')"
+                    :on="true"
+                    :in-summary="false"
+                    persistent-summary
+                    :summary="String(adminAuthProbeForm.threshold)">
+                    <template #fields>
+                      <div class="flex items-center gap-2">
+                        <UInput
+                          v-model.number="adminAuthProbeForm.threshold"
+                          data-testid="admin-auth-probe-threshold"
+                          type="number"
+                          min="1"
+                          max="100000"
+                          class="w-32"
+                        />
+                        <span class="text-sm text-muted">
+                          {{ t("admin.settings.adminAuthProbe.times") }}
+                        </span>
+                      </div>
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.adminAuthProbe.distinctPaths')"
+                    :hint="t('admin.settings.adminAuthProbe.distinctPathsHint')"
+                    :on="true"
+                    :in-summary="false"
+                    persistent-summary
+                    :summary="String(adminAuthProbeForm.distinct_paths)">
+                    <template #fields>
+                      <div class="flex items-center gap-2">
+                        <UInput
+                          v-model.number="adminAuthProbeForm.distinct_paths"
+                          data-testid="admin-auth-probe-distinct-paths"
+                          type="number"
+                          min="1"
+                          max="10000"
+                          class="w-32"
+                        />
+                        <span class="text-sm text-muted">
+                          {{ t("admin.settings.adminAuthProbe.pathsUnit") }}
+                        </span>
+                      </div>
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.adminAuthProbe.windowMinutes')"
+                    :hint="t('admin.settings.adminAuthProbe.windowMinutesHint')"
+                    :on="true"
+                    :in-summary="false"
+                    persistent-summary
+                    :summary="String(adminAuthProbeForm.window_minutes)">
+                    <template #fields>
+                      <div class="flex items-center gap-2">
+                        <UInput
+                          v-model.number="adminAuthProbeForm.window_minutes"
+                          data-testid="admin-auth-probe-window-minutes"
+                          type="number"
+                          min="1"
+                          max="1440"
+                          class="w-32"
+                        />
+                        <span class="text-sm text-muted">
+                          {{ t("admin.settings.adminAuthProbe.minutesUnit") }}
+                        </span>
+                      </div>
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.adminAuthProbe.cooldownMinutes')"
+                    :hint="t('admin.settings.adminAuthProbe.cooldownMinutesHint')"
+                    :on="true"
+                    :in-summary="false"
+                    persistent-summary
+                    :summary="String(adminAuthProbeForm.cooldown_minutes)">
+                    <template #fields>
+                      <div class="flex items-center gap-2">
+                        <UInput
+                          v-model.number="adminAuthProbeForm.cooldown_minutes"
+                          data-testid="admin-auth-probe-cooldown-minutes"
+                          type="number"
+                          min="1"
+                          max="1440"
+                          class="w-32"
+                        />
+                        <span class="text-sm text-muted">
+                          {{ t("admin.settings.adminAuthProbe.minutesUnit") }}
+                        </span>
+                      </div>
+                    </template>
+                  </SettingRow>
+                </template>
+              </SettingGroup>
+            </SettingPanel>
+          </SettingsSection>
+
           <!-- 人机验证 Settings -->
           <SettingsSection
             id="settings-captcha"
@@ -1365,7 +1511,7 @@
                       <SettingGroup>
                         <SettingRow class="settings-row-stack" :label="t('admin.settings.captcha.provider')" :on="true" :in-summary="false">
                           <template #control>
-                            <div class="settings-segmented" role="group" :aria-label="t('admin.settings.captcha.provider')">
+                            <div class="settings-segmented rounded-lg" role="group" :aria-label="t('admin.settings.captcha.provider')">
                               <UButton
                                 data-testid="captcha-provider-turnstile"
                                 @click="selectCaptchaProvider('turnstile')"
@@ -1448,7 +1594,7 @@
                             :in-summary="false"
                           >
                             <template #control>
-                              <div class="settings-segmented" role="group" :aria-label="t('admin.settings.tencentCaptcha.region')">
+                              <div class="settings-segmented rounded-lg" role="group" :aria-label="t('admin.settings.tencentCaptcha.region')">
                                 <UButton
                                   data-testid="tencent-captcha-region-cn"
                                   @click="form.tencent_captcha_region = 'cn'"
@@ -1584,7 +1730,7 @@
                           :in-summary="false"
                         >
                           <template #control>
-                            <div class="settings-segmented" role="group" :aria-label="t('admin.settings.aliyunCaptcha.region')">
+                            <div class="settings-segmented rounded-lg" role="group" :aria-label="t('admin.settings.aliyunCaptcha.region')">
                               <UButton
                                 @click="form.aliyun_captcha_region = 'cn'"
                                 color="neutral"
@@ -1787,7 +1933,7 @@
                               </UButton>
                               <code
                                 v-if="linuxdoRedirectUrlSuggestion"
-                                class="select-all break-all rounded-sm bg-elevated px-2 py-1 font-mono text-xs text-toned"
+                                class="select-all wrap-anywhere rounded-sm bg-elevated px-2 py-1 font-mono text-xs text-toned"
                               >
                                 {{ linuxdoRedirectUrlSuggestion }}
                               </code>
@@ -1922,7 +2068,7 @@
                           </UButton>
                           <code
                             v-if="githubOAuthRedirectUrlSuggestion"
-                            class="select-all break-all rounded-sm bg-elevated px-2 py-1 font-mono text-xs text-toned"
+                            class="select-all wrap-anywhere rounded-sm bg-elevated px-2 py-1 font-mono text-xs text-toned"
                           >
                             {{ githubOAuthRedirectUrlSuggestion }}
                           </code>
@@ -2030,7 +2176,7 @@
                           </UButton>
                           <code
                             v-if="googleOAuthRedirectUrlSuggestion"
-                            class="select-all break-all rounded-sm bg-elevated px-2 py-1 font-mono text-xs text-toned"
+                            class="select-all wrap-anywhere rounded-sm bg-elevated px-2 py-1 font-mono text-xs text-toned"
                           >
                             {{ googleOAuthRedirectUrlSuggestion }}
                           </code>
@@ -2321,7 +2467,7 @@
                         </UButton>
                         <code
                           v-if="wechatRedirectUrlSuggestion"
-                          class="select-all break-all rounded-sm bg-elevated px-2 py-1 font-mono text-xs text-toned"
+                          class="select-all wrap-anywhere rounded-sm bg-elevated px-2 py-1 font-mono text-xs text-toned"
                         >
                           {{ wechatRedirectUrlSuggestion }}
                         </code>
@@ -2836,7 +2982,7 @@
                           </UButton>
                           <code
                             v-if="oidcRedirectUrlSuggestion"
-                            class="select-all break-all rounded-sm bg-elevated px-2 py-1 font-mono text-xs text-toned"
+                            class="select-all wrap-anywhere rounded-sm bg-elevated px-2 py-1 font-mono text-xs text-toned"
                           >
                             {{ oidcRedirectUrlSuggestion }}
                           </code>
@@ -5041,7 +5187,7 @@
                             "
                           >
                             <template #control>
-                              <div class="settings-segmented" role="group" :aria-label="t( 'admin.settings.site.customEndpoints.visibilityTitle', )">
+                              <div class="settings-segmented rounded-lg" role="group" :aria-label="t( 'admin.settings.site.customEndpoints.visibilityTitle', )">
                                 <UButton
                                   @click="ep.min_recharge = 0"
                                   color="neutral"
@@ -5381,7 +5527,7 @@
                   :on="true"
                   :in-summary="false">
                   <template #control>
-                    <div class="settings-segmented" role="group" :aria-label="localText('展示形式', 'Display mode')">
+                    <div class="settings-segmented rounded-lg" role="group" :aria-label="localText('展示形式', 'Display mode')">
                       <UButton
                         icon="i-lucide-shield"
                         @click="form.login_agreement_mode = 'modal'"
@@ -6580,20 +6726,8 @@
         </div>
 
         <div v-show="activeTab === 'email'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
-          <!-- Email disabled hint - show when email_verify_enabled is off. A notice, not a settings card:
-               there is nothing to configure here until email verification is switched on. -->
-          <UAlert
-            v-if="!form.email_verify_enabled"
-            color="neutral"
-            variant="subtle"
-            icon="i-lucide-mail-x"
-            :title="t('admin.settings.emailTabDisabledTitle')"
-            :description="t('admin.settings.emailTabDisabledHint')"
-          />
-
-          <!-- SMTP Settings - Only show when email verification is enabled -->
+          <!-- SMTP Settings (independent of registration email_verify_enabled so balance/ticket/expiry notifications work with email verification off) -->
           <SettingsSection
-            v-if="form.email_verify_enabled"
             id="settings-smtp"
             :title="t('admin.settings.smtp.title')"
             :description="t('admin.settings.smtp.description')"
@@ -6740,9 +6874,9 @@
             </SettingPanel>
           </SettingsSection>
 
-          <!-- Send Test Email - Only show when email verification is enabled -->
+          <!-- Send Test Email -->
           <SettingsSection
-            v-if="form.email_verify_enabled"
+            id="settings-test-email"
             :title="t('admin.settings.testEmail.title')"
             :description="t('admin.settings.testEmail.description')"
           >
@@ -7025,14 +7159,18 @@ import GitHubMark from "@/components/auth/GitHubMark.vue";
 import GoogleMark from "@/components/auth/GoogleMark.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
 import GatewayIPNoticeSettings from "@/views/admin/settings/GatewayIPNoticeSettings.vue";
+import KeyRotationRiskAckSettings from "@/views/admin/settings/KeyRotationRiskAckSettings.vue";
+import RegistrationEmailBlacklistEditor from "@/components/admin/settings/RegistrationEmailBlacklistEditor.vue";
 import OpenAIFastPolicyUserSelector from "@/views/admin/settings/OpenAIFastPolicyUserSelector.vue";
 import { useClipboard } from "@/composables/useClipboard";
 import {
   useStepUp,
   isStepUpCancelled,
   isStepUpBlocked,
+  isStepUpUnavailable,
   stepUpBlockReason,
 } from "@/composables/useStepUp";
+import AdminAccessKeysSettings from "@/components/admin/settings/AdminAccessKeysSettings.vue";
 import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
 import { affiliatesAPI, type AffiliateAdminEntry, type SimpleUser as AffiliateSimpleUser } from "@/api/admin/affiliates";
 import type {
@@ -7247,6 +7385,17 @@ const panelRateLimitForm = reactive({
   public_ip_rpm: 300,
 });
 
+// Admin 401/403 探测告警 状态
+const adminAuthProbeLoading = ref(true);
+const adminAuthProbeSaving = ref(false);
+const adminAuthProbeForm = reactive({
+  enabled: true,
+  threshold: 30,
+  distinct_paths: 10,
+  window_minutes: 5,
+  cooldown_minutes: 5,
+});
+
 // Stream Timeout 状态
 const streamTimeoutLoading = ref(true);
 const streamTimeoutSaving = ref(false);
@@ -7267,6 +7416,8 @@ const rectifierForm = reactive({
   thinking_budget_enabled: true,
   apikey_signature_enabled: false,
   apikey_signature_patterns: [] as string[],
+  // 默认关闭：thinking 参数原样透传，与上游直连一致
+  anthropic_thinking_rewrite_enabled: false,
 });
 
 // Beta Policy 状态
@@ -7786,6 +7937,7 @@ const form = reactive<SettingsForm>({
   passkey_rp_origins: [],
   session_binding_enabled: false,
   step_up_enabled: false,
+  login_shape_disguise_enabled: false,
   audit_log_retention_days: 180,
   login_agreement_enabled: false,
   login_agreement_mode: "modal",
@@ -9374,6 +9526,7 @@ function buildSettingsPayload(): UpdateSettingsRequest {
       passkey_enabled: form.passkey_enabled,
       session_binding_enabled: form.session_binding_enabled,
       step_up_enabled: form.step_up_enabled,
+      login_shape_disguise_enabled: form.login_shape_disguise_enabled,
       // 清空数字框时 v-model.number 会得到空串，后端 int 字段解析空串会 400 拒绝整次保存；
       // 空/非法值回退默认 180（与后端 parseAuditLogRetentionDays("") 语义一致，0 仍表示永久保留）。
       audit_log_retention_days: Number.isFinite(form.audit_log_retention_days)
@@ -10093,37 +10246,17 @@ async function loadAdminApiKey() {
   }
 }
 
-async function createAdminApiKey() {
-  adminApiKeyOperating.value = true;
-  try {
-    const result = await adminAPI.settings.regenerateAdminApiKey();
-    newAdminApiKey.value = result.key;
-    adminApiKeyExists.value = true;
-    adminApiKeyMasked.value =
-      result.key.substring(0, 10) + "..." + result.key.slice(-4);
-    appStore.showSuccess(t("admin.settings.adminApiKey.keyGenerated"));
-  } catch (error: unknown) {
-    appStore.showError(extractApiErrorMessage(error, t("common.error")));
-  } finally {
-    adminApiKeyOperating.value = false;
-  }
-}
-
-async function regenerateAdminApiKey() {
-  if (!confirm(t("admin.settings.adminApiKey.regenerateConfirm"))) return;
-  await createAdminApiKey();
-}
-
 async function deleteAdminApiKey() {
   if (!confirm(t("admin.settings.adminApiKey.deleteConfirm"))) return;
   adminApiKeyOperating.value = true;
   try {
-    await adminAPI.settings.deleteAdminApiKey();
+    await settingsStepUp.run(() => adminAPI.settings.deleteAdminApiKey());
     adminApiKeyExists.value = false;
     adminApiKeyMasked.value = "";
     newAdminApiKey.value = "";
     appStore.showSuccess(t("admin.settings.adminApiKey.keyDeleted"));
   } catch (error: unknown) {
+    if (isStepUpCancelled(error)) return;
     appStore.showError(extractApiErrorMessage(error, t("common.error")));
   } finally {
     adminApiKeyOperating.value = false;
@@ -10277,6 +10410,43 @@ async function savePanelRateLimitSettings() {
   }
 }
 
+// Admin 401/403 探测告警方法
+async function loadAdminAuthProbeSettings() {
+  adminAuthProbeLoading.value = true;
+  try {
+    const settings = await adminAPI.settings.getAdminAuthProbeSettings();
+    Object.assign(adminAuthProbeForm, settings);
+  } catch (_error: unknown) {
+    // Silent fail - settings will use defaults
+  } finally {
+    adminAuthProbeLoading.value = false;
+  }
+}
+
+async function saveAdminAuthProbeSettings() {
+  adminAuthProbeSaving.value = true;
+  try {
+    const updated = await adminAPI.settings.updateAdminAuthProbeSettings({
+      enabled: adminAuthProbeForm.enabled,
+      threshold: adminAuthProbeForm.threshold,
+      distinct_paths: adminAuthProbeForm.distinct_paths,
+      window_minutes: adminAuthProbeForm.window_minutes,
+      cooldown_minutes: adminAuthProbeForm.cooldown_minutes,
+    });
+    Object.assign(adminAuthProbeForm, updated);
+    appStore.showSuccess(t("admin.settings.adminAuthProbe.saved"));
+  } catch (error: unknown) {
+    appStore.showError(
+      extractApiErrorMessage(
+        error,
+        t("admin.settings.adminAuthProbe.saveFailed"),
+      ),
+    );
+  } finally {
+    adminAuthProbeSaving.value = false;
+  }
+}
+
 // Rate Limit Cooldown (429) 方法
 async function loadRateLimit429CooldownSettings() {
   rateLimit429CooldownLoading.value = true;
@@ -10376,6 +10546,8 @@ async function saveRectifierSettings() {
       apikey_signature_patterns: rectifierForm.apikey_signature_patterns.filter(
         (p) => p.trim() !== "",
       ),
+      anthropic_thinking_rewrite_enabled:
+        rectifierForm.anthropic_thinking_rewrite_enabled,
     });
     Object.assign(rectifierForm, updated);
     if (!Array.isArray(rectifierForm.apikey_signature_patterns)) {
@@ -10625,18 +10797,49 @@ async function disableProvidersByType(type: string) {
   const matching = providers.value.filter(
     (p) => p.provider_key === type && p.enabled,
   );
-  for (const p of matching) {
-    try {
-      await adminAPI.payment.updateProvider(p.id, { enabled: false });
-      p.enabled = false;
-    } catch (err: unknown) {
-      slog("disable provider failed", p.id, err);
-    }
+  if (matching.length === 0) return;
+  try {
+    // 批量停用共享同一次 step-up 授权：弹一次码，验证通过后整批重试。
+    await settingsStepUp.run(async () => {
+      for (const p of matching) {
+        await adminAPI.payment.updateProvider(p.id, { enabled: false });
+        p.enabled = false;
+      }
+    });
+  } catch (err: unknown) {
+    reportProviderActionError(err, t("common.error"));
   }
 }
 
-function slog(...args: unknown[]) {
-  console.warn("[payment]", ...args);
+/**
+ * 支付服务商写操作的统一失败处理。
+ *
+ * 服务商实例包含支付渠道密钥与生效范围，后端对创建/修改/删除/启停统一要求
+ * step-up 二次验证（机器凭据直接 403）。这里集中处理取消/受限/不可用文案，
+ * 避免每个按钮各写一套，也避免把后端英文原文直接 toast 给管理员。
+ */
+function reportProviderActionError(
+  error: unknown,
+  fallback: string = t("common.error"),
+): void {
+  if (isStepUpCancelled(error)) {
+    appStore.showInfo(t("stepUp.cancelled"));
+    return;
+  }
+  if (isStepUpBlocked(error) || isStepUpUnavailable(error)) {
+    const reason = stepUpBlockReason(error);
+    appStore.showError(
+      reason === "STEP_UP_ADMIN_API_KEY_FORBIDDEN"
+        ? t("stepUp.adminApiKeyForbidden")
+        : reason === "STEP_UP_UNAVAILABLE"
+          ? t("stepUp.unavailable")
+          : t("stepUp.notEnabled"),
+    );
+    return;
+  }
+  appStore.showError(
+    extractI18nErrorMessage(error, t, "payment.errors", fallback),
+  );
 }
 
 const providersLoading = ref(false);
@@ -10837,9 +11040,11 @@ async function handleSaveProvider(payload: Partial<ProviderInstance>) {
     }
 
     if (editingProvider.value) {
-      await adminAPI.payment.updateProvider(editingProvider.value.id, payload);
+      await settingsStepUp.run(() =>
+        adminAPI.payment.updateProvider(editingProvider.value!.id, payload),
+      );
     } else {
-      await adminAPI.payment.createProvider(payload);
+      await settingsStepUp.run(() => adminAPI.payment.createProvider(payload));
     }
     showProviderDialog.value = false;
     // Reload full list (API returns decrypted/formatted data with correct sort order)
@@ -10847,7 +11052,7 @@ async function handleSaveProvider(payload: Partial<ProviderInstance>) {
     // Auto-save settings so provider changes take effect immediately
     await saveSettings();
   } catch (err: unknown) {
-    appStore.showError(extractI18nErrorMessage(err, t, "payment.errors", t("common.error")));
+    reportProviderActionError(err);
   } finally {
     providerSaving.value = false;
   }
@@ -10882,10 +11087,12 @@ async function handleToggleField(
     payload.allow_user_refund = false;
   }
   try {
-    await adminAPI.payment.updateProvider(provider.id, payload);
+    await settingsStepUp.run(() =>
+      adminAPI.payment.updateProvider(provider.id, payload),
+    );
     await loadProviders();
   } catch (err: unknown) {
-    appStore.showError(extractI18nErrorMessage(err, t, "payment.errors", t("common.error")));
+    reportProviderActionError(err);
   }
 }
 
@@ -10908,12 +11115,14 @@ async function handleToggleType(provider: ProviderInstance, type: string) {
     return;
   }
   try {
-    await adminAPI.payment.updateProvider(provider.id, {
-      supported_types: updated,
-    } as any);
+    await settingsStepUp.run(() =>
+      adminAPI.payment.updateProvider(provider.id, {
+        supported_types: updated,
+      } as any),
+    );
     await loadProviders();
   } catch (err: unknown) {
-    appStore.showError(extractI18nErrorMessage(err, t, "payment.errors", t("common.error")));
+    reportProviderActionError(err);
   }
 }
 
@@ -10926,16 +11135,20 @@ async function handleReorderProviders(
   updates: { id: number; sort_order: number }[],
 ) {
   try {
-    await Promise.all(
-      updates.map((u) =>
-        adminAPI.payment.updateProvider(u.id, {
-          sort_order: u.sort_order,
-        } as Partial<ProviderInstance>),
+    // 同一批排序共享一次 step-up 授权：并发 403 合并成一个 TOTP 弹窗，
+    // 验证通过后整批重试一次。
+    await settingsStepUp.run(() =>
+      Promise.all(
+        updates.map((u) =>
+          adminAPI.payment.updateProvider(u.id, {
+            sort_order: u.sort_order,
+          } as Partial<ProviderInstance>),
+        ),
       ),
     );
     await loadProviders();
   } catch (err: unknown) {
-    appStore.showError(extractI18nErrorMessage(err, t, "payment.errors", t("common.error")));
+    reportProviderActionError(err);
     loadProviders();
   }
 }
@@ -10943,12 +11156,14 @@ async function handleReorderProviders(
 async function handleDeleteProvider() {
   if (!deletingProviderId.value) return;
   try {
-    await adminAPI.payment.deleteProvider(deletingProviderId.value);
+    await settingsStepUp.run(() =>
+      adminAPI.payment.deleteProvider(deletingProviderId.value!),
+    );
     appStore.showSuccess(t("common.deleted"));
     showDeleteProviderDialog.value = false;
     loadProviders();
   } catch (err: unknown) {
-    appStore.showError(extractI18nErrorMessage(err, t, "payment.errors", t("common.error")));
+    reportProviderActionError(err);
   }
 }
 
@@ -10961,6 +11176,7 @@ onMounted(() => {
   loadOverloadCooldownSettings();
   loadRateLimit429CooldownSettings();
   loadPanelRateLimitSettings();
+  loadAdminAuthProbeSettings();
   loadStreamTimeoutSettings();
   loadRectifierSettings();
   loadBetaPolicySettings();
@@ -11445,7 +11661,6 @@ watch(
   white-space: nowrap;
   gap: 2px;
   padding: 2px;
-  border-radius: 8px;
   background: var(--ui-bg-elevated);
 }
 
@@ -11533,15 +11748,6 @@ watch(
   @apply h-[42px];
 }
 
-/* ============ 系统设置 Tab 导航 ============ */
-.settings-tabs-shell {
-  @apply sticky z-20 -mx-1 rounded-2xl border border-white/80 bg-white/90 p-1.5 backdrop-blur-xl;
-  top: 4.75rem;
-  box-shadow:
-    0 12px 28px rgb(15 23 42 / 0.07),
-    0 1px 0 rgb(255 255 255 / 0.9) inset;
-}
-
 .settings-toolbar {
   min-width: 0;
 }
@@ -11555,114 +11761,5 @@ watch(
   .settings-toolbar-save {
     min-height: 40px;
   }
-}
-
-.settings-tabs-scroll {
-  @apply overflow-x-auto;
-  -ms-overflow-style: none;
-  scrollbar-width: none;
-}
-
-.settings-tabs-scroll::-webkit-scrollbar {
-  display: none;
-}
-
-.settings-tabs {
-  @apply flex min-w-max items-center gap-1;
-}
-
-.settings-tab {
-  @apply relative isolate flex h-10 min-w-27 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-transparent px-3 text-sm font-medium text-gray-600 outline-hidden transition-colors duration-200 ease-out dark:text-gray-300;
-}
-
-@media (min-width: 768px) {
-  .settings-tabs {
-    @apply min-w-full;
-  }
-
-  .settings-tab {
-    @apply min-w-0 flex-1 basis-0 overflow-hidden px-2 text-[13px];
-  }
-
-  .settings-tab-icon {
-    @apply h-6 w-6;
-  }
-}
-
-.settings-tab::before {
-  @apply absolute inset-0 -z-10 rounded-xl opacity-0 transition-opacity duration-200;
-  content: "";
-  background: linear-gradient(135deg, rgb(248 250 252 / 0.95), rgb(241 245 249 / 0.8));
-}
-
-.settings-tab:hover::before,
-.settings-tab:focus-visible::before {
-  opacity: 1;
-}
-
-.settings-tab:focus-visible {
-  @apply ring-2 ring-primary-500/40 ring-offset-2 ring-offset-white dark:ring-offset-dark-900;
-}
-
-.settings-tab-active {
-  @apply border-primary-200/80 bg-white text-primary-700 shadow-xs dark:border-primary-400/30 dark:bg-dark-700/95 dark:text-primary-200;
-  box-shadow:
-    0 8px 18px rgb(15 23 42 / 0.08),
-    0 1px 0 rgb(255 255 255 / 0.92) inset;
-}
-
-.settings-tab-active::before {
-  opacity: 0;
-}
-
-.settings-tab-active::after {
-  position: absolute;
-  right: 0.75rem;
-  bottom: 0.25rem;
-  left: 0.75rem;
-  height: 2px;
-  border-radius: 9999px;
-  content: "";
-  background: linear-gradient(90deg, #14b8a6, #0ea5e9);
-}
-
-.settings-tab-icon {
-  @apply flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-gray-500 transition-colors duration-200 dark:text-gray-400;
-}
-
-.settings-tab:hover .settings-tab-icon,
-.settings-tab:focus-visible .settings-tab-icon {
-  @apply text-gray-700 dark:text-gray-200;
-}
-
-.settings-tab-active .settings-tab-icon {
-  @apply bg-primary-50 text-primary-600 dark:bg-primary-400/10 dark:text-primary-300;
-}
-
-.settings-tab-label {
-  @apply min-w-0 overflow-hidden text-ellipsis whitespace-nowrap leading-none;
-}
-</style>
-
-<style>
-/* Dark-mode overrides for the settings tabs shell. Kept in an UNSCOPED block
-   because Vue's scoped-CSS compiler was dropping the `:global(.dark) ...`
-   rules in the production build, leaving inactive tabs unreadable on dark. */
-.dark .settings-tabs-shell {
-  border-color: rgb(51 65 85 / 0.65);
-  background: rgb(15 23 42 / 0.86);
-  box-shadow:
-    0 16px 36px rgb(0 0 0 / 0.28),
-    0 1px 0 rgb(255 255 255 / 0.06) inset;
-}
-
-.dark .settings-tab::before {
-  background: linear-gradient(135deg, rgb(30 41 59 / 0.9), rgb(51 65 85 / 0.62));
-}
-
-.dark .settings-tab-active {
-  box-shadow:
-    0 12px 26px rgb(0 0 0 / 0.22),
-    0 1px 0 rgb(255 255 255 / 0.08) inset;
 }
 </style>

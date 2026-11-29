@@ -11,6 +11,7 @@
             <UButton
               icon="i-lucide-plus"
               data-tour="groups-create-btn"
+              class="min-h-11 lg:min-h-8"
               @click="openCreateModal"
             >
               {{ t("admin.groups.createGroup") }}
@@ -20,6 +21,15 @@
         <PageToolbar>
           <UInput
             v-model="searchQuery"
+            type="search"
+            name="admin-groups-search"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+            data-lpignore="true"
+            data-1p-ignore="true"
+            data-form-type="other"
             icon="i-lucide-search"
             :placeholder="t('admin.groups.searchGroups')"
             class="w-96 max-w-full sm:w-72"
@@ -76,7 +86,7 @@
               :loading="loading"
               :title="t('common.refresh')"
               :aria-label="t('common.refresh')"
-              @click="loadGroups"
+              @click="refreshGroups"
             />
             <UDropdownMenu :items="columnMenuItems" :content="{ align: 'end' }">
               <UButton
@@ -151,7 +161,7 @@
           </template>
 
           <template #cell-id="{ value }">
-            <span class="font-mono text-xs text-muted"
+            <span class="font-mono text-xs tabular-nums text-muted"
               >#{{ value }}</span
             >
           </template>
@@ -186,26 +196,12 @@
                     row.weekly_limit_usd != null ||
                     row.monthly_limit_usd != null
                   "
-                  class="flex flex-wrap items-center gap-x-1 gap-y-0.5"
+                  class="flex flex-wrap items-center gap-x-1 gap-y-0.5 tabular-nums"
                 >
                   <span v-if="row.daily_limit_usd != null" class="whitespace-nowrap">
                     <span
-                      v-if="usageLoading"
-                      class="font-medium text-dimmed"
-                      >—</span
-                    >
-                    <span
-                      v-else
-                      :class="
-                        getQuotaUsageClass(
-                          usageMap.get(row.id)?.today_cost ?? 0,
-                          row.daily_limit_usd
-                        )
-                      "
-                      >{{
-                        formatUsd(usageMap.get(row.id)?.today_cost ?? 0)
-                      }}</span
-                    >
+                      :class="getQuotaUsageClass(usageMap?.get(row.id)?.today_cost, row.daily_limit_usd)"
+                    >{{ formatGroupUsageCost(row.id, "today_cost") }}</span>
                     <span class="text-dimmed">
                       / {{ formatUsd(row.daily_limit_usd) }}/{{
                         t("admin.groups.limitDay")
@@ -241,13 +237,16 @@
                 }}</span>
                 <div class="text-dimmed">
                   {{ t("admin.groups.usageTotal") }}
-                  <span class="ml-1 font-medium text-default"
-                    >{{
-                      usageLoading
-                        ? "—"
-                        : formatUsd(usageMap.get(row.id)?.total_cost ?? 0)
-                    }}</span
-                  >
+                  <span class="ml-1 font-medium tabular-nums text-default">{{
+                    formatGroupUsageCost(row.id, "total_cost")
+                  }}</span>
+                  <UBadge
+                    v-if="usageSummaryFailed && usageMap?.has(row.id)"
+                    color="warning"
+                    variant="subtle"
+                    size="sm"
+                    class="ml-1"
+                  >{{ t("admin.groups.usageStale") }}</UBadge>
                 </div>
               </div>
             </div>
@@ -306,39 +305,24 @@
           </template>
 
           <template #cell-usage="{ row }">
-            <div v-if="usageLoading" class="text-xs text-dimmed">—</div>
-            <div v-else class="space-y-0.5 text-xs">
+            <div v-if="usageMap?.has(row.id)" class="space-y-0.5 text-xs">
               <div class="text-muted">
-                <span class="text-dimmed">{{
-                  t("admin.groups.usageToday")
-                }}</span>
-                <span class="ml-1 font-medium text-default"
-                  >${{
-                    formatCost(usageMap.get(row.id)?.today_cost ?? 0)
-                  }}</span
-                >
+                <span class="text-dimmed">{{ t("admin.groups.usageToday") }}</span>
+                <span class="ml-1 font-medium text-default">{{ formatGroupUsageCost(row.id, "today_cost") }}</span>
               </div>
               <div class="text-muted">
-                <span class="text-dimmed">{{
-                  t("admin.groups.usageYesterday")
-                }}</span>
-                <span class="ml-1 font-medium text-default"
-                  >${{
-                    formatCost(usageMap.get(row.id)?.yesterday_cost ?? 0)
-                  }}</span
-                >
+                <span class="text-dimmed">{{ t("admin.groups.usageYesterday") }}</span>
+                <span class="ml-1 font-medium text-default">{{ formatGroupUsageCost(row.id, "yesterday_cost") }}</span>
               </div>
               <div class="text-muted">
-                <span class="text-dimmed">{{
-                  t("admin.groups.usageTotal")
-                }}</span>
-                <span class="ml-1 font-medium text-default"
-                  >${{
-                    formatCost(usageMap.get(row.id)?.total_cost ?? 0)
-                  }}</span
-                >
+                <span class="text-dimmed">{{ t("admin.groups.usageTotal") }}</span>
+                <span class="ml-1 font-medium text-default">{{ formatGroupUsageCost(row.id, "total_cost") }}</span>
               </div>
+              <UBadge v-if="usageSummaryFailed" color="warning" variant="subtle" size="sm">
+                {{ t("admin.groups.usageStale") }}
+              </UBadge>
             </div>
+            <div v-else class="text-xs text-dimmed">{{ missingUsageLabel }}</div>
           </template>
 
           <template #cell-status="{ value }">
@@ -518,42 +502,55 @@
                 <Select
                   v-model="createForm.subscription_type"
                   :options="subscriptionTypeOptions"
+                  data-testid="create-subscription-type"
                 />
               </UFormField>
 
               <!-- Subscription limits (only show when subscription type is selected) -->
               <div
                 v-if="createForm.subscription_type === 'subscription'"
-                class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3"
+                class="mt-4 space-y-4"
               >
-                <UFormField :label="t('admin.groups.subscription.dailyLimit')">
-                  <UInput
-                    v-model.number="createForm.daily_limit_usd"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    :placeholder="t('admin.groups.subscription.noLimit')"
-                    class="w-full"
-                  />
-                </UFormField>
-                <UFormField :label="t('admin.groups.subscription.weeklyLimit')">
-                  <UInput
-                    v-model.number="createForm.weekly_limit_usd"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    :placeholder="t('admin.groups.subscription.noLimit')"
-                    class="w-full"
-                  />
-                </UFormField>
-                <UFormField :label="t('admin.groups.subscription.monthlyLimit')">
-                  <UInput
-                    v-model.number="createForm.monthly_limit_usd"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    :placeholder="t('admin.groups.subscription.noLimit')"
-                    class="w-full"
+                <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  <UFormField :label="t('admin.groups.subscription.dailyLimit')">
+                    <UInput
+                      v-model.number="createForm.daily_limit_usd"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      :placeholder="t('admin.groups.subscription.noLimit')"
+                      class="w-full"
+                    />
+                  </UFormField>
+                  <UFormField :label="t('admin.groups.subscription.weeklyLimit')">
+                    <UInput
+                      v-model.number="createForm.weekly_limit_usd"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      :placeholder="t('admin.groups.subscription.noLimit')"
+                      class="w-full"
+                    />
+                  </UFormField>
+                  <UFormField :label="t('admin.groups.subscription.monthlyLimit')">
+                    <UInput
+                      v-model.number="createForm.monthly_limit_usd"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      :placeholder="t('admin.groups.subscription.noLimit')"
+                      class="w-full"
+                    />
+                  </UFormField>
+                </div>
+                <UFormField
+                  :label="t('admin.groups.subscription.dailyResetMode')"
+                  :help="t('admin.groups.subscription.dailyResetModeHint')"
+                >
+                  <Select
+                    v-model="createForm.daily_reset_mode"
+                    :options="dailyResetModeOptions"
+                    data-testid="create-daily-reset-mode"
                   />
                 </UFormField>
               </div>
@@ -691,7 +688,7 @@
                     class="flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-elevated/50"
                   >
                     <UCheckbox v-model="item.selected" />
-                    <span class="min-w-0 flex-1 break-all text-sm text-default">
+                    <span class="min-w-0 flex-1 wrap-anywhere text-sm text-default">
                       {{ item.id }}
                       <span
                         v-if="item.id.endsWith('*')"
@@ -1104,9 +1101,9 @@
                 </UFormField>
               </div>
             </div>
-            <!-- 搜索单价：所有可能走搜索的平台（Grok / DeepSeek） -->
+            <!-- Grok 搜索单价 -->
             <div
-              v-if="supportsSearchPricing(createForm.platform)"
+              v-if="createForm.platform === 'grok'"
             >
               <h4 class="text-sm font-medium text-default mb-1">
                 {{ t("admin.groups.explicitPricing.title") }}
@@ -1126,10 +1123,138 @@
                     class="w-full"
                   />
                 </UFormField>
-                <UFormField
-                  :label="t('admin.groups.explicitPricing.searchProviderBaseUrl')"
-                  v-if="createForm.platform === 'deepseek'"
-                >
+              </div>
+            </div>
+            <!-- DeepSeek 工具定价（Search / Fetch / OCR / TTS / ASR） -->
+            <div
+              v-if="createForm.platform === 'deepseek'"
+            >
+              <h4 class="text-sm font-medium text-default mb-1">
+                {{ t("admin.groups.explicitPricing.deepseekToolsTitle") }}
+              </h4>
+              <p class="text-xs text-muted mb-3">
+                {{ t("admin.groups.explicitPricing.deepseekToolsHint") }}
+              </p>
+              <div class="mb-4">
+                <UCheckbox
+                  v-model="createForm.tool_rate_independent"
+                  :label="t('admin.groups.explicitPricing.toolRateIndependent')"
+                  data-testid="create-tool-rate-independent"
+                />
+              </div>
+              <UFormField
+                v-if="createForm.tool_rate_independent"
+                :label="t('admin.groups.explicitPricing.toolRateMultiplier')"
+                class="mb-4"
+              >
+                <UInput
+                  v-model.number="createForm.tool_rate_multiplier"
+                  type="number"
+                  step="0.0001"
+                  min="0"
+                  placeholder="1"
+                  data-testid="create-tool-rate-multiplier"
+                  class="w-full"
+                />
+              </UFormField>
+              <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <UFormField :label="t('admin.groups.explicitPricing.deepseekSearchPricePer1k')">
+                  <UInput
+                    v-model.number="createForm.search_price_per_1k"
+                    type="number"
+                    step="0.000001"
+                    min="0"
+                    :placeholder="t('admin.groups.explicitPricing.deepseekSearchPricePlaceholder')"
+                    data-testid="create-search-price"
+                    class="w-full"
+                  />
+                </UFormField>
+                <UFormField :label="t('admin.groups.explicitPricing.deepseekFetchPricePer1k')">
+                  <UInput
+                    v-model.number="createForm.fetch_price_per_1k"
+                    type="number"
+                    step="0.000001"
+                    min="0"
+                    :placeholder="t('admin.groups.explicitPricing.deepseekFetchPricePlaceholder')"
+                    data-testid="create-fetch-price"
+                    class="w-full"
+                  />
+                </UFormField>
+                <UFormField :label="t('admin.groups.explicitPricing.ocrPricePer1kPages')">
+                  <UInput
+                    v-model.number="createForm.ocr_price_per_1k_pages"
+                    type="number"
+                    step="0.000001"
+                    min="0"
+                    :placeholder="t('admin.groups.explicitPricing.ocrPricePlaceholder')"
+                    data-testid="create-ocr-price"
+                    class="w-full"
+                  />
+                </UFormField>
+                <UFormField :label="t('admin.groups.explicitPricing.deepseekTtsPerMillionChars')">
+                  <UInput
+                    v-model.number="createForm.audio_tts_price_per_million_chars"
+                    type="number"
+                    step="0.000001"
+                    min="0"
+                    :placeholder="t('admin.groups.explicitPricing.deepseekTtsPlaceholder')"
+                    data-testid="create-deepseek-tts-price"
+                    class="w-full"
+                  />
+                </UFormField>
+                <UFormField :label="t('admin.groups.explicitPricing.deepseekAsrPerHour')">
+                  <UInput
+                    v-model.number="createForm.audio_stt_price_per_hour"
+                    type="number"
+                    step="0.000001"
+                    min="0"
+                    :placeholder="t('admin.groups.explicitPricing.deepseekAsrPlaceholder')"
+                    data-testid="create-deepseek-asr-price"
+                    class="w-full"
+                  />
+                </UFormField>
+              </div>
+              <div
+                class="mt-3 rounded-lg bg-elevated/50 p-3 text-xs text-default"
+                data-testid="create-deepseek-tool-preview"
+              >
+                <div class="mb-1.5 font-medium">
+                  {{
+                    t("admin.groups.explicitPricing.deepseekToolPreviewTitle", {
+                      multiplier: formatDeepSeekToolAmount(createDeepSeekToolPreview.multiplier),
+                    })
+                  }}
+                </div>
+                <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2 md:grid-cols-3">
+                  <div
+                    v-for="item in createDeepSeekToolPreview.items"
+                    :key="item.model"
+                    class="flex items-center justify-between gap-2 rounded border border-default/60 bg-default/40 px-2.5 py-1.5"
+                    :data-testid="`create-deepseek-preview-${item.model}`"
+                  >
+                    <span class="font-medium text-default">
+                      {{ deepSeekToolShortLabels[item.model] }}
+                      <span
+                        v-if="item.inheritedFromSearch"
+                        class="ml-1 text-[11px] font-normal text-muted"
+                      >
+                        ({{ t("admin.groups.explicitPricing.deepseekToolPreviewInherited") }})
+                      </span>
+                      <span
+                        v-else-if="item.isDefault"
+                        class="ml-1 text-[11px] font-normal text-muted"
+                      >
+                        ({{ t("admin.groups.explicitPricing.deepseekToolPreviewDefault") }})
+                      </span>
+                    </span>
+                    <span class="font-mono tabular-nums text-highlighted">
+                      {{ formatDeepSeekToolPreviewValue(item) }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div class="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+                <UFormField :label="t('admin.groups.explicitPricing.searchProviderBaseUrl')">
                   <UInput
                     v-model="createForm.search_provider_base_url"
                     type="text"
@@ -1138,10 +1263,7 @@
                     class="w-full"
                   />
                 </UFormField>
-                <UFormField
-                  :label="t('admin.groups.explicitPricing.searchProviderApiKey')"
-                  v-if="createForm.platform === 'deepseek'"
-                >
+                <UFormField :label="t('admin.groups.explicitPricing.searchProviderApiKey')">
                   <UInput
                     v-model="createForm.search_provider_api_key"
                     type="password"
@@ -1435,6 +1557,14 @@
                   v-model="createForm.free_openai_fast"
                 />
               </UFormField>
+              <OpenAITierMultiplierFields
+                id-prefix="create"
+                class="mt-5"
+                v-model:fast="createForm.openai_fast_multiplier"
+                v-model:ultrafast="createForm.openai_ultrafast_multiplier"
+                :group-rate="normalizePreviewNumber(createForm.rate_multiplier, 1)"
+                :free-fast="createForm.free_openai_fast"
+              />
             </div>
             <!-- Claude Code 客户端限制（仅 anthropic 平台） -->
             <div v-if="createForm.platform === 'anthropic'">
@@ -1457,6 +1587,22 @@
                   v-model="createForm.fallback_group_id"
                   :options="fallbackGroupOptions"
                   :placeholder="t('admin.groups.claudeCode.noFallback')"
+                />
+              </UFormField>
+              <UFormField
+                :description="createForm.save_response_msg_id
+                  ? t('admin.groups.saveResponseMsgId.enabled')
+                  : t('admin.groups.saveResponseMsgId.disabled')"
+                class="flex items-center justify-between gap-4 mt-4"
+                :ui="{ container: 'mt-0 shrink-0' }"
+              >
+                <template #label>
+                  <span class="inline-flex items-center gap-1">{{ t("admin.groups.saveResponseMsgId.title") }} <GroupFieldHelp :label="t('admin.groups.saveResponseMsgId.title')" :text="t('admin.groups.saveResponseMsgId.tooltip')" /></span>
+                </template>
+                <Toggle
+                  data-testid="create-save-response-msg-id"
+                  :aria-label="t('admin.groups.saveResponseMsgId.title')"
+                  v-model="createForm.save_response_msg_id"
                 />
               </UFormField>
             </div>
@@ -1620,7 +1766,10 @@
                               </span>
                             </div>
                             <!-- 账号搜索输入框 -->
-                            <div class="relative account-search-container">
+                            <div
+                              :ref="(el) => setAccountSearchContainerRef(getCreateRuleSearchKey(rule), el)"
+                              class="relative account-search-container"
+                            >
                               <UInput
                                 v-model=" accountSearchKeyword[getCreateRuleSearchKey(rule)] "
                                 type="text"
@@ -1630,30 +1779,35 @@
                                 class="w-full"
                               />
                               <!-- 搜索结果下拉框 -->
-                              <div
-                                v-if="
-                                  showAccountDropdown[getCreateRuleSearchKey(rule)] &&
-                                  accountSearchResults[getCreateRuleSearchKey(rule)]
-                                    ?.length > 0
-                                "
-                                class="absolute z-50 mt-1 max-h-48 w-full overflow-auto rounded-lg border border-default bg-default shadow-lg"
-                              >
-                                <UButton
-                                  v-for="account in accountSearchResults[ getCreateRuleSearchKey(rule) ]"
-                                  :key="account.id"
-                                  @click="selectAccount(rule, account)"
-                                  :class="{ 'opacity-50': rule.accounts.some( (a) => a.id === account.id, ), }"
-                                  :disabled=" rule.accounts.some((a) => a.id === account.id) "
-                                  color="neutral"
-                                  variant="ghost"
-                                  size="sm"
-                                  block
-                                  class="justify-start"
-                                ><span>{{ account.name }}</span>
-                                  <span class="ml-2 text-xs text-dimmed"
-                                    >#{{ account.id }}</span
-                                  ></UButton>
-                              </div>
+                              <Teleport :to="accountSearchTeleportTargets[getCreateRuleSearchKey(rule)] || 'body'">
+                                <div
+                                  v-if="
+                                    showAccountDropdown[getCreateRuleSearchKey(rule)] &&
+                                    accountSearchResults[getCreateRuleSearchKey(rule)]
+                                      ?.length > 0
+                                  "
+                                  :ref="(el) => setAccountSearchDropdownRef(getCreateRuleSearchKey(rule), el)"
+                                  data-account-search-dropdown
+                                  class="fixed z-50 max-h-48 overflow-auto rounded-lg border border-default bg-default shadow-lg"
+                                  :style="accountSearchDropdownStyles[getCreateRuleSearchKey(rule)]"
+                                >
+                                  <UButton
+                                    v-for="account in accountSearchResults[ getCreateRuleSearchKey(rule) ]"
+                                    :key="account.id"
+                                    @click="selectAccount(rule, account)"
+                                    :class="{ 'opacity-50': rule.accounts.some( (a) => a.id === account.id, ), }"
+                                    :disabled=" rule.accounts.some((a) => a.id === account.id) "
+                                    color="neutral"
+                                    variant="ghost"
+                                    size="sm"
+                                    block
+                                    class="justify-start"
+                                  ><span>{{ account.name }}</span>
+                                    <span class="ml-2 text-xs tabular-nums text-dimmed"
+                                      >#{{ account.id }}</span
+                                    ></UButton>
+                                </div>
+                              </Teleport>
                             </div>
                             <p class="text-xs text-dimmed mt-1">
                               {{ t("admin.groups.modelRouting.accountsHint") }}
@@ -1828,36 +1982,48 @@
               <!-- Subscription limits (only show when subscription type is selected) -->
               <div
                 v-if="editForm.subscription_type === 'subscription'"
-                class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3"
+                class="mt-4 space-y-4"
               >
-                <UFormField :label="t('admin.groups.subscription.dailyLimit')">
-                  <UInput
-                    v-model.number="editForm.daily_limit_usd"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    :placeholder="t('admin.groups.subscription.noLimit')"
-                    class="w-full"
-                  />
-                </UFormField>
-                <UFormField :label="t('admin.groups.subscription.weeklyLimit')">
-                  <UInput
-                    v-model.number="editForm.weekly_limit_usd"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    :placeholder="t('admin.groups.subscription.noLimit')"
-                    class="w-full"
-                  />
-                </UFormField>
-                <UFormField :label="t('admin.groups.subscription.monthlyLimit')">
-                  <UInput
-                    v-model.number="editForm.monthly_limit_usd"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    :placeholder="t('admin.groups.subscription.noLimit')"
-                    class="w-full"
+                <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  <UFormField :label="t('admin.groups.subscription.dailyLimit')">
+                    <UInput
+                      v-model.number="editForm.daily_limit_usd"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      :placeholder="t('admin.groups.subscription.noLimit')"
+                      class="w-full"
+                    />
+                  </UFormField>
+                  <UFormField :label="t('admin.groups.subscription.weeklyLimit')">
+                    <UInput
+                      v-model.number="editForm.weekly_limit_usd"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      :placeholder="t('admin.groups.subscription.noLimit')"
+                      class="w-full"
+                    />
+                  </UFormField>
+                  <UFormField :label="t('admin.groups.subscription.monthlyLimit')">
+                    <UInput
+                      v-model.number="editForm.monthly_limit_usd"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      :placeholder="t('admin.groups.subscription.noLimit')"
+                      class="w-full"
+                    />
+                  </UFormField>
+                </div>
+                <UFormField
+                  :label="t('admin.groups.subscription.dailyResetMode')"
+                  :help="t('admin.groups.subscription.dailyResetModeHint')"
+                >
+                  <Select
+                    v-model="editForm.daily_reset_mode"
+                    :options="dailyResetModeOptions"
+                    data-testid="edit-daily-reset-mode"
                   />
                 </UFormField>
               </div>
@@ -1994,7 +2160,7 @@
                     class="flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-elevated/50"
                   >
                     <UCheckbox v-model="item.selected" />
-                    <span class="min-w-0 flex-1 break-all text-sm text-default">
+                    <span class="min-w-0 flex-1 wrap-anywhere text-sm text-default">
                       {{ item.id }}
                       <span
                         v-if="item.id.endsWith('*')"
@@ -2416,9 +2582,9 @@
                 </UFormField>
               </div>
             </div>
-            <!-- 搜索单价：所有可能走搜索的平台（Grok / DeepSeek） -->
+            <!-- Grok 搜索单价 -->
             <div
-              v-if="supportsSearchPricing(editForm.platform)"
+              v-if="editForm.platform === 'grok'"
             >
               <h4 class="text-sm font-medium text-default mb-1">
                 {{ t("admin.groups.explicitPricing.title") }}
@@ -2438,10 +2604,138 @@
                     class="w-full"
                   />
                 </UFormField>
-                <UFormField
-                  :label="t('admin.groups.explicitPricing.searchProviderBaseUrl')"
-                  v-if="editForm.platform === 'deepseek'"
-                >
+              </div>
+            </div>
+            <!-- DeepSeek 工具定价（Search / Fetch / OCR / TTS / ASR） -->
+            <div
+              v-if="editForm.platform === 'deepseek'"
+            >
+              <h4 class="text-sm font-medium text-default mb-1">
+                {{ t("admin.groups.explicitPricing.deepseekToolsTitle") }}
+              </h4>
+              <p class="text-xs text-muted mb-3">
+                {{ t("admin.groups.explicitPricing.deepseekToolsHint") }}
+              </p>
+              <div class="mb-4">
+                <UCheckbox
+                  v-model="editForm.tool_rate_independent"
+                  :label="t('admin.groups.explicitPricing.toolRateIndependent')"
+                  data-testid="edit-tool-rate-independent"
+                />
+              </div>
+              <UFormField
+                v-if="editForm.tool_rate_independent"
+                :label="t('admin.groups.explicitPricing.toolRateMultiplier')"
+                class="mb-4"
+              >
+                <UInput
+                  v-model.number="editForm.tool_rate_multiplier"
+                  type="number"
+                  step="0.0001"
+                  min="0"
+                  placeholder="1"
+                  data-testid="edit-tool-rate-multiplier"
+                  class="w-full"
+                />
+              </UFormField>
+              <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <UFormField :label="t('admin.groups.explicitPricing.deepseekSearchPricePer1k')">
+                  <UInput
+                    v-model.number="editForm.search_price_per_1k"
+                    type="number"
+                    step="0.000001"
+                    min="0"
+                    :placeholder="t('admin.groups.explicitPricing.deepseekSearchPricePlaceholder')"
+                    data-testid="edit-search-price"
+                    class="w-full"
+                  />
+                </UFormField>
+                <UFormField :label="t('admin.groups.explicitPricing.deepseekFetchPricePer1k')">
+                  <UInput
+                    v-model.number="editForm.fetch_price_per_1k"
+                    type="number"
+                    step="0.000001"
+                    min="0"
+                    :placeholder="t('admin.groups.explicitPricing.deepseekFetchPricePlaceholder')"
+                    data-testid="edit-fetch-price"
+                    class="w-full"
+                  />
+                </UFormField>
+                <UFormField :label="t('admin.groups.explicitPricing.ocrPricePer1kPages')">
+                  <UInput
+                    v-model.number="editForm.ocr_price_per_1k_pages"
+                    type="number"
+                    step="0.000001"
+                    min="0"
+                    :placeholder="t('admin.groups.explicitPricing.ocrPricePlaceholder')"
+                    data-testid="edit-ocr-price"
+                    class="w-full"
+                  />
+                </UFormField>
+                <UFormField :label="t('admin.groups.explicitPricing.deepseekTtsPerMillionChars')">
+                  <UInput
+                    v-model.number="editForm.audio_tts_price_per_million_chars"
+                    type="number"
+                    step="0.000001"
+                    min="0"
+                    :placeholder="t('admin.groups.explicitPricing.deepseekTtsPlaceholder')"
+                    data-testid="edit-deepseek-tts-price"
+                    class="w-full"
+                  />
+                </UFormField>
+                <UFormField :label="t('admin.groups.explicitPricing.deepseekAsrPerHour')">
+                  <UInput
+                    v-model.number="editForm.audio_stt_price_per_hour"
+                    type="number"
+                    step="0.000001"
+                    min="0"
+                    :placeholder="t('admin.groups.explicitPricing.deepseekAsrPlaceholder')"
+                    data-testid="edit-deepseek-asr-price"
+                    class="w-full"
+                  />
+                </UFormField>
+              </div>
+              <div
+                class="mt-3 rounded-lg bg-elevated/50 p-3 text-xs text-default"
+                data-testid="edit-deepseek-tool-preview"
+              >
+                <div class="mb-1.5 font-medium">
+                  {{
+                    t("admin.groups.explicitPricing.deepseekToolPreviewTitle", {
+                      multiplier: formatDeepSeekToolAmount(editDeepSeekToolPreview.multiplier),
+                    })
+                  }}
+                </div>
+                <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2 md:grid-cols-3">
+                  <div
+                    v-for="item in editDeepSeekToolPreview.items"
+                    :key="item.model"
+                    class="flex items-center justify-between gap-2 rounded border border-default/60 bg-default/40 px-2.5 py-1.5"
+                    :data-testid="`edit-deepseek-preview-${item.model}`"
+                  >
+                    <span class="font-medium text-default">
+                      {{ deepSeekToolShortLabels[item.model] }}
+                      <span
+                        v-if="item.inheritedFromSearch"
+                        class="ml-1 text-[11px] font-normal text-muted"
+                      >
+                        ({{ t("admin.groups.explicitPricing.deepseekToolPreviewInherited") }})
+                      </span>
+                      <span
+                        v-else-if="item.isDefault"
+                        class="ml-1 text-[11px] font-normal text-muted"
+                      >
+                        ({{ t("admin.groups.explicitPricing.deepseekToolPreviewDefault") }})
+                      </span>
+                    </span>
+                    <span class="font-mono tabular-nums text-highlighted">
+                      {{ formatDeepSeekToolPreviewValue(item) }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div class="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+                <UFormField :label="t('admin.groups.explicitPricing.searchProviderBaseUrl')">
                   <UInput
                     v-model="editForm.search_provider_base_url"
                     type="text"
@@ -2450,7 +2744,7 @@
                     class="w-full"
                   />
                 </UFormField>
-                <div v-if="editForm.platform === 'deepseek'">
+                <div>
                   <label class="mb-1 block text-sm font-medium text-default">{{ t("admin.groups.explicitPricing.searchProviderApiKey") }}</label>
                   <UInput
                     v-model="editForm.search_provider_api_key"
@@ -2756,6 +3050,14 @@
                   v-model="editForm.free_openai_fast"
                 />
               </UFormField>
+              <OpenAITierMultiplierFields
+                id-prefix="edit"
+                class="mt-5"
+                v-model:fast="editForm.openai_fast_multiplier"
+                v-model:ultrafast="editForm.openai_ultrafast_multiplier"
+                :group-rate="normalizePreviewNumber(editForm.rate_multiplier, 1)"
+                :free-fast="editForm.free_openai_fast"
+              />
             </div>
             <!-- Claude Code 客户端限制（仅 anthropic 平台） -->
             <div v-if="editForm.platform === 'anthropic'">
@@ -2778,6 +3080,22 @@
                   v-model="editForm.fallback_group_id"
                   :options="fallbackGroupOptionsForEdit"
                   :placeholder="t('admin.groups.claudeCode.noFallback')"
+                />
+              </UFormField>
+              <UFormField
+                :description="editForm.save_response_msg_id
+                  ? t('admin.groups.saveResponseMsgId.enabled')
+                  : t('admin.groups.saveResponseMsgId.disabled')"
+                class="flex items-center justify-between gap-4 mt-4"
+                :ui="{ container: 'mt-0 shrink-0' }"
+              >
+                <template #label>
+                  <span class="inline-flex items-center gap-1">{{ t("admin.groups.saveResponseMsgId.title") }} <GroupFieldHelp :label="t('admin.groups.saveResponseMsgId.title')" :text="t('admin.groups.saveResponseMsgId.tooltip')" /></span>
+                </template>
+                <Toggle
+                  data-testid="edit-save-response-msg-id"
+                  :aria-label="t('admin.groups.saveResponseMsgId.title')"
+                  v-model="editForm.save_response_msg_id"
                 />
               </UFormField>
             </div>
@@ -2941,7 +3259,10 @@
                               </span>
                             </div>
                             <!-- 账号搜索输入框 -->
-                            <div class="relative account-search-container">
+                            <div
+                              :ref="(el) => setAccountSearchContainerRef(getEditRuleSearchKey(rule), el)"
+                              class="relative account-search-container"
+                            >
                               <UInput
                                 v-model=" accountSearchKeyword[getEditRuleSearchKey(rule)] "
                                 type="text"
@@ -2951,30 +3272,35 @@
                                 class="w-full"
                               />
                               <!-- 搜索结果下拉框 -->
-                              <div
-                                v-if="
-                                  showAccountDropdown[getEditRuleSearchKey(rule)] &&
-                                  accountSearchResults[getEditRuleSearchKey(rule)]
-                                    ?.length > 0
-                                "
-                                class="absolute z-50 mt-1 max-h-48 w-full overflow-auto rounded-lg border border-default bg-default shadow-lg"
-                              >
-                                <UButton
-                                  v-for="account in accountSearchResults[ getEditRuleSearchKey(rule) ]"
-                                  :key="account.id"
-                                  @click="selectAccount(rule, account, true)"
-                                  :class="{ 'opacity-50': rule.accounts.some( (a) => a.id === account.id, ), }"
-                                  :disabled=" rule.accounts.some((a) => a.id === account.id) "
-                                  color="neutral"
-                                  variant="ghost"
-                                  size="sm"
-                                  block
-                                  class="justify-start"
-                                ><span>{{ account.name }}</span>
-                                  <span class="ml-2 text-xs text-dimmed"
-                                    >#{{ account.id }}</span
-                                  ></UButton>
-                              </div>
+                              <Teleport :to="accountSearchTeleportTargets[getEditRuleSearchKey(rule)] || 'body'">
+                                <div
+                                  v-if="
+                                    showAccountDropdown[getEditRuleSearchKey(rule)] &&
+                                    accountSearchResults[getEditRuleSearchKey(rule)]
+                                      ?.length > 0
+                                  "
+                                  :ref="(el) => setAccountSearchDropdownRef(getEditRuleSearchKey(rule), el)"
+                                  data-account-search-dropdown
+                                  class="fixed z-50 max-h-48 overflow-auto rounded-lg border border-default bg-default shadow-lg"
+                                  :style="accountSearchDropdownStyles[getEditRuleSearchKey(rule)]"
+                                >
+                                  <UButton
+                                    v-for="account in accountSearchResults[ getEditRuleSearchKey(rule) ]"
+                                    :key="account.id"
+                                    @click="selectAccount(rule, account, true)"
+                                    :class="{ 'opacity-50': rule.accounts.some( (a) => a.id === account.id, ), }"
+                                    :disabled=" rule.accounts.some((a) => a.id === account.id) "
+                                    color="neutral"
+                                    variant="ghost"
+                                    size="sm"
+                                    block
+                                    class="justify-start"
+                                  ><span>{{ account.name }}</span>
+                                    <span class="ml-2 text-xs tabular-nums text-dimmed"
+                                      >#{{ account.id }}</span
+                                    ></UButton>
+                                </div>
+                              </Teleport>
                             </div>
                             <p class="text-xs text-dimmed mt-1">
                               {{ t("admin.groups.modelRouting.accountsHint") }}
@@ -3088,7 +3414,7 @@
               <PlatformIcon :platform="group.platform" size="xs" />
               {{ t("admin.groups.platforms." + group.platform) }}
             </UBadge>
-            <span class="w-12 text-right font-mono text-xs text-dimmed">#{{ group.id }}</span>
+            <span class="w-12 text-right font-mono text-xs tabular-nums text-dimmed">#{{ group.id }}</span>
           </div>
         </VueDraggable>
       </div>
@@ -3146,7 +3472,7 @@
           >
             <template #public_model-cell="{ row }">
               <div class="max-w-60">
-                <div class="break-all font-medium text-highlighted">
+                <div class="wrap-anywhere font-medium text-highlighted">
                   {{ row.original.public_model }}
                 </div>
                 <div class="mt-1 flex flex-wrap items-center gap-1.5">
@@ -3164,7 +3490,7 @@
                 <PlatformIcon :platform="row.original.target_platform" size="xs" />
                 <span>{{ formatCompositePlatform(row.original.target_platform) }}</span>
               </div>
-              <div class="mt-1 break-all text-xs text-muted">
+              <div class="mt-1 wrap-anywhere text-xs text-muted">
                 {{ row.original.upstream_model || row.original.public_model }}
               </div>
             </template>
@@ -3361,7 +3687,7 @@
                       )
                     }}
                   </div>
-                  <div class="break-all">
+                  <div class="wrap-anywhere">
                     {{ t("admin.groups.compositeRoutes.upstreamModel") }}:
                     {{ compositePreviewDecision.upstream_model }}
                   </div>
@@ -3403,12 +3729,13 @@
 
 <script setup lang="ts">
 import MiniMaxH3PricingFields from "@/components/group/MiniMaxH3PricingFields.vue";
-import { ref, reactive, computed, onMounted, onUnmounted, watch } from "vue";
+import { ref, shallowRef, reactive, computed, nextTick, onMounted, onUnmounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useAppStore } from "@/stores/app";
 import { useAuthStore } from "@/stores/auth";
 import { useOnboardingStore } from "@/stores/onboarding";
 import { adminAPI } from "@/api/admin";
+import type { GroupUsageSummary } from "@/api/admin/groups";
 import type {
   AdminGroup,
   CodexModelsManifestConfig,
@@ -3417,6 +3744,7 @@ import type {
   CompositeRouteDecision,
   CompositeRouteEndpoint,
   CompositeRouteMatchType,
+  DailyResetMode,
   GroupPlatform,
   SubscriptionType,
 } from "@/types";
@@ -3471,8 +3799,13 @@ import {
   supportsMessagesDispatchPlatform,
   type MessagesDispatchMappingRow,
 } from "./groupsMessagesDispatch";
+import OpenAITierMultiplierFields from "@/components/admin/group/OpenAITierMultiplierFields.vue";
 import {
+  buildOpenAITierMultiplierPayload,
+  findInvalidOpenAITierMultiplier,
   normalizeGroupOpenAIFast,
+  openAITierMultiplierInputId,
+  openAITierMultiplierToForm,
   supportsGroupOpenAIFast,
 } from "./groupsOpenAIFast";
 import {
@@ -3486,12 +3819,12 @@ import {
 } from "./groupModelAllowlist";
 import { createModelAllowlistCandidatesTracker } from "./modelAllowlistCandidates";
 import { normalizeSupportedModelScopesForPlatform } from "./groupsSupportedModelScopes";
-
-// 分组级「搜索每千次单价」目前对 Grok（原生 x_search/web_search）和
-// DeepSeek（/v1/tools/search 代理 + 可注入的搜索工具）开放。
-function supportsSearchPricing(platform: string | undefined): boolean {
-  return platform === "grok" || platform === "deepseek";
-}
+import {
+  DEEPSEEK_TOOL_SPECS,
+  computeDeepSeekToolPreviews,
+  formatDeepSeekToolAmount,
+  type DeepSeekToolPreviewItem,
+} from "@/utils/deepseekTools";
 
 import {
   isProfitControlPlatform,
@@ -3537,6 +3870,7 @@ const emptyGroupPricing = (): PricingFormEntry => ({
   output_price: null,
   cache_write_price: null,
   cache_write_1h_price: null,
+  cache_write_12h_price: null,
   cache_read_price: null,
   image_input_price: null,
   image_output_price: null,
@@ -3558,6 +3892,7 @@ const groupPricingFromAPI = (
     output_price: perTokenToMTok(entry.output_price),
     cache_write_price: perTokenToMTok(entry.cache_write_price),
     cache_write_1h_price: perTokenToMTok(entry.cache_write_1h_price),
+    cache_write_12h_price: perTokenToMTok(entry.cache_write_12h_price),
     cache_read_price: perTokenToMTok(entry.cache_read_price),
     image_input_price: perTokenToMTok(entry.image_input_price),
     image_output_price: perTokenToMTok(entry.image_output_price),
@@ -3580,6 +3915,7 @@ const groupPricingToAPI = (
       output_price: mTokToPerToken(entry.output_price),
       cache_write_price: mTokToPerToken(entry.cache_write_price),
       cache_write_1h_price: mTokToPerToken(entry.cache_write_1h_price),
+      cache_write_12h_price: mTokToPerToken(entry.cache_write_12h_price),
       cache_read_price: mTokToPerToken(entry.cache_read_price),
       image_input_price: mTokToPerToken(entry.image_input_price),
       image_output_price: mTokToPerToken(entry.image_output_price),
@@ -3783,7 +4119,7 @@ const toggleColumn = (key: string) => {
   saveColumnsToStorage();
 
   if (wasHidden && (key === "usage" || key === "billing_type")) {
-    loadUsageSummary();
+    void loadUsageSummary();
   }
   if (wasHidden && key === "capacity") {
     loadCapacitySummary();
@@ -3867,6 +4203,11 @@ const editStatusOptions = computed(() => [
 const subscriptionTypeOptions = computed(() => [
   { value: "standard", label: t("admin.groups.subscription.standard") },
   { value: "subscription", label: t("admin.groups.subscription.subscription") },
+]);
+
+const dailyResetModeOptions = computed(() => [
+  { value: "calendar", label: t("admin.groups.subscription.dailyResetCalendar") },
+  { value: "anchored_24h", label: t("admin.groups.subscription.dailyResetAnchored24h") },
 ]);
 
 // 降级分组选项（创建时）- 仅包含 anthropic 平台且未启用 claude_code_only 的分组
@@ -3984,14 +4325,17 @@ const groups = ref<AdminGroup[]>([]);
 const selectedGroupIds = ref<Array<string | number>>([]);
 const bulkDeleting = ref(false);
 const loading = ref(false);
-type GroupUsageSummary = {
-  today_cost: number;
-  yesterday_cost: number;
-  total_cost: number;
-};
-
-const usageMap = ref<Map<number, GroupUsageSummary>>(new Map());
+const usageMap = shallowRef<Map<number, GroupUsageSummary> | null>(null);
 const usageLoading = ref(false);
+const usageSummaryFailed = ref(false);
+const missingUsageLabel = computed(() =>
+  usageLoading.value && !usageMap.value && !usageSummaryFailed.value
+    ? "—"
+    : t("admin.groups.usageUnavailable"),
+);
+let usageSummaryStarted = false;
+let usageSummaryDisposed = false;
+let usageSummaryRequest: AbortController | null = null;
 const capacityMap = ref<
   Map<
     number,
@@ -4159,12 +4503,16 @@ const createForm = reactive({
   rate_multiplier: 1.0,
   is_exclusive: false,
   subscription_type: "standard" as SubscriptionType,
+  daily_reset_mode: "calendar" as DailyResetMode,
   daily_limit_usd: null as number | null,
   weekly_limit_usd: null as number | null,
   monthly_limit_usd: null as number | null,
   long_context_pricing_enabled: true,
   force_openai_fast: false,
   free_openai_fast: false,
+  // Fast / UltraFast 档位倍率输入框的值：空字符串 = 官方默认（提交时发 0）
+  openai_fast_multiplier: "" as string | number,
+  openai_ultrafast_multiplier: "" as string | number,
   model_pricing: [] as PricingFormEntry[],
   // 图片生成计费配置
   allow_image_generation: false,
@@ -4187,7 +4535,11 @@ const createForm = reactive({
   // Grok 安全拒绝单次扣费；null = 默认 0.1 USD，0 = 不扣费
   grok_moderation_refusal_price: null as number | null,
   web_search_price_per_call: null as number | null,
+  tool_rate_independent: false,
+  tool_rate_multiplier: 1,
   search_price_per_1k: null as number | null,
+  fetch_price_per_1k: null as number | null,
+  ocr_price_per_1k_pages: null as number | null,
   search_provider_base_url: '' as string,
   search_provider_api_key: '' as string,
   clearSearchProviderKey: false,
@@ -4206,6 +4558,7 @@ const createForm = reactive({
   profit_safety_buffer_percent: 0,
   // Claude Code 客户端限制（仅 anthropic 平台使用）
   claude_code_only: false,
+  save_response_msg_id: false,
   fallback_group_id: null as number | null,
   fallback_group_id_on_invalid_request: null as number | null,
   // OpenAI Messages 调度配置（仅 openai 平台使用）
@@ -4290,17 +4643,102 @@ const getRuleSearchKey = (rule: ModelRoutingRule, isEdit: boolean = false) => {
 const accountSearchKeyword = ref<Record<string, string>>({});
 const accountSearchResults = ref<Record<string, SimpleAccount[]>>({});
 const showAccountDropdown = ref<Record<string, boolean>>({});
+const accountSearchContainerRefs = ref<Record<string, HTMLElement | null>>({});
+const accountSearchDropdownRefs = ref<Record<string, HTMLElement | null>>({});
+const accountSearchDropdownStyles = ref<Record<string, Record<string, string>>>({});
+const accountSearchTeleportTargets = ref<Record<string, string | HTMLElement>>({});
+const MAX_ACCOUNT_SEARCH_DROPDOWN_HEIGHT = 192;
+
+const setAccountSearchContainerRef = (key: string, el: unknown) => {
+  if (el instanceof HTMLElement) {
+    accountSearchContainerRefs.value[key] = el;
+  } else {
+    delete accountSearchContainerRefs.value[key];
+  }
+};
+
+const setAccountSearchDropdownRef = (key: string, el: unknown) => {
+  if (el instanceof HTMLElement) {
+    accountSearchDropdownRefs.value[key] = el;
+  } else {
+    delete accountSearchDropdownRefs.value[key];
+  }
+};
+
+const resolveAccountSearchTeleportTarget = (
+  el: HTMLElement | null | undefined,
+): string | HTMLElement =>
+  el?.closest(".base-dialog")?.querySelector<HTMLElement>("[data-base-dialog-portal]") ??
+  "body";
+
+const updateAccountSearchDropdownPosition = (key: string) => {
+  const container = accountSearchContainerRefs.value[key];
+  const rect = container?.getBoundingClientRect();
+  if (!rect) return;
+  accountSearchTeleportTargets.value[key] = resolveAccountSearchTeleportTarget(container);
+  const padding = 8;
+  const gap = 4;
+  const width = Math.min(Math.max(rect.width, 200), window.innerWidth - padding * 2);
+  const left = Math.min(
+    Math.max(rect.left, padding),
+    Math.max(padding, window.innerWidth - width - padding),
+  );
+  const measuredHeight =
+    accountSearchDropdownRefs.value[key]?.offsetHeight ||
+    MAX_ACCOUNT_SEARCH_DROPDOWN_HEIGHT;
+  const spaceBelow = window.innerHeight - padding - (rect.bottom + gap);
+  const spaceAbove = rect.top - gap - padding;
+  const flipAbove = spaceBelow < measuredHeight && spaceAbove > spaceBelow;
+  if (flipAbove) {
+    const maxHeight = Math.max(80, Math.min(MAX_ACCOUNT_SEARCH_DROPDOWN_HEIGHT, spaceAbove));
+    accountSearchDropdownStyles.value[key] = {
+      top: "auto",
+      bottom: `${window.innerHeight - (rect.top - gap)}px`,
+      left: `${left}px`,
+      width: `${width}px`,
+      maxHeight: `${maxHeight}px`,
+      transformOrigin: "bottom left",
+    };
+  } else {
+    const maxHeight = Math.max(80, Math.min(MAX_ACCOUNT_SEARCH_DROPDOWN_HEIGHT, spaceBelow));
+    accountSearchDropdownStyles.value[key] = {
+      top: `${Math.max(padding, rect.bottom + gap)}px`,
+      bottom: "auto",
+      left: `${left}px`,
+      width: `${width}px`,
+      maxHeight: `${maxHeight}px`,
+      transformOrigin: "top left",
+    };
+  }
+};
+
+const syncAccountSearchDropdown = (key: string) => {
+  updateAccountSearchDropdownPosition(key);
+  void nextTick(() => updateAccountSearchDropdownPosition(key));
+};
+
+const updateAllOpenAccountSearchDropdowns = () => {
+  for (const key of Object.keys(showAccountDropdown.value)) {
+    if (showAccountDropdown.value[key]) {
+      updateAccountSearchDropdownPosition(key);
+    }
+  }
+};
 
 const clearAccountSearchStateByKey = (key: string) => {
   delete accountSearchKeyword.value[key];
   delete accountSearchResults.value[key];
   delete showAccountDropdown.value[key];
+  delete accountSearchDropdownStyles.value[key];
+  delete accountSearchTeleportTargets.value[key];
 };
 
 const clearAllAccountSearchState = () => {
   accountSearchKeyword.value = {};
   accountSearchResults.value = {};
   showAccountDropdown.value = {};
+  accountSearchDropdownStyles.value = {};
+  accountSearchTeleportTargets.value = {};
 };
 
 const accountSearchRunner = useKeyedDebouncedSearch<SimpleAccount[]>({
@@ -4319,6 +4757,9 @@ const accountSearchRunner = useKeyedDebouncedSearch<SimpleAccount[]>({
   },
   onSuccess: (key, result) => {
     accountSearchResults.value[key] = result;
+    if (showAccountDropdown.value[key]) {
+      syncAccountSearchDropdown(key);
+    }
   },
   onError: (key) => {
     accountSearchResults.value[key] = [];
@@ -4327,6 +4768,8 @@ const accountSearchRunner = useKeyedDebouncedSearch<SimpleAccount[]>({
 
 // 搜索账号（仅限 anthropic 平台）
 const searchAccounts = (key: string) => {
+  showAccountDropdown.value[key] = true;
+  syncAccountSearchDropdown(key);
   accountSearchRunner.trigger(key, accountSearchKeyword.value[key] || "");
 };
 
@@ -4394,6 +4837,7 @@ const onAccountSearchFocus = (
 ) => {
   const key = getRuleSearchKey(rule, isEdit);
   showAccountDropdown.value[key] = true;
+  syncAccountSearchDropdown(key);
   // 如果没有搜索结果，触发一次搜索
   if (!accountSearchResults.value[key]?.length) {
     searchAccounts(key);
@@ -4571,12 +5015,15 @@ const editForm = reactive({
   is_exclusive: false,
   status: "active" as "active" | "inactive",
   subscription_type: "standard" as SubscriptionType,
+  daily_reset_mode: "calendar" as DailyResetMode,
   daily_limit_usd: null as number | null,
   weekly_limit_usd: null as number | null,
   monthly_limit_usd: null as number | null,
   long_context_pricing_enabled: true,
   force_openai_fast: false,
   free_openai_fast: false,
+  openai_fast_multiplier: "" as string | number,
+  openai_ultrafast_multiplier: "" as string | number,
   model_pricing: [] as PricingFormEntry[],
   // 图片生成计费配置
   allow_image_generation: false,
@@ -4599,7 +5046,11 @@ const editForm = reactive({
   // Grok 安全拒绝单次扣费；null = 默认 0.1 USD，0 = 不扣费
   grok_moderation_refusal_price: null as number | null,
   web_search_price_per_call: null as number | null,
+  tool_rate_independent: false,
+  tool_rate_multiplier: 1,
   search_price_per_1k: null as number | null,
+  fetch_price_per_1k: null as number | null,
+  ocr_price_per_1k_pages: null as number | null,
   audio_realtime_price_per_min: null as number | null,
   search_provider_base_url: '' as string,
   search_provider_api_key: '' as string,
@@ -4618,6 +5069,7 @@ const editForm = reactive({
   profit_safety_buffer_percent: 0,
   // Claude Code 客户端限制（仅 anthropic 平台使用）
   claude_code_only: false,
+  save_response_msg_id: false,
   fallback_group_id: null as number | null,
   fallback_group_id_on_invalid_request: null as number | null,
   // OpenAI Messages 调度配置（仅 openai 平台使用）
@@ -4774,6 +5226,26 @@ const createVideoFinalPricePreview = computed(() =>
 const editVideoFinalPricePreview = computed(() =>
   buildVideoFinalPricePreview(editForm),
 );
+const deepSeekToolShortLabels: Record<DeepSeekToolPreviewItem["model"], string> = {
+  "deepseek-tools-search": "Search",
+  "deepseek-tools-fetch": "Fetch",
+  "deepseek-tools-ocr": "OCR",
+  "deepseek-tools-tts": "TTS",
+  "deepseek-tools-asr": "ASR",
+};
+const createDeepSeekToolPreview = computed(() =>
+  computeDeepSeekToolPreviews(createForm),
+);
+const editDeepSeekToolPreview = computed(() =>
+  computeDeepSeekToolPreviews(editForm),
+);
+const formatDeepSeekToolPreviewValue = (item: DeepSeekToolPreviewItem) => {
+  if (item.isFree) {
+    return t("admin.groups.explicitPricing.deepseekToolPreviewFree");
+  }
+  const unit = t(`modelPlaza.table.${DEEPSEEK_TOOL_SPECS[item.model].unitKey}`);
+  return `${formatDeepSeekToolAmount(item.effectiveUnitPrice)} ${unit}`;
+};
 
 // Codex 网页搜索单次默认价（与后端 defaultWebSearchPricePerCall 一致，官方 $10/1000 次）
 const DEFAULT_WEB_SEARCH_PRICE_PER_CALL = 0.01;
@@ -4915,11 +5387,7 @@ const loadGroups = async () => {
     selectedGroupIds.value = [];
     pagination.total = response.total;
     pagination.pages = response.pages;
-    if (hasVisibleUsageSummaryConsumer.value) {
-      loadUsageSummary();
-    } else {
-      usageLoading.value = false;
-    }
+    void loadUsageSummary();
     if (hasVisibleCapacityColumn.value) {
       loadCapacitySummary();
     }
@@ -4949,12 +5417,20 @@ const formatCost = (cost: number): string => {
 const formatUsd = (cost: number | null | undefined): string =>
   `$${formatCost(cost ?? 0)}`;
 
+const formatGroupUsageCost = (groupID: number, key: keyof Omit<GroupUsageSummary, "group_id">): string => {
+  const amount = usageMap.value?.get(groupID)?.[key];
+  return amount == null ? missingUsageLabel.value : formatUsd(amount);
+};
+
 const getQuotaUsageClass = (
-  used: number,
+  used: number | undefined,
   limit: number | null | undefined,
 ): string => {
+  if (used == null || usageSummaryFailed.value) {
+    return "font-medium text-dimmed";
+  }
   if (!limit || limit <= 0) {
-    return "font-medium text-gray-700 dark:text-gray-300";
+    return "font-medium text-default";
   }
   const ratio = used / limit;
   if (ratio >= 1) {
@@ -4963,31 +5439,38 @@ const getQuotaUsageClass = (
   if (ratio >= 0.8) {
     return "font-semibold text-amber-600 dark:text-amber-400";
   }
-  return "font-medium text-gray-700 dark:text-gray-300";
+  return "font-medium text-default";
 };
 
-const loadUsageSummary = async () => {
-  if (!hasVisibleUsageSummaryConsumer.value) {
-    usageLoading.value = false;
-    return;
-  }
+const loadUsageSummary = async (refresh = false) => {
+  // The summary covers all groups, not the current page or filters.
+  if (usageSummaryDisposed || !hasVisibleUsageSummaryConsumer.value || (!refresh && usageSummaryStarted)) return;
+
+  const request = new AbortController();
+  const previous = usageSummaryRequest;
+  usageSummaryRequest = request;
+  previous?.abort();
+  usageSummaryStarted = true;
   usageLoading.value = true;
   try {
-    const data = await adminAPI.groups.getUsageSummary();
-    const map = new Map<number, GroupUsageSummary>();
-    for (const item of data) {
-      map.set(item.group_id, {
-        today_cost: item.today_cost,
-        yesterday_cost: item.yesterday_cost,
-        total_cost: item.total_cost,
-      });
-    }
-    usageMap.value = map;
-  } catch (error) {
-    console.error("Error loading group usage summary:", error);
+    const data = await adminAPI.groups.getUsageSummary({ signal: request.signal });
+    if (usageSummaryRequest !== request) return;
+
+    usageMap.value = new Map(data.map((item) => [item.group_id, item]));
+    usageSummaryFailed.value = false;
+  } catch {
+    if (usageSummaryRequest === request) usageSummaryFailed.value = true;
   } finally {
-    usageLoading.value = false;
+    if (usageSummaryRequest === request) {
+      usageSummaryRequest = null;
+      usageLoading.value = false;
+    }
   }
+};
+
+const refreshGroups = () => {
+  void loadUsageSummary(true);
+  return loadGroups();
 };
 
 const loadCapacitySummary = async () => {
@@ -5077,6 +5560,7 @@ const closeCreateModal = () => {
   createForm.rate_multiplier = 1.0;
   createForm.is_exclusive = false;
   createForm.subscription_type = "standard";
+  createForm.daily_reset_mode = "calendar";
   createForm.daily_limit_usd = null;
   createForm.weekly_limit_usd = null;
   createForm.monthly_limit_usd = null;
@@ -5098,9 +5582,15 @@ const closeCreateModal = () => {
   createForm.long_context_pricing_enabled = true;
   createForm.force_openai_fast = false;
   createForm.free_openai_fast = false;
+  createForm.openai_fast_multiplier = "";
+  createForm.openai_ultrafast_multiplier = "";
   createForm.model_pricing = [];
   createForm.web_search_price_per_call = null;
+  createForm.tool_rate_independent = false;
+  createForm.tool_rate_multiplier = 1;
   createForm.search_price_per_1k = null;
+  createForm.fetch_price_per_1k = null;
+  createForm.ocr_price_per_1k_pages = null;
   createForm.grok_moderation_refusal_price = null;
   createForm.search_provider_base_url = '';
   createForm.search_provider_api_key = '';
@@ -5115,6 +5605,7 @@ const closeCreateModal = () => {
   createForm.profit_min_margin_percent = 0;
   createForm.profit_safety_buffer_percent = 0;
   createForm.claude_code_only = false;
+  createForm.save_response_msg_id = false;
   createForm.return_requested_model = false;
   createForm.fallback_group_id = null;
   createForm.fallback_group_id_on_invalid_request = null;
@@ -5176,6 +5667,66 @@ const validateProfitControlForm = (form: ProfitControlFormState): boolean => {
   return true;
 };
 
+const validateDeepseekToolPrices = (form: {
+  platform: string;
+  tool_rate_independent: boolean;
+  tool_rate_multiplier: number | string | null;
+  search_price_per_1k: number | string | null;
+  fetch_price_per_1k: number | string | null;
+  ocr_price_per_1k_pages: number | string | null;
+  audio_tts_price_per_million_chars: number | string | null;
+  audio_stt_price_per_hour: number | string | null;
+}): boolean => {
+  if (form.platform !== "deepseek") return true;
+  const prices = [
+    form.search_price_per_1k,
+    form.fetch_price_per_1k,
+    form.ocr_price_per_1k_pages,
+    form.audio_tts_price_per_million_chars,
+    form.audio_stt_price_per_hour,
+  ];
+  if (prices.some(price => price !== null && price !== "" && (!Number.isFinite(Number(price)) || Number(price) < 0))) {
+    appStore.showError(t("admin.groups.explicitPricing.invalidDeepseekToolPrice"));
+    return false;
+  }
+  if (
+    form.tool_rate_independent &&
+    form.tool_rate_multiplier !== null &&
+    form.tool_rate_multiplier !== "" &&
+    (!Number.isFinite(Number(form.tool_rate_multiplier)) || Number(form.tool_rate_multiplier) < 0)
+  ) {
+    appStore.showError(t("admin.groups.explicitPricing.invalidDeepseekToolPrice"));
+    return false;
+  }
+  return true;
+};
+
+// Fast / UltraFast 档位倍率：规则见 groupsOpenAIFast.ts；不合法就报错并把焦点放到那个输入框。
+const validateOpenAITierMultipliers = (
+  idPrefix: "create" | "edit",
+  form: {
+    platform: string;
+    free_openai_fast: boolean;
+    openai_fast_multiplier: unknown;
+    openai_ultrafast_multiplier: unknown;
+  },
+): boolean => {
+  const invalid = findInvalidOpenAITierMultiplier(form.platform, form);
+  if (!invalid) return true;
+  appStore.showError(
+    t("admin.groups.openaiFast.tierMultiplier.invalid", {
+      name:
+        invalid.tier === "fast"
+          ? t("admin.groups.openaiFast.tierMultiplier.fastLabel")
+          : t("admin.groups.openaiFast.tierMultiplier.ultrafastLabel"),
+    }),
+  );
+  document
+    .getElementById(openAITierMultiplierInputId(idPrefix, invalid.tier))
+    ?.focus();
+  return false;
+};
+
 const handleCreateGroup = async () => {
   if (!createForm.name.trim()) {
     appStore.showError(t("admin.groups.nameRequired"));
@@ -5188,7 +5739,11 @@ const handleCreateGroup = async () => {
   ) {
     return;
   }
-  if (!validateProfitControlForm(createForm)) {
+  if (
+    !validateProfitControlForm(createForm) ||
+    !validateDeepseekToolPrices(createForm) ||
+    !validateOpenAITierMultipliers("create", createForm)
+  ) {
     return;
   }
   // 模型白名单：开启且没有任何条目时阻止提交，与后端 400 对齐。
@@ -5219,10 +5774,16 @@ const handleCreateGroup = async () => {
         createForm.platform,
         createForm.free_openai_fast,
       ),
+      // 档位倍率：空 → 0（官方默认），数字 → 数字；不支持的平台 / 免费 Fast 时的 Fast 省略
+      ...buildOpenAITierMultiplierPayload(createForm.platform, createForm),
       model_pricing: groupPricingToAPI(
         createForm.model_pricing,
         createForm.platform,
       ),
+      daily_reset_mode:
+        createForm.subscription_type === "subscription"
+          ? createForm.daily_reset_mode
+          : "calendar",
       daily_limit_usd: normalizeOptionalLimit(
         createForm.daily_limit_usd as number | string | null,
       ),
@@ -5247,6 +5808,8 @@ const handleCreateGroup = async () => {
       ),
       cross_protocol_conversion_enabled:
         createForm.cross_protocol_conversion_enabled,
+      save_response_msg_id:
+        createForm.platform === "anthropic" && Boolean(createForm.save_response_msg_id),
       messages_dispatch_model_config:
         createForm.platform === "openai"
           ? messagesDispatchFormStateToConfig({
@@ -5289,6 +5852,15 @@ const handleCreateGroup = async () => {
     requestData.video_rate_multiplier = normalizeRateMultiplier(
       requestData.video_rate_multiplier,
     );
+    if (createForm.platform === "deepseek") {
+      requestData.tool_rate_independent = Boolean(createForm.tool_rate_independent);
+      requestData.tool_rate_multiplier = normalizeRateMultiplier(
+        requestData.tool_rate_multiplier,
+      );
+    } else {
+      requestData.tool_rate_independent = false;
+      requestData.tool_rate_multiplier = 1;
+    }
     // 媒体价格输入清空时 v-model.number 产生 ""，直接提交会被后端 *float64 反序列化拒绝（400），
     // 创建时按"未配置"（null）处理。
     requestData.image_price_1k = emptyToNull(requestData.image_price_1k);
@@ -5302,6 +5874,12 @@ const handleCreateGroup = async () => {
     );
     requestData.search_price_per_1k = emptyToNull(
       requestData.search_price_per_1k,
+    );
+    requestData.fetch_price_per_1k = emptyToNull(
+      requestData.fetch_price_per_1k,
+    );
+    requestData.ocr_price_per_1k_pages = emptyToNull(
+      requestData.ocr_price_per_1k_pages,
     );
     requestData.audio_realtime_price_per_min = emptyToNull(
       requestData.audio_realtime_price_per_min,
@@ -5334,7 +5912,7 @@ const handleCreateGroup = async () => {
     await adminAPI.groups.create(payload);
     appStore.showSuccess(t("admin.groups.groupCreated"));
     closeCreateModal();
-    loadGroups();
+    void refreshGroups();
     // Only advance tour if active, on submit step, and creation succeeded
     if (onboardingStore.isCurrentStep('[data-tour="group-form-submit"]')) {
       onboardingStore.nextStep(500);
@@ -5359,6 +5937,10 @@ const handleEdit = async (group: AdminGroup) => {
   editForm.is_exclusive = group.is_exclusive;
   editForm.status = group.status;
   editForm.subscription_type = group.subscription_type || "standard";
+  editForm.daily_reset_mode =
+    group.subscription_type === "subscription" && group.daily_reset_mode === "anchored_24h"
+      ? "anchored_24h"
+      : "calendar";
   editForm.daily_limit_usd = group.daily_limit_usd;
   editForm.weekly_limit_usd = group.weekly_limit_usd;
   editForm.monthly_limit_usd = group.monthly_limit_usd;
@@ -5366,6 +5948,12 @@ const handleEdit = async (group: AdminGroup) => {
     group.long_context_pricing_enabled ?? true;
   editForm.force_openai_fast = group.force_openai_fast ?? false;
   editForm.free_openai_fast = group.free_openai_fast ?? false;
+  editForm.openai_fast_multiplier = openAITierMultiplierToForm(
+    group.openai_fast_multiplier,
+  );
+  editForm.openai_ultrafast_multiplier = openAITierMultiplierToForm(
+    group.openai_ultrafast_multiplier,
+  );
   editForm.model_pricing = groupPricingFromAPI(group.model_pricing);
   editForm.allow_image_generation = group.allow_image_generation ?? false;
   editForm.allow_batch_image_generation =
@@ -5386,14 +5974,18 @@ const handleEdit = async (group: AdminGroup) => {
   editForm.video_model_prices = createVideoModelPricesForm(
     group.video_model_prices,
   );
-  editForm.web_search_price_per_call = group.web_search_price_per_call ?? null;
-  editForm.search_price_per_1k = group.search_price_per_1k ?? null;
+  const nonNegativePriceOrNull = (value: number | null | undefined): number | null =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  editForm.web_search_price_per_call = nonNegativePriceOrNull(group.web_search_price_per_call);
+  editForm.tool_rate_independent = group.platform === "deepseek" && (group.tool_rate_independent ?? false);
+  editForm.tool_rate_multiplier = group.tool_rate_multiplier ?? 1;
+  editForm.search_price_per_1k = nonNegativePriceOrNull(group.search_price_per_1k);
+  editForm.fetch_price_per_1k = nonNegativePriceOrNull(group.fetch_price_per_1k);
+  editForm.ocr_price_per_1k_pages = nonNegativePriceOrNull(group.ocr_price_per_1k_pages);
   editForm.grok_moderation_refusal_price = group.grok_moderation_refusal_price ?? null;
   editForm.search_provider_base_url = group.search_provider_base_url ?? '';
   editForm.search_provider_api_key = '';
   editForm.clearSearchProviderKey = false;
-  // Server never returns the key itself, only whether one is stored.
-  editForm.searchProviderKeyConfigured = group.search_provider_api_key_set === true;
   // Server never returns the key itself, only whether one is stored.
   editForm.searchProviderKeyConfigured = group.search_provider_api_key_set === true;
   editForm.audio_realtime_price_per_min = group.audio_realtime_price_per_min ?? null;
@@ -5411,6 +6003,7 @@ const handleEdit = async (group: AdminGroup) => {
     group.profit_safety_buffer ?? 0,
   );
   editForm.claude_code_only = group.claude_code_only || false;
+  editForm.save_response_msg_id = group.save_response_msg_id || false;
   editForm.fallback_group_id = group.fallback_group_id;
   editForm.fallback_group_id_on_invalid_request =
     group.fallback_group_id_on_invalid_request;
@@ -5509,6 +6102,7 @@ const closeEditModal = () => {
   editModelRoutingRules.value = [];
   editForm.copy_accounts_from_group_ids = [];
   editForm.peak_rate_enabled = false;
+  editForm.daily_reset_mode = "calendar";
   editForm.peak_start = "";
   editForm.peak_end = "";
   editForm.peak_rate_multiplier = 1.0;
@@ -5524,14 +6118,19 @@ const closeEditModal = () => {
   editForm.long_context_pricing_enabled = true;
   editForm.force_openai_fast = false;
   editForm.free_openai_fast = false;
+  editForm.openai_fast_multiplier = "";
+  editForm.openai_ultrafast_multiplier = "";
   editForm.model_pricing = [];
   editForm.web_search_price_per_call = null;
+  editForm.tool_rate_independent = false;
+  editForm.tool_rate_multiplier = 1;
   editForm.search_price_per_1k = null;
+  editForm.fetch_price_per_1k = null;
+  editForm.ocr_price_per_1k_pages = null;
   editForm.grok_moderation_refusal_price = null;
   editForm.search_provider_base_url = '';
   editForm.search_provider_api_key = '';
   editForm.clearSearchProviderKey = false;
-  editForm.searchProviderKeyConfigured = false;
   editForm.searchProviderKeyConfigured = false;
   editForm.audio_realtime_price_per_min = null;
   editForm.audio_tts_price_per_million_chars = null;
@@ -5539,6 +6138,7 @@ const closeEditModal = () => {
   resetMessagesDispatchFormState(editForm);
   editForm.allow_live = false;
   editForm.cross_protocol_conversion_enabled = false;
+  editForm.save_response_msg_id = false;
   editForm.return_requested_model = false;
   resetModelAllowlistState(editModelAllowlistState);
   editCodexManifestConfig.value = createCodexManifestDefaults();
@@ -5559,7 +6159,11 @@ const handleUpdateGroup = async () => {
   ) {
     return;
   }
-  if (!validateProfitControlForm(editForm)) {
+  if (
+    !validateProfitControlForm(editForm) ||
+    !validateDeepseekToolPrices(editForm) ||
+    !validateOpenAITierMultipliers("edit", editForm)
+  ) {
     return;
   }
   // 模型白名单：开启且没有任何条目时阻止提交，与后端 400 对齐。
@@ -5594,10 +6198,16 @@ const handleUpdateGroup = async () => {
         editForm.platform,
         editForm.free_openai_fast,
       ),
+      // 档位倍率：空 → 0（清除回官方默认），数字 → 数字；不支持的平台 / 免费 Fast 时的 Fast 省略（不改）
+      ...buildOpenAITierMultiplierPayload(editForm.platform, editForm),
       model_pricing: groupPricingToAPI(
         editForm.model_pricing,
         editForm.platform,
       ),
+      daily_reset_mode:
+        editForm.subscription_type === "subscription"
+          ? editForm.daily_reset_mode
+          : "calendar",
       daily_limit_usd: normalizeOptionalLimit(
         editForm.daily_limit_usd as number | string | null,
       ),
@@ -5645,6 +6255,8 @@ const handleUpdateGroup = async () => {
           : undefined,
       cross_protocol_conversion_enabled:
         editForm.cross_protocol_conversion_enabled,
+      save_response_msg_id:
+        editForm.platform === "anthropic" && Boolean(editForm.save_response_msg_id),
       reasoning_effort_mappings: reasoningEffortMappingsToAPI(
         editForm.reasoning_effort_mappings,
       ),
@@ -5677,6 +6289,15 @@ const handleUpdateGroup = async () => {
     payload.video_rate_multiplier = normalizeRateMultiplier(
       payload.video_rate_multiplier,
     );
+    if (editForm.platform === "deepseek") {
+      payload.tool_rate_independent = Boolean(editForm.tool_rate_independent);
+      payload.tool_rate_multiplier = normalizeRateMultiplier(
+        payload.tool_rate_multiplier,
+      );
+    } else {
+      payload.tool_rate_independent = false;
+      payload.tool_rate_multiplier = 1;
+    }
     // 媒体价格输入清空时 v-model.number 产生 ""，直接提交会被后端 *float64 反序列化拒绝（400）。
     // 更新语义中 null 表示"不修改"，因此清空后的字段发送 -1：后端 normalizePrice 将负价归一为
     // NULL，从而真正清除已配置的价格。
@@ -5693,6 +6314,9 @@ const handleUpdateGroup = async () => {
     payload.search_price_per_1k = emptyPriceToClear(
       payload.search_price_per_1k,
     );
+    payload.fetch_price_per_1k = emptyPriceToClear(
+      payload.fetch_price_per_1k,
+    );
     // base_url 每次都提交（空串 = 清除）。
     payload.search_provider_base_url = (editForm.search_provider_base_url ?? "").trim();
     // api_key 留空表示「不修改」，避免编辑其它字段时把已存的 key 清掉；
@@ -5707,6 +6331,10 @@ const handleUpdateGroup = async () => {
     }
     payload.audio_realtime_price_per_min = emptyPriceToClear(
       payload.audio_realtime_price_per_min,
+    );
+    // 与其它分组价一致：清空后发送 -1，后端 normalizePrice 归一为 NULL（恢复默认价）；0 保留为免费。
+    payload.ocr_price_per_1k_pages = emptyPriceToClear(
+      payload.ocr_price_per_1k_pages,
     );
     payload.audio_tts_price_per_million_chars = emptyPriceToClear(
       payload.audio_tts_price_per_million_chars,
@@ -5790,7 +6418,7 @@ const handleDuplicate = async (group: AdminGroup) => {
     appStore.showSuccess(
       t("admin.groups.duplicateSuccess", { name: duplicate.name }),
     );
-    await loadGroups();
+    await refreshGroups();
   } catch (error: unknown) {
     appStore.showError(
       extractApiErrorMessage(error, t("admin.groups.duplicateFailed")),
@@ -6126,6 +6754,7 @@ watch(
       createForm.is_exclusive = true;
       createForm.fallback_group_id_on_invalid_request = null;
     } else {
+      createForm.daily_reset_mode = "calendar";
       createForm.peak_rate_enabled = false;
       createForm.peak_start = "";
       createForm.peak_end = "";
@@ -6139,6 +6768,7 @@ watch(
   () => editForm.subscription_type,
   (newVal) => {
     if (newVal !== "subscription") {
+      editForm.daily_reset_mode = "calendar";
       editForm.peak_rate_enabled = false;
       editForm.peak_start = "";
       editForm.peak_end = "";
@@ -6281,9 +6911,10 @@ watch(
 
 // 点击外部关闭账号搜索下拉框
 const handleClickOutside = (event: MouseEvent) => {
-  const target = event.target as HTMLElement;
+  const target = event.target as HTMLElement | null;
+  if (!target?.closest) return;
   // 检查是否点击在下拉框或输入框内
-  if (!target.closest(".account-search-container")) {
+  if (!target.closest(".account-search-container") && !target.closest("[data-account-search-dropdown]")) {
     Object.keys(showAccountDropdown.value).forEach((key) => {
       showAccountDropdown.value[key] = false;
     });
@@ -6341,10 +6972,17 @@ onMounted(() => {
     loadModelAllowlistCandidates("create", 0, createForm.platform);
   }
   document.addEventListener("click", handleClickOutside);
+  window.addEventListener("resize", updateAllOpenAccountSearchDropdowns);
+  window.addEventListener("scroll", updateAllOpenAccountSearchDropdowns, true);
 });
 
 onUnmounted(() => {
+  usageSummaryDisposed = true;
+  usageSummaryRequest?.abort();
+  usageSummaryRequest = null;
   document.removeEventListener("click", handleClickOutside);
+  window.removeEventListener("resize", updateAllOpenAccountSearchDropdowns);
+  window.removeEventListener("scroll", updateAllOpenAccountSearchDropdowns, true);
   accountSearchRunner.clearAll();
   clearAllAccountSearchState();
 });

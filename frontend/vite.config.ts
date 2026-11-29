@@ -3,6 +3,7 @@ import vue from '@vitejs/plugin-vue'
 import ui from '@nuxt/ui/vite'
 import checker from 'vite-plugin-checker'
 import { resolve } from 'path'
+import { nuxtUiOptions } from './nuxt-ui.config'
 
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => ({
@@ -78,6 +79,42 @@ function injectPublicSettings(backendUrl: string): Plugin {
   }
 }
 
+/**
+ * Which modules does a FIRST page load have to download? Those the HTML entry reaches through static imports only; anything
+ * behind a dynamic `import()` (every route component, the Airwallex / Stripe / xlsx SDKs, modal bodies...) is fetched later.
+ *
+ * Used by `manualChunks` below to keep third-party code out of the one shared chunk every visitor downloads unless the first
+ * page needs it. The answer is computed once, from the module graph Rollup has already built.
+ */
+export type ChunkContext = {
+  getModuleInfo: (id: string) => { isEntry: boolean; importedIds: readonly string[] } | null
+  getModuleIds: () => IterableIterator<string>
+}
+
+export function createBootGraph() {
+  let boot: Set<string> | undefined
+  return (id: string, ctx: ChunkContext): boolean => {
+    if (!boot) {
+      boot = new Set<string>()
+      const queue: string[] = []
+      // tsconfig.node.json has no `target`, so `for...of` over an iterator does not type-check here: walk it by hand
+      const ids = ctx.getModuleIds()
+      for (let item = ids.next(); !item.done; item = ids.next()) {
+        if (ctx.getModuleInfo(item.value)?.isEntry) queue.push(item.value)
+      }
+      while (queue.length > 0) {
+        const current = queue.pop() as string
+        if (boot.has(current)) continue
+        boot.add(current)
+        for (const next of ctx.getModuleInfo(current)?.importedIds ?? []) queue.push(next)
+      }
+    }
+    return boot.has(id)
+  }
+}
+
+const isLoadedAtBoot = createBootGraph()
+
 export default defineConfig(({ mode }) => {
   if (mode === 'console-preview') {
     throw new Error('console-preview is local dev only; use pnpm run dev:console')
@@ -94,13 +131,9 @@ export default defineConfig(({ mode }) => {
       // Nuxt UI in Vue mode; also registers @tailwindcss/vite. Light/dark stays with the app
       // (`.dark` on <html> from localStorage `theme`), so Nuxt UI's color-mode plugin is off.
       // Icons are bundled from @iconify-json/* at build time (see src/plugins/nuxtUi.ts).
-      ui({
-        colorMode: false,
-        ui: { colors: { primary: 'neutral', neutral: 'neutral' } },
-        icon: { clientBundle: { scan: true } },
-        // Only Nuxt UI's U* components are auto-registered; app components stay explicit imports.
-        components: { globs: [] }
-      }),
+      // The theme (incl. the switch state matrix) is shared with vitest.config.ts via
+      // nuxt-ui.config.ts, so specs assert the classes production actually ships.
+      ui(nuxtUiOptions),
       checker({
         vueTsc: true
       }),
@@ -128,7 +161,7 @@ export default defineConfig(({ mode }) => {
          * 手动分包配置
          * 分离第三方库并按功能合并应用代码，避免循环依赖
          */
-        manualChunks(id: string) {
+        manualChunks(id: string, ctx: ChunkContext) {
           if (id.includes('node_modules')) {
             // Vue 核心库。按包根目录匹配：`/vue/` 子串还会命中 @iconify/vue、@unhead/vue
             // 和 @nuxt/ui 的 runtime/vue/，把它们拆进这个块后与 vendor-misc 互相引用，
@@ -163,7 +196,17 @@ export default defineConfig(({ mode }) => {
               return 'vendor-stripe'
             }
 
-            // 其他小型第三方库合并
+            // Airwallex SDK 只在 /payment/airwallex 里 `await import()` 懒加载。不单列的话它会落进必载的
+            // vendor-misc，模块顶层代码随首屏一起执行：每个用户打开任何页面都会去 static.airwallex.com 和
+            // checkout.airwallex.com 多拉两份脚本（约 280 KB）。@airwallex/airtracker 是它的依赖，一起走。
+            if (id.includes('/@airwallex/')) {
+              return 'vendor-airwallex'
+            }
+
+            // 其他第三方库：只有「首屏会静态加载到」的才合进共享的 vendor-misc（哈希只随依赖变化，回访用户命中缓存）。
+            // 以前这里无条件合并，等于把所有路由（管理后台、签名工具、日期选择、二维码……）用到的第三方模块并集，
+            // 塞进每个访客打开任何页面都要下载的一个包；现在只被懒加载路由用到的模块留给 Rollup，跟着那些路由按需加载。
+            if (!isLoadedAtBoot(id, ctx)) return undefined
             return 'vendor-misc'
           }
 

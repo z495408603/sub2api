@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
-	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -62,20 +60,6 @@ type UsageService struct {
 	userRepo             UserRepository
 	entClient            *dbent.Client
 	authCacheInvalidator APIKeyAuthCacheInvalidator
-
-	// API-key usage is displayed by clients that poll /v1/usage frequently.
-	// Keep a short process-local snapshot so those polls do not repeatedly scan
-	// the (potentially tens-of-millions-row) usage_logs table. Usage is
-	// intentionally eventually consistent here; billing writes remain durable.
-	apiKeyDashboardCache sync.Map // int64 -> usageDashboardCacheEntry
-	apiKeyDashboardSF    singleflight.Group
-}
-
-const apiKeyDashboardCacheTTL = 10 * time.Second
-
-type usageDashboardCacheEntry struct {
-	stats     *usagestats.UserDashboardStats
-	expiresAt time.Time
 }
 
 // NewUsageService 创建使用统计服务实例
@@ -327,44 +311,11 @@ func (s *UsageService) GetAPIKeyDashboardStats(ctx context.Context, apiKeyID int
 	if s == nil || s.usageRepo == nil || apiKeyID <= 0 {
 		return nil, fmt.Errorf("get api key dashboard stats: invalid api key")
 	}
-	now := time.Now()
-	if raw, ok := s.apiKeyDashboardCache.Load(apiKeyID); ok {
-		if entry, valid := raw.(usageDashboardCacheEntry); valid && entry.stats != nil && now.Before(entry.expiresAt) {
-			return cloneUserDashboardStats(entry.stats), nil
-		}
-	}
-	value, err, _ := s.apiKeyDashboardSF.Do(fmt.Sprintf("%d", apiKeyID), func() (any, error) {
-		if raw, ok := s.apiKeyDashboardCache.Load(apiKeyID); ok {
-			if entry, valid := raw.(usageDashboardCacheEntry); valid && entry.stats != nil && time.Now().Before(entry.expiresAt) {
-				return entry.stats, nil
-			}
-		}
-		stats, loadErr := s.usageRepo.GetAPIKeyDashboardStats(ctx, apiKeyID)
-		if loadErr != nil {
-			return nil, loadErr
-		}
-		if stats != nil {
-			s.apiKeyDashboardCache.Store(apiKeyID, usageDashboardCacheEntry{stats: cloneUserDashboardStats(stats), expiresAt: time.Now().Add(apiKeyDashboardCacheTTL)})
-		}
-		return stats, nil
-	})
+	stats, err := s.usageRepo.GetAPIKeyDashboardStats(ctx, apiKeyID)
 	if err != nil {
 		return nil, fmt.Errorf("get api key dashboard stats: %w", err)
 	}
-	stats, ok := value.(*usagestats.UserDashboardStats)
-	if !ok || stats == nil {
-		return nil, fmt.Errorf("get api key dashboard stats: invalid result")
-	}
-	return cloneUserDashboardStats(stats), nil
-}
-
-func cloneUserDashboardStats(stats *usagestats.UserDashboardStats) *usagestats.UserDashboardStats {
-	if stats == nil {
-		return nil
-	}
-	cp := *stats
-	cp.ByPlatform = append([]usagestats.PlatformDashboardStats(nil), stats.ByPlatform...)
-	return &cp
+	return stats, nil
 }
 
 // GetUserUsageTrendByUserID returns per-user usage trend.
@@ -527,6 +478,49 @@ func (s *UsageService) GetBatchAPIKeyUsageStats(ctx context.Context, apiKeyIDs [
 		return nil, fmt.Errorf("get batch api key usage stats: %w", err)
 	}
 	return stats, nil
+}
+
+// apiKeysUsage24hRepository is implemented by repositories that can answer the
+// rolling 24h per-key overview in one grouped query. Kept as a narrow interface
+// so the main UsageLogRepository (and its many test stubs) stays unchanged.
+type apiKeysUsage24hRepository interface {
+	GetAPIKeysUsage24h(ctx context.Context, apiKeyIDs []int64, since time.Time) (map[int64]usagestats.APIKeyUsage24h, error)
+}
+
+// GetAPIKeysUsage24h returns the rolling 24h calls and billed cost for several
+// API keys. Callers must verify that every key belongs to the requesting user
+// first; this method only aggregates counters.
+//
+// Production repositories implement the single grouped query; lightweight
+// embedders fall back to the per-key aggregate so they keep working unchanged.
+func (s *UsageService) GetAPIKeysUsage24h(ctx context.Context, apiKeyIDs []int64, now time.Time) (map[int64]usagestats.APIKeyUsage24h, error) {
+	result := make(map[int64]usagestats.APIKeyUsage24h, len(apiKeyIDs))
+	if len(apiKeyIDs) == 0 {
+		return result, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if batch, ok := s.usageRepo.(apiKeysUsage24hRepository); ok {
+		stats, err := batch.GetAPIKeysUsage24h(ctx, apiKeyIDs, now.Add(-24*time.Hour))
+		if err != nil {
+			return nil, fmt.Errorf("get api keys usage 24h: %w", err)
+		}
+		return stats, nil
+	}
+	since := now.Add(-24 * time.Hour)
+	for _, id := range apiKeyIDs {
+		stats, err := s.usageRepo.GetAPIKeyStatsAggregated(ctx, id, since, now)
+		if err != nil {
+			return nil, fmt.Errorf("get api key usage 24h: %w", err)
+		}
+		if stats == nil {
+			result[id] = usagestats.APIKeyUsage24h{}
+			continue
+		}
+		result[id] = usagestats.APIKeyUsage24h{Requests: stats.TotalRequests, Cost: stats.TotalActualCost}
+	}
+	return result, nil
 }
 
 // ListWithFilters lists usage logs with admin filters.

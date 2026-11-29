@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"log/slog"
+	"math"
 	"strings"
 )
 
@@ -69,6 +70,41 @@ type PricingInput struct {
 // 1. 获取基础定价（LiteLLM → Fallback）
 // 2. 如果指定了 GroupID，查找渠道定价并覆盖
 func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) *ResolvedPricing {
+	// Claude 真价锚点：计费入口在发现「Claude 模型被非 Claude 分组渠道服务」时
+	// 会钉住实际计费分组与强制真价标记（见 claude_pricing_anchor.go）。
+	// 这里据此换分组查价，并在结果上丢弃供应商目录的渠道档价。
+	state, hasAnchor := claudeFallbackPricingStateFromContext(ctx)
+	query := input
+	if hasAnchor {
+		if state.group != nil {
+			query.Group = state.group
+			if state.group.ID > 0 {
+				gid := state.group.ID
+				query.GroupID = &gid
+			}
+		}
+	} else {
+		query.Group = resolvePricingGroup(ctx, &input)
+	}
+	resolved := r.resolveInternal(ctx, query)
+	if hasAnchor {
+		resolved = claudeFallbackOverrideResolved(state, resolved)
+	}
+	return resolved
+}
+
+// resolvePricingGroup 返回本请求应使用的定价分组：ctx 锚点优先，否则沿用入参。
+func resolvePricingGroup(ctx context.Context, input *PricingInput) *Group {
+	if state, ok := claudeFallbackPricingStateFromContext(ctx); ok && state.group != nil {
+		return state.group
+	}
+	if input != nil {
+		return input.Group
+	}
+	return nil
+}
+
+func (r *ModelPricingResolver) resolveInternal(ctx context.Context, input PricingInput) *ResolvedPricing {
 	longContextPricingEnabled := input.Group == nil || input.Group.LongContextPricingEnabled
 	if groupPricing := matchGroupModelPricing(input.Group, input.Model); groupPricing != nil {
 		// Group token cards only override the first-tier / flat rates.
@@ -212,6 +248,36 @@ func (r *ModelPricingResolver) lookupChannelPricingNormalized(ctx context.Contex
 	return r.channelService.GetChannelModelPricing(ctx, groupID, normalized)
 }
 
+// resolveChannelPerRequestPrice returns an explicit non-negative channel-level
+// per_request price for the model (0 = explicit free), or nil when none exists.
+// Only exact model name matches are accepted so wildcard patterns like
+// "deepseek-*" cannot accidentally apply across heterogeneous tool units.
+func (r *ModelPricingResolver) resolveChannelPerRequestPrice(ctx context.Context, group *Group, model string) *float64 {
+	if r == nil || group == nil || group.ID <= 0 {
+		return nil
+	}
+	chPricing := r.lookupChannelPricingNormalized(ctx, group.ID, model)
+	if chPricing == nil || chPricing.BillingMode != BillingModePerRequest || chPricing.PerRequestPrice == nil {
+		return nil
+	}
+	target := normalizeChannelPricingModelName(model)
+	exactMatch := false
+	for _, pattern := range chPricing.Models {
+		if normalizeChannelPricingModelName(pattern) == target {
+			exactMatch = true
+			break
+		}
+	}
+	if !exactMatch {
+		return nil
+	}
+	p := *chPricing.PerRequestPrice
+	if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 {
+		return nil
+	}
+	return &p
+}
+
 // applyChannelOverrides 应用渠道定价覆盖
 func (r *ModelPricingResolver) applyChannelOverrides(ctx context.Context, groupID int64, model string, resolved *ResolvedPricing) {
 	chPricing := r.lookupChannelPricingNormalized(ctx, groupID, model)
@@ -258,6 +324,10 @@ func (r *ModelPricingResolver) applyTokenOverrides(chPricing *ChannelModelPricin
 	}
 	resolved.BasePricing.FastMultiplier = chPricing.FastMultiplier
 	resolved.BasePricing.FlexMultiplier = chPricing.FlexMultiplier
+	// 渠道显式 Ultra Fast 倍率优先于模型自有倍率；nil/非正回退模型默认。
+	if chPricing.UltrafastMultiplier != nil && *chPricing.UltrafastMultiplier > 0 {
+		resolved.BasePricing.UltrafastMultiplierOverride = chPricing.UltrafastMultiplier
+	}
 	if chPricing.MaxReasoningEffortMultiplier != nil {
 		resolved.BasePricing.ReasoningEffortMultipliers = map[string]float64{"max": *chPricing.MaxReasoningEffortMultiplier}
 	}
@@ -301,7 +371,7 @@ func filterValidIntervals(intervals []PricingInterval) []PricingInterval {
 	var valid []PricingInterval
 	for _, iv := range intervals {
 		if iv.InputPrice != nil || iv.OutputPrice != nil ||
-			iv.CacheWritePrice != nil || iv.CacheWrite1hPrice != nil || iv.CacheReadPrice != nil ||
+			iv.CacheWritePrice != nil || iv.CacheWrite1hPrice != nil || iv.CacheWrite12hPrice != nil || iv.CacheReadPrice != nil ||
 			iv.PerRequestPrice != nil || iv.InputMultiplier != nil ||
 			iv.OutputMultiplier != nil || iv.CacheWriteMultiplier != nil ||
 			iv.CacheReadMultiplier != nil {
@@ -360,6 +430,7 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 		pricing.CacheCreationPricePerTokenPriority = channelTierOverridePrice(pricing.CacheCreationPricePerToken, pricing.CacheCreationPricePerTokenPriority, *iv.CacheWritePrice)
 		pricing.CacheCreationPricePerToken = *iv.CacheWritePrice
 		pricing.CacheCreationPriceExplicit = true
+		pricing.CacheCreationWritePriceOperatorExplicit = true
 		pricing.CacheCreation5mPrice = *iv.CacheWritePrice
 		if iv.CacheWrite1hPrice == nil {
 			pricing.CacheCreation1hPrice = *iv.CacheWritePrice
@@ -369,6 +440,17 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 		pricing.CacheCreationPricePerTokenPriority = applyMultiplier(pricing.CacheCreationPricePerTokenPriority, iv.CacheWriteMultiplier)
 		pricing.CacheCreation5mPrice = applyMultiplier(pricing.CacheCreation5mPrice, iv.CacheWriteMultiplier)
 		pricing.CacheCreation1hPrice = applyMultiplier(pricing.CacheCreation1hPrice, iv.CacheWriteMultiplier)
+		if pricing.CacheCreation12hPricePerToken != nil {
+			price := applyMultiplier(*pricing.CacheCreation12hPricePerToken, iv.CacheWriteMultiplier)
+			pricing.CacheCreation12hPricePerToken = &price
+		}
+	}
+	if iv.CacheWrite12hPrice != nil {
+		pricing.CacheCreation12hPricePerToken = iv.CacheWrite12hPrice
+		pricing.CacheCreation12hExplicit = true
+	} else if iv.CacheWritePrice != nil {
+		// 本档只配了通用写入价：12h 档继续沿用通用价，不继承目录/基础的 12h 价。
+		pricing.CacheCreation12hPricePerToken = nil
 	}
 	if iv.CacheWrite1hPrice != nil {
 		pricing.CacheCreation1hPrice = *iv.CacheWrite1hPrice

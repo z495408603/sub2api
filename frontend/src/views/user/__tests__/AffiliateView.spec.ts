@@ -102,7 +102,7 @@ describe('AffiliateView', () => {
       expect(value?.textContent?.trim()).toBe(expectedValues[index])
       expect(Array.from(value?.classList ?? [])).toEqual(expect.arrayContaining([
         'min-w-0',
-        'break-all',
+        'wrap-anywhere',
         'sm:flex-1',
         'sm:truncate',
       ]))
@@ -114,5 +114,61 @@ describe('AffiliateView', () => {
 
     expect(copyToClipboard).toHaveBeenNthCalledWith(1, affiliateCode, 'affiliate.codeCopied')
     expect(copyToClipboard).toHaveBeenNthCalledWith(2, inviteLink, 'affiliate.linkCopied')
+  })
+
+  it('aligns the invite code and invite link copy rows on a shared baseline', async () => {
+    const wrapper = mount(AffiliateView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<main><slot /></main>' },
+          Icon: true,
+        },
+      },
+    })
+
+    await flushPromises()
+
+    const copyButtons = wrapper.findAll('button').filter((button) =>
+      ['affiliate.copyCode', 'affiliate.copyLink'].includes(button.text()),
+    )
+    expect(copyButtons).toHaveLength(2)
+
+    const columns = copyButtons.map((button) => button.element.parentElement?.parentElement)
+    expect(columns[0]?.parentElement).toBe(columns[1]?.parentElement)
+    columns.forEach((column) => {
+      expect(Array.from(column?.classList ?? [])).toEqual(expect.arrayContaining([
+        'flex',
+        'min-w-0',
+        'flex-col',
+      ]))
+      const copyRow = column?.lastElementChild
+      expect(Array.from(copyRow?.classList ?? [])).toContain('mt-auto')
+    })
+
+    // The invite link stats sit inline in the invite-link header row rather than pushing the row down.
+    const linkHeader = columns[1]?.firstElementChild
+    expect(linkHeader?.textContent).toContain('affiliate.inviteLink')
+    expect(linkHeader?.textContent).toContain('affiliate.customCodes.stats')
+  })
+
+  it('uses semantic border-primary and motion-reduce:animate-none on the loading spinner', async () => {
+    getAffiliateDetail.mockImplementation(() => new Promise(() => {}))
+    const wrapper = mount(AffiliateView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<main><slot /></main>' },
+          Icon: true,
+        },
+      },
+    })
+
+    const spinner = wrapper.get('.animate-spin')
+    expect(spinner.classes()).toEqual(expect.arrayContaining([
+      'animate-spin',
+      'motion-reduce:animate-none',
+      'border-primary',
+    ]))
+    expect(spinner.classes()).not.toContain('border-primary-500')
+    wrapper.unmount()
   })
 })

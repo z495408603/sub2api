@@ -2524,6 +2524,10 @@ type oauthPendingFlowTestHandlerOptions struct {
 	totpCache          service.TotpCache
 	totpEncryptor      service.SecretEncryptor
 	userRepoOptions    oauthPendingFlowUserRepoOptions
+	// refreshTokenCache optionally replaces the default empty stub; tests that
+	// need a Redis-backed capability (e.g. one-time OAuth login codes) inject
+	// a stub implementing both interfaces.
+	refreshTokenCache service.RefreshTokenCache
 }
 
 func newOAuthPendingFlowTestHandlerWithDependencies(
@@ -2579,6 +2583,12 @@ CREATE TABLE IF NOT EXISTS user_affiliates (
 	drv := entsql.OpenDB(dialect.SQLite, db)
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
 
+	// 这些流程用例覆盖的是阶段 A 的旧行为（pending 会话封存 subject、identity
+	// 双写明文），阶段 B 把它们保留在过渡开关后面；默认只写 hash 的行为由
+	// auth_identity_subject_hash_test.go 单独覆盖。
+	service.ConfigureAuthSubjectPlaintextDualWrite(true)
+	t.Cleanup(func() { service.ConfigureAuthSubjectPlaintextDualWrite(false) })
+
 	cfg := &config.Config{
 		JWT: config.JWTConfig{
 			Secret:                   "test-secret",
@@ -2622,11 +2632,15 @@ CREATE TABLE IF NOT EXISTS user_affiliates (
 			},
 		}, options.emailCache)
 	}
+	refreshTokenCache := service.RefreshTokenCache(&oauthPendingFlowRefreshTokenCacheStub{})
+	if options.refreshTokenCache != nil {
+		refreshTokenCache = options.refreshTokenCache
+	}
 	authSvc := service.NewAuthService(
 		client,
 		userRepo,
 		redeemRepo,
-		&oauthPendingFlowRefreshTokenCacheStub{},
+		refreshTokenCache,
 		cfg,
 		settingSvc,
 		emailService,
@@ -2638,18 +2652,16 @@ CREATE TABLE IF NOT EXISTS user_affiliates (
 		nil,
 	)
 	userSvc := service.NewUserService(userRepo, nil, nil, nil)
-	var totpSvc *service.TotpService
-	if options.totpCache != nil || options.totpEncryptor != nil {
-		totpCache := options.totpCache
-		if totpCache == nil {
-			totpCache = &oauthPendingFlowTotpCacheStub{}
-		}
-		totpEncryptor := options.totpEncryptor
-		if totpEncryptor == nil {
-			totpEncryptor = oauthPendingFlowTotpEncryptorStub{}
-		}
-		totpSvc = service.NewTotpService(userRepo, totpEncryptor, totpCache, settingSvc, nil, nil)
+	totpCache := options.totpCache
+	if totpCache == nil {
+		totpCache = &oauthPendingFlowTotpCacheStub{}
 	}
+	totpEncryptor := options.totpEncryptor
+	if totpEncryptor == nil {
+		totpEncryptor = oauthPendingFlowTotpEncryptorStub{}
+	}
+	totpSvc := service.NewTotpService(userRepo, totpEncryptor, totpCache, settingSvc, nil, nil)
+	authSvc.SetLoginTwoFactorPolicy(totpSvc)
 
 	return &AuthHandler{
 		authService:  authSvc,
@@ -3423,15 +3435,20 @@ func (r *oauthPendingFlowUserRepo) ListUserAuthIdentities(ctx context.Context, u
 		if identity == nil {
 			continue
 		}
+		prefix := ""
+		if identity.ProviderSubjectPrefix != nil {
+			prefix = *identity.ProviderSubjectPrefix
+		}
 		records = append(records, service.UserAuthIdentityRecord{
-			ProviderType:    identity.ProviderType,
-			ProviderKey:     identity.ProviderKey,
-			ProviderSubject: identity.ProviderSubject,
-			VerifiedAt:      identity.VerifiedAt,
-			Issuer:          identity.Issuer,
-			Metadata:        identity.Metadata,
-			CreatedAt:       identity.CreatedAt,
-			UpdatedAt:       identity.UpdatedAt,
+			ProviderType:          identity.ProviderType,
+			ProviderKey:           identity.ProviderKey,
+			ProviderSubject:       service.AuthSubjectPlaintext(identity.ProviderSubject),
+			ProviderSubjectPrefix: prefix,
+			VerifiedAt:            identity.VerifiedAt,
+			Issuer:                identity.Issuer,
+			Metadata:              identity.Metadata,
+			CreatedAt:             identity.CreatedAt,
+			UpdatedAt:             identity.UpdatedAt,
 		})
 	}
 	return records, nil
@@ -3576,12 +3593,20 @@ func (s *oauthPendingFlowTotpCacheStub) ClearVerifyAttempts(_ context.Context, u
 	return nil
 }
 
-func (s *oauthPendingFlowTotpCacheStub) SetStepUpGrant(_ context.Context, _ int64, _ string, _ time.Duration) error {
+func (s *oauthPendingFlowTotpCacheStub) SetStepUpGrant(_ context.Context, _ int64, _ string, _ service.Factor, _ time.Duration) error {
 	return nil
 }
 
-func (s *oauthPendingFlowTotpCacheStub) HasStepUpGrant(_ context.Context, _ int64, _ string) (bool, error) {
+func (s *oauthPendingFlowTotpCacheStub) HasStepUpGrant(_ context.Context, _ int64, _ string, _ service.Factor) (bool, error) {
 	return false, nil
+}
+
+func (s *oauthPendingFlowTotpCacheStub) StepUpGrantRemaining(_ context.Context, _ int64, _ string, _ service.Factor) (time.Duration, bool, error) {
+	return 0, false, nil
+}
+
+func (s *oauthPendingFlowTotpCacheStub) MarkLoginCodeUsed(context.Context, int64, string, time.Duration) (bool, error) {
+	return true, nil
 }
 
 type oauthPendingFlowTotpEncryptorStub struct{}
@@ -3592,4 +3617,66 @@ func (oauthPendingFlowTotpEncryptorStub) Encrypt(plaintext string) (string, erro
 
 func (oauthPendingFlowTotpEncryptorStub) Decrypt(ciphertext string) (string, error) {
 	return ciphertext, nil
+}
+
+// 已绑定身份走 pending 兑换时，TOTP 账号必须拿到 2FA 挑战而不是直接会话：
+// LinuxDo / 钉钉 / 微信 / OIDC 都复用这个兑换接口。
+func TestExchangePendingOAuthCompletionRequiresTOTPForBoundIdentity(t *testing.T) {
+	totpCache := &oauthPendingFlowTotpCacheStub{}
+	handler, client := newOAuthPendingFlowTestHandlerWithDependencies(t, oauthPendingFlowTestHandlerOptions{
+		settingValues: map[string]string{
+			service.SettingKeyTotpEnabled: "true",
+		},
+		totpCache:     totpCache,
+		totpEncryptor: oauthPendingFlowTotpEncryptorStub{},
+	})
+	ctx := context.Background()
+
+	userEntity, err := client.User.Create().
+		SetEmail("totp-bound@example.com").
+		SetUsername("totp-bound").
+		SetPasswordHash("hash").
+		SetRole(service.RoleUser).
+		SetStatus(service.StatusActive).
+		SetTotpEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	_, err = client.PendingAuthSession.Create().
+		SetSessionToken("totp-pending-token").
+		SetIntent("login").
+		SetProviderType("linuxdo").
+		SetProviderKey("linuxdo").
+		SetProviderSubject("123").
+		SetTargetUserID(userEntity.ID).
+		SetResolvedEmail(userEntity.Email).
+		SetBrowserSessionKey("totp-browser-key").
+		SetLocalFlowState(map[string]any{
+			oauthCompletionResponseKey: map[string]any{"redirect": "/dashboard"},
+		}).
+		SetExpiresAt(time.Now().UTC().Add(10 * time.Minute)).
+		Save(ctx)
+	require.NoError(t, err)
+
+	recorder := httptest.NewRecorder()
+	ginCtx, _ := gin.CreateTestContext(recorder)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/oauth/pending/exchange", nil)
+	req.AddCookie(&http.Cookie{Name: oauthPendingSessionCookieName, Value: encodeCookieValue("totp-pending-token")})
+	req.AddCookie(&http.Cookie{Name: oauthPendingBrowserCookieName, Value: encodeCookieValue("totp-browser-key")})
+	ginCtx.Request = req
+
+	handler.ExchangePendingOAuthCompletion(ginCtx)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	data := decodeJSONResponseData(t, recorder)
+	require.Equal(t, true, data["requires_2fa"])
+	tempToken, _ := data["temp_token"].(string)
+	require.NotEmpty(t, tempToken)
+	require.NotContains(t, data, "access_token")
+	require.NotContains(t, data, "refresh_token")
+
+	session, err := totpCache.GetLoginSession(ctx, tempToken)
+	require.NoError(t, err)
+	require.NotNil(t, session)
+	require.Equal(t, userEntity.ID, session.UserID)
 }

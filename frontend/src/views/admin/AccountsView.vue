@@ -143,7 +143,7 @@
               <HelpTooltip
                 v-if="accountHomepageUrl(row)"
                 :content="accountHomepageUrl(row)"
-                width-class="w-max max-w-sm break-all"
+                width-class="w-max max-w-sm wrap-anywhere"
                 class="-ml-1 self-start"
               >
                 <template #trigger>
@@ -494,7 +494,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted, toRaw, watch, defineAsyncComponent } from 'vue'
 import { useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
-import { useRouter } from 'vue-router'
+import { useRouter, useRoute } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import SchedulableTimerControl from '@/components/account/SchedulableTimerControl.vue'
@@ -505,6 +505,7 @@ import { useTableLoader } from '@/composables/useTableLoader'
 import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/composables/useSwipeSelect'
 import { useTableSelection } from '@/composables/useTableSelection'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
+import { isSilentStepUpReadError } from '@/utils/stepUpErrors'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
@@ -575,6 +576,7 @@ import { confirm } from '@/composables/useConfirmation'
 const { t } = useI18n({ useScope: 'local', messages: { zh: { admin: { accounts: { timer: timerZh } } }, en: { admin: { accounts: { timer: timerEn } } } } })
 const appStore = useAppStore()
 const router = useRouter()
+const route = useRoute()
 const authStore = useAuthStore()
 
 const proxies = ref<AccountProxy[]>([])
@@ -846,17 +848,20 @@ const flushQueuedUsageBatch = async () => {
   } catch (error) {
     const nextErrors = { ...usageBatchErrorByAccountId.value }
     const nextLoading = { ...usageBatchLoadingByAccountId.value }
+    const message = isSilentStepUpReadError(error) ? t('stepUp.silentReadBlocked') : 'Failed'
     for (const accountID of accountIDs) {
       const key = String(accountID)
       if ((usageBatchRequestTokenByAccountId.value[key] ?? 0) !== requestTokensByAccount[key]) {
         continue
       }
-      nextErrors[key] = 'Failed'
+      nextErrors[key] = message
       nextLoading[key] = false
     }
     usageBatchErrorByAccountId.value = nextErrors
     usageBatchLoadingByAccountId.value = nextLoading
-    console.error('Failed to load account usage batch:', error)
+    if (!isSilentStepUpReadError(error)) {
+      console.error('Failed to load account usage batch:', error)
+    }
   }
 }
 
@@ -934,8 +939,13 @@ const refreshTodayStatsBatch = async () => {
     todayStatsByAccountId.value = nextStats
   } catch (error) {
     if (reqSeq !== todayStatsReqSeq.value) return
-    todayStatsError.value = 'Failed'
-    console.error('Failed to load account today stats:', error)
+    if (isSilentStepUpReadError(error)) {
+      // 后台只读被要求二次验证：不弹 TOTP、不刷控制台，列里显示占位说明。
+      todayStatsError.value = t('stepUp.silentReadBlocked')
+    } else {
+      todayStatsError.value = 'Failed'
+      console.error('Failed to load account today stats:', error)
+    }
   } finally {
     if (reqSeq === todayStatsReqSeq.value) {
       todayStatsLoading.value = false
@@ -1992,7 +2002,7 @@ const openDetail = (a: AccountListItem) => { detailAccountId.value = a.id }
 // Open the dialog first, then resolve the detail payload. A slow GET must never
 // leave the click looking ignored; the modal renders its own skeleton.
 let editRequestSeq = 0
-const handleEdit = async (a: AccountListItem) => {
+const handleEdit = async (a: Pick<AccountListItem, 'id'>) => {
   const seq = ++editRequestSeq
   // A hover/focus prefetch is already in memory: open straight into the form.
   const prefetched = takePrefetchedAccountDetail(a.id)
@@ -2021,6 +2031,26 @@ const closeEditModal = () => {
   edAccLoading.value = false
   edAcc.value = null
 }
+
+// 模型测试失败后从批量弹窗跳过来：/admin/accounts?account=<id> 直接打开编辑弹窗。
+// 只认一个正整数 ID，处理完立刻把参数从地址栏清掉，刷新/后退不会反复弹窗。
+const parseAccountQueryId = (value: unknown): number | null => {
+  const raw = Array.isArray(value) ? value[0] : value
+  const id = Number(raw)
+  return Number.isInteger(id) && id > 0 ? id : null
+}
+
+const consumeAccountEditQuery = () => {
+  if (!route) return
+  const id = parseAccountQueryId(route.query.account)
+  if (!id) return
+  const query = { ...route.query }
+  delete query.account
+  void router?.replace({ path: route.path, query })
+  void handleEdit({ id })
+}
+
+watch(() => route?.query?.account, consumeAccountEditQuery, { immediate: true })
 const openMenu = (a: Account, e: MouseEvent) => {
   menu.acc = a
   const target = e.currentTarget as HTMLElement
@@ -2771,6 +2801,9 @@ onMounted(async () => {
   ])
   if (proxiesResult.status === 'fulfilled') {
     proxies.value = proxiesResult.value
+  } else if (isSilentStepUpReadError(proxiesResult.reason)) {
+    // 代理下拉的后台读被要求二次验证：保留空列表降级，不弹 TOTP。
+    proxies.value = []
   } else {
     console.error('Failed to load proxies:', proxiesResult.reason)
   }

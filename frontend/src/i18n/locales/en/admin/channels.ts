@@ -32,6 +32,7 @@ export default {
         cacheWritePrice: 'Cache Write',
         cacheWrite5mPrice: 'Cache Write (5m)',
         cacheWrite1hPrice: 'Cache Write (1h)',
+        cacheWrite12hPrice: 'Cache Write (12h)',
         cacheReadPrice: 'Cache Read',
         imageOutputPrice: 'Image Output',
         perRequestPrice: 'Per Request',
@@ -83,6 +84,7 @@ export default {
           outputPrice: 'output price',
           cacheWritePrice: 'cache write price',
           cacheWrite1hPrice: '1h cache write price',
+          cacheWrite12hPrice: '12h cache write price',
           cacheReadPrice: 'cache read price',
           perRequestPrice: 'per-request price'
         }
@@ -130,10 +132,13 @@ export default {
         cacheWritePrice: 'Cache Write',
         cacheWrite5mPrice: 'Cache Write (5m)',
         cacheWrite1hPrice: 'Cache Write (1h)',
+        cacheWrite12hPrice: 'Cache Write (12h)',
+        cacheWrite12hHint: 'Leave empty to use the generic cache-write price. Applies only to reported OpenAI 12h writes.',
         cacheReadPrice: 'Cache Read',
         cacheWritePriceShort: 'Cache W',
         cacheWrite5mPriceShort: 'Cache W 5m',
         cacheWrite1hPriceShort: 'Cache W 1h',
+        cacheWrite12hPriceShort: 'Cache W 12h',
         cacheReadPriceShort: 'Cache R',
         imageInputPrice: 'Image Input',
         imageTokenPrice: 'Image Output',
@@ -141,6 +146,7 @@ export default {
         pricePlaceholder: 'Default',
         fastMultiplier: 'Fast Multiplier',
         flexMultiplier: 'Flex Multiplier',
+        ultrafastMultiplier: 'Ultrafast multiplier',
         maxReasoningEffortMultiplier: 'Max Effort Multiplier',
         fable51DefaultMaxReasoningMultiplier: 'Default: 3',
         multiplierPlaceholder: 'Not set',
@@ -517,7 +523,7 @@ export default {
 
     // Channel Monitor
     channelMonitor: {
-      title: 'Channel Monitor',
+      title: 'Monitor settings',
       description: 'Monitor channel availability, latency and status',
       searchPlaceholder: 'Search monitor name...',
       allProviders: 'All Providers',
@@ -585,6 +591,7 @@ export default {
         useMyKey: 'Use my key',
         selectKeyTitle: 'Select my API Key',
         selectKeyHint: 'Only your active, non-expired keys are listed.',
+        pasteKeyHint: 'For security the plaintext key is no longer returned; paste the key into the field manually.',
         noActiveKey: 'No active API keys available',
         primaryModel: 'Primary Model',
         primaryModelPlaceholder: 'gpt-4o-mini',

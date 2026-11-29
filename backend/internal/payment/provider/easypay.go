@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -44,6 +45,88 @@ type easyPayCustomMethod struct {
 	Type         string `json:"type"`
 	UpstreamType string `json:"upstreamType"`
 	DisplayName  string `json:"displayName"`
+}
+
+// easyPayFlexInt unmarshals a JSON integer encoded either as a JSON number (1)
+// or as a quoted integer string ("1"). Many PHP EasyPay gateways return SQL
+// integer columns as strings. Non-integer numbers, leading zeros, explicit plus
+// signs, non-ASCII whitespace, empty/non-numeric strings, booleans, arrays, and
+// objects fail closed with an unmarshal error.
+type easyPayFlexInt int
+
+func (n *easyPayFlexInt) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var raw string
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return err
+		}
+		parsed, err := parseEasyPayIntString(raw)
+		if err != nil {
+			return err
+		}
+		*n = easyPayFlexInt(parsed)
+		return nil
+	}
+	var parsed int
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return err
+	}
+	*n = easyPayFlexInt(parsed)
+	return nil
+}
+
+func parseEasyPayIntString(raw string) (int, error) {
+	raw = strings.Trim(raw, " \t\r\n")
+	if raw == "" {
+		return 0, fmt.Errorf("empty integer string")
+	}
+	digits := raw
+	if digits[0] == '-' {
+		digits = digits[1:]
+	}
+	if len(digits) == 0 || (len(digits) > 1 && digits[0] == '0') {
+		return 0, fmt.Errorf("invalid integer string %q", raw)
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, fmt.Errorf("invalid integer string %q", raw)
+		}
+	}
+	return strconv.Atoi(raw)
+}
+
+// easyPayFlexMoney unmarshals a JSON money field encoded either as a string
+// ("12.34") or as a finite JSON number (12.34). Booleans, arrays, objects, and
+// overflowing/non-finite JSON numbers fail closed during unmarshal; string
+// values are parsed and validated fail-closed downstream against order amount.
+type easyPayFlexMoney string
+
+func (m *easyPayFlexMoney) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var raw string
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return err
+		}
+		*m = easyPayFlexMoney(raw)
+		return nil
+	}
+	var num float64
+	if err := json.Unmarshal(data, &num); err != nil {
+		return err
+	}
+	if math.IsNaN(num) || math.IsInf(num, 0) {
+		return fmt.Errorf("non-finite money value")
+	}
+	*m = easyPayFlexMoney(trimmed)
+	return nil
 }
 
 // NewEasyPay creates a new EasyPay provider.
@@ -185,12 +268,12 @@ func (e *EasyPay) createAPIPayment(ctx context.Context, req payment.CreatePaymen
 		return nil, fmt.Errorf("easypay create: %w", err)
 	}
 	var resp struct {
-		Code    int    `json:"code"`
-		Msg     string `json:"msg"`
-		TradeNo string `json:"trade_no"`
-		PayURL  string `json:"payurl"`
-		PayURL2 string `json:"payurl2"` // H5 mobile payment URL
-		QRCode  string `json:"qrcode"`
+		Code    easyPayFlexInt `json:"code"`
+		Msg     string         `json:"msg"`
+		TradeNo string         `json:"trade_no"`
+		PayURL  string         `json:"payurl"`
+		PayURL2 string         `json:"payurl2"` // H5 mobile payment URL
+		QRCode  string         `json:"qrcode"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("easypay parse: %w", err)
@@ -305,7 +388,12 @@ func (e *EasyPay) QueryOrder(ctx context.Context, tradeNo string) (*payment.Quer
 		"act": "order", "pid": e.config["pid"],
 		"key": e.config["pkey"], "out_trade_no": tradeNo,
 	}
-	body, httpStatus, err := e.postRaw(ctx, e.apiBase()+"/api.php", params)
+	// The documented order query is a GET with query-string parameters
+	// (api.php?act=order&pid=..&key=..&out_trade_no=..). Sending it as a form
+	// POST made the upstream ignore act/out_trade_no and answer a failure, which
+	// surfaced as "easypay verification: upstream query failed" on every paid
+	// callback -- money in, credit never granted.
+	body, httpStatus, err := e.getRaw(ctx, e.apiBase()+"/api.php", params)
 	if err != nil {
 		return nil, fmt.Errorf("easypay query: %w", err)
 	}
@@ -313,21 +401,21 @@ func (e *EasyPay) QueryOrder(ctx context.Context, tradeNo string) (*payment.Quer
 		return nil, fmt.Errorf("easypay query failed (HTTP %d)", httpStatus)
 	}
 	type easyPayQueryData struct {
-		OutTradeNo  *string `json:"out_trade_no"`
-		TradeStatus *string `json:"trade_status"`
-		Status      *int    `json:"status"`
-		Money       *string `json:"money"`
-		TradeNo     *string `json:"trade_no"`
+		OutTradeNo  *string           `json:"out_trade_no"`
+		TradeStatus *string           `json:"trade_status"`
+		Status      *easyPayFlexInt   `json:"status"`
+		Money       *easyPayFlexMoney `json:"money"`
+		TradeNo     *string           `json:"trade_no"`
 	}
 	var resp struct {
-		Code        int              `json:"code"`
-		Msg         string           `json:"msg"`
-		OutTradeNo  *string          `json:"out_trade_no"`
-		TradeStatus *string          `json:"trade_status"`
-		Status      *int             `json:"status"`
-		Money       *string          `json:"money"`
-		TradeNo     *string          `json:"trade_no"`
-		Data        easyPayQueryData `json:"data"`
+		Code        easyPayFlexInt    `json:"code"`
+		Msg         string            `json:"msg"`
+		OutTradeNo  *string           `json:"out_trade_no"`
+		TradeStatus *string           `json:"trade_status"`
+		Status      *easyPayFlexInt   `json:"status"`
+		Money       *easyPayFlexMoney `json:"money"`
+		TradeNo     *string           `json:"trade_no"`
+		Data        easyPayQueryData  `json:"data"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("easypay parse query: %w", err)
@@ -359,9 +447,9 @@ func (e *EasyPay) QueryOrder(ctx context.Context, tradeNo string) (*payment.Quer
 
 	money := ""
 	if resp.Money != nil {
-		money = *resp.Money
+		money = string(*resp.Money)
 	} else if resp.Data.Money != nil {
-		money = *resp.Data.Money
+		money = string(*resp.Data.Money)
 	}
 	// Do not substitute out_trade_no for an absent gateway trade_no. Callers
 	// must be able to distinguish a real upstream transaction identifier.
@@ -369,10 +457,13 @@ func (e *EasyPay) QueryOrder(ctx context.Context, tradeNo string) (*payment.Quer
 	if resp.TradeNo != nil && strings.TrimSpace(*resp.TradeNo) != "" {
 		responseTradeNo = strings.TrimSpace(*resp.TradeNo)
 	} else if resp.Data.TradeNo != nil && strings.TrimSpace(*resp.Data.TradeNo) != "" {
-		responseTradeNo = *resp.Data.TradeNo
+		responseTradeNo = strings.TrimSpace(*resp.Data.TradeNo)
 	}
 
-	amount, _ := strconv.ParseFloat(money, 64)
+	amount, err := strconv.ParseFloat(strings.TrimSpace(money), 64)
+	if err != nil || math.IsNaN(amount) || math.IsInf(amount, 0) {
+		amount = 0
+	}
 	return &payment.QueryOrderResponse{
 		TradeNo:  responseTradeNo,
 		Status:   status,
@@ -392,25 +483,58 @@ func (e *EasyPay) VerifyNotification(_ context.Context, rawBody string, _ map[st
 		}
 	}
 	// url.ParseQuery already decodes values — no additional decode needed.
-	params := make(map[string]string)
+	//
+	// Fields are deliberately NOT allowlisted by name: EasyPay-compatible
+	// gateways disagree on the exact callback field set (bill_trade_no,
+	// api_trade_no, buyer, addtime/endtime, ...), and rejecting an unknown key
+	// stranded genuinely paid orders forever (the notify always 400'd, so the
+	// provider kept retrying and the order stayed PENDING). Instead every
+	// non-empty field participates in the MD5 sign base string, exactly like the
+	// gateway computes it, and the business subset we actually read is required
+	// to be present. A provider-generated field can therefore only ever appear
+	// if the gateway signed it, and it cannot change routing, amount or status
+	// because those are read from fixed keys below.
+	params := make(map[string]string, len(values))
 	for k := range values {
-		if !easyPayNotifyAllowedParams[k] {
-			return nil, fmt.Errorf("unexpected notify param: %s", k)
+		value := values.Get(k)
+		// Upstream #7881: the MD5 base string concatenates values unescaped, so
+		// one signed value can be re-cut into several top-level parameters
+		// ("&trade_status=TRADE_SUCCESS") while the signature still matches. The
+		// replay can only be built from a signed checkout URL, so it always
+		// reuses the checkout request. Two guards below fail closed on that
+		// shape, without rejecting provider-generated fields.
+		if easyPayNotifyRejectedCarrierParams[k] {
+			return nil, fmt.Errorf("order-creation-only notify parameter: %s", k)
 		}
-		params[k] = values.Get(k)
+		if easyPayNotifyValueCarriesParamPair(value) {
+			return nil, fmt.Errorf("notify parameter %q embeds a serialized parameter pair", k)
+		}
+		params[k] = value
 	}
-	sign := params["sign"]
-	if sign == "" {
-		return nil, fmt.Errorf("missing sign")
+	// The fields below are the only ones the business layer trusts. Any missing
+	// one means the callback cannot be attributed or settled, so reject it
+	// instead of guessing (a paid order is still recoverable through the
+	// upstream QueryOrder reconcile path).
+	for _, key := range easyPayNotifyRequiredParams {
+		if strings.TrimSpace(params[key]) == "" {
+			return nil, fmt.Errorf("missing notify param: %s", key)
+		}
 	}
-	if !easyPayVerifySign(params, e.config["pkey"], sign) {
+	if !easyPayVerifySign(params, e.config["pkey"], params["sign"]) {
 		return nil, fmt.Errorf("invalid signature")
 	}
+	money, err := strconv.ParseFloat(strings.TrimSpace(params["money"]), 64)
+	if err != nil || math.IsNaN(money) || math.IsInf(money, 0) {
+		return nil, fmt.Errorf("invalid notify money: %q", params["money"])
+	}
+	// Only the exact success token counts. Every other value (TRADE_CLOSED,
+	// TRADE_FINISHED, missing, ...) is reported as failed so the caller ignores
+	// it without touching the order. The order amount itself is compared by the
+	// service layer against payment_orders.pay_amount before any credit.
 	status := payment.ProviderStatusFailed
 	if params["trade_status"] == tradeStatusSuccess {
 		status = payment.ProviderStatusSuccess
 	}
-	amount, _ := strconv.ParseFloat(params["money"], 64)
 
 	metadata := e.MerchantIdentityMetadata()
 	if pid := strings.TrimSpace(params["pid"]); pid != "" {
@@ -421,7 +545,7 @@ func (e *EasyPay) VerifyNotification(_ context.Context, rawBody string, _ map[st
 	}
 	return &payment.PaymentNotification{
 		TradeNo: params["trade_no"], OrderID: params["out_trade_no"],
-		Amount: amount, Status: status, RawData: rawBody, Metadata: metadata,
+		Amount: money, Status: status, RawData: rawBody, Metadata: metadata,
 	}, nil
 }
 
@@ -598,6 +722,33 @@ func (e *EasyPay) postRaw(ctx context.Context, endpoint string, params map[strin
 	return body, resp.StatusCode, nil
 }
 
+// getRaw issues a GET with the parameters encoded in the query string. EasyPay's
+// merchant APIs are documented that way and do not read a POST body.
+func (e *EasyPay) getRaw(ctx context.Context, endpoint string, params map[string]string) ([]byte, int, error) {
+	q := url.Values{}
+	for k, v := range params {
+		q.Set(k, v)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+q.Encode(), nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	client := e.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: easypayHTTPTimeout}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxEasypayResponseSize))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return body, resp.StatusCode, nil
+}
+
 func easyPaySign(params map[string]string, pkey string) string {
 	keys := make([]string, 0, len(params))
 	for k, v := range params {
@@ -623,24 +774,101 @@ func easyPayVerifySign(params map[string]string, pkey string, sign string) bool 
 	return hmac.Equal([]byte(easyPaySign(params, pkey)), []byte(sign))
 }
 
-// easyPayNotifyAllowedParams is the exact parameter set a genuine EasyPay
-// (彩虹易支付-compatible) async notification carries. Order-creation-only fields
-// (notify_url, return_url, cid, device, clientip, ...) must never appear in a
-// callback: the sign base string concatenates values unescaped, so a signed
-// order URL whose return_url embeds e.g. "trade_status=TRADE_SUCCESS" could
-// otherwise be replayed as a forged payment-success notification (upstream
-// issue #7881). Rejecting unknown keys closes the whole smuggling class;
-// genuinely paid orders rejected by an exotic upstream variant are still
-// recovered through the upstream QueryOrder reconcile path.
-var easyPayNotifyAllowedParams = map[string]bool{
-	"pid":          true,
-	"trade_no":     true,
-	"out_trade_no": true,
-	"type":         true,
-	"name":         true,
-	"money":        true,
-	"trade_status": true,
-	"param":        true,
-	"sign":         true,
-	"sign_type":    true,
+// easyPayNotifyRequiredParams are the fields a genuine EasyPay-compatible async
+// notification must carry, and the only ones the business layer reads:
+//
+//   - pid           binds the callback to the merchant instance,
+//   - out_trade_no  resolves the local order (routing happens on this field),
+//   - trade_no      is the gateway transaction used by the settlement query,
+//   - money         is compared against payment_orders.pay_amount,
+//   - trade_status  gates success (exact TRADE_SUCCESS only),
+//   - sign          authenticates all of the above.
+//
+// Unknown provider-generated fields are accepted as long as the signature over
+// the full non-empty parameter set matches; see VerifyNotification.
+var easyPayNotifyRequiredParams = []string{
+	"pid",
+	"out_trade_no",
+	"trade_no",
+	"money",
+	"trade_status",
+	"sign",
+}
+
+// easyPayNotifyRejectedCarrierParams are request-side fields of the signed
+// checkout URL that a genuine async notification never repeats. They exist as a
+// narrow #7881 guard, not as a callback allowlist: a replay needs one of them
+// (their value is where an embedded query string can hide), while every
+// provider-generated field — known or not — is still accepted when signed.
+var easyPayNotifyRejectedCarrierParams = map[string]bool{
+	"return_url": true,
+	"notify_url": true,
+}
+
+// easyPayNotifyParamPairNames are parameter names that can steer EasyPay
+// notifications or the checkout request. easyPayNotifyValueCarriesParamPair only
+// uses them to spot an embedded serialized "&name=value" pair; this is NOT a
+// callback allowlist — any other provider-generated field is still accepted when
+// the signature covers it.
+var easyPayNotifyParamPairNames = map[string]bool{
+	"pid":           true,
+	"trade_no":      true,
+	"out_trade_no":  true,
+	"type":          true,
+	"name":          true,
+	"money":         true,
+	"trade_status":  true,
+	"param":         true,
+	"sign":          true,
+	"sign_type":     true,
+	"return_url":    true,
+	"notify_url":    true,
+	"cid":           true,
+	"device":        true,
+	"clientip":      true,
+	"method":        true,
+	"auth_code":     true,
+	"sub_openid":    true,
+	"sub_appid":     true,
+	"timestamp":     true,
+	"bill_trade_no": true,
+	"api_trade_no":  true,
+	"buyer":         true,
+	"subject":       true,
+	"trade_time":    true,
+	"addtime":       true,
+	"endtime":       true,
+	"custom_data":   true,
+}
+
+// easyPayNotifyValueCarriesParamPair reports whether a decoded callback value
+// contains an embedded serialized parameter pair such as
+// "&trade_status=TRADE_SUCCESS".
+//
+// This guards the upstream #7881 replay: easyPaySign concatenates values with
+// '&' but does not escape them, so a signed checkout URL that embeds a query
+// string inside a parameter value (historically return_url) can be re-cut into
+// extra top-level parameters while the MD5 base string — and therefore the
+// signature — stays byte-identical. Re-cutting either leaves a carrier key at
+// the top level (rejected by easyPayNotifyRejectedCarrierParams) or pushes its
+// text inside another value as "&key=value" (rejected here), so the smuggling
+// class is closed without name-allowlisting provider fields. Genuine callback
+// values (order/product names, numeric transaction ids, timestamps) do not
+// contain such a pair.
+func easyPayNotifyValueCarriesParamPair(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] != '&' {
+			continue
+		}
+		rest := value[i+1:]
+		eq := strings.IndexByte(rest, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.ToLower(rest[:eq])
+		if easyPayNotifyParamPairNames[name] {
+			return true
+		}
+	}
+	return false
 }

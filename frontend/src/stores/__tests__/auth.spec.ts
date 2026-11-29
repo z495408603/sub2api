@@ -10,6 +10,7 @@ const mockGetCurrentUser = vi.fn()
 const mockGetBffAuthSession = vi.fn()
 const mockRegister = vi.fn()
 const mockRefreshToken = vi.fn()
+const mockRevokeAllSessions = vi.fn()
 
 vi.mock('@/api', () => ({
   authAPI: {
@@ -20,6 +21,7 @@ vi.mock('@/api', () => ({
     getBffAuthSession: (...args: any[]) => mockGetBffAuthSession(...args),
     register: (...args: any[]) => mockRegister(...args),
     refreshToken: (...args: any[]) => mockRefreshToken(...args),
+    revokeAllSessions: (...args: any[]) => mockRevokeAllSessions(...args),
   },
   isTotp2FARequired: (response: any) => response?.requires_2fa === true,
 }))
@@ -69,9 +71,12 @@ describe('useAuthStore', () => {
     localStorage.clear()
     vi.useFakeTimers()
     vi.clearAllMocks()
+    mockRevokeAllSessions.mockReset()
   })
 
   afterEach(() => {
+    // Auto refresh listens on window: drop this test's store so its listeners and timers do not leak into the next test.
+    useAuthStore().$dispose()
     vi.useRealTimers()
   })
 
@@ -158,14 +163,28 @@ describe('useAuthStore', () => {
       mockLogin2FA.mockResolvedValue(fakeAuthResponse)
       const store = useAuthStore()
 
-      const user = await store.login2FA('temp-123', '654321')
+      const response = await store.login2FA('temp-123', '654321')
 
       expect(store.token).toBe('test-token-123')
       expect(store.user).toEqual(fakeUser)
-      expect(user).toEqual(fakeUser)
+      expect(response).toEqual(fakeAuthResponse)
       expect(mockLogin2FA).toHaveBeenCalledWith({
         temp_token: 'temp-123',
         totp_code: '654321',
+      })
+    })
+
+    it('统一登录协议：第二步同时提交邮箱+密码，服务端重新校验凭据', async () => {
+      mockLogin2FA.mockResolvedValue(fakeAuthResponse)
+      const store = useAuthStore()
+
+      await store.login2FA('temp-123', '654321', 'test@example.com', 'correct-horse')
+
+      expect(mockLogin2FA).toHaveBeenCalledWith({
+        temp_token: 'temp-123',
+        totp_code: '654321',
+        email: 'test@example.com',
+        password: 'correct-horse',
       })
     })
 
@@ -201,6 +220,53 @@ describe('useAuthStore', () => {
       expect(localStorage.getItem('auth_user')).toBeNull()
       expect(localStorage.getItem('refresh_token')).toBeNull()
       expect(localStorage.getItem('token_expires_at')).toBeNull()
+    })
+
+    it('默认先撤销所有设备会话，再清本地凭据', async () => {
+      mockLogin.mockResolvedValue(fakeAuthResponse)
+      mockLogout.mockResolvedValue(undefined)
+      const store = useAuthStore()
+      await store.login({ email: 'test@example.com', password: '123456' })
+
+      await store.logout()
+
+      expect(mockRevokeAllSessions).toHaveBeenCalledTimes(1)
+      expect(mockLogout).toHaveBeenCalledTimes(1)
+      // 先撤销（让 access token 立即失效），再调用单会话登出。
+      expect(mockRevokeAllSessions.mock.invocationCallOrder[0]).toBeLessThan(
+        mockLogout.mock.invocationCallOrder[0]
+      )
+    })
+
+    it('清空全部 auth/oauth localStorage 与会话标记，避免共享浏览器残留', async () => {
+      mockLogin.mockResolvedValue(fakeAuthResponse)
+      mockLogout.mockResolvedValue(undefined)
+      localStorage.setItem('oauth_aff_code', 'AFF123')
+      localStorage.setItem('pending_auth_session', '{"provider":"github"}')
+      sessionStorage.setItem('email_oauth_pending_provider', 'github')
+      sessionStorage.setItem('auth_expired', '1')
+
+      const store = useAuthStore()
+      await store.login({ email: 'test@example.com', password: '123456' })
+      await store.logout()
+
+      expect(localStorage.getItem('oauth_aff_code')).toBeNull()
+      expect(localStorage.getItem('pending_auth_session')).toBeNull()
+      expect(sessionStorage.getItem('email_oauth_pending_provider')).toBeNull()
+      expect(sessionStorage.getItem('auth_expired')).toBeNull()
+    })
+
+    it('撤销全部会话失败时仍然完成本地登出', async () => {
+      mockLogin.mockResolvedValue(fakeAuthResponse)
+      mockLogout.mockResolvedValue(undefined)
+      mockRevokeAllSessions.mockRejectedValue(new Error('network down'))
+      const store = useAuthStore()
+      await store.login({ email: 'test@example.com', password: '123456' })
+
+      await store.logout()
+
+      expect(store.isAuthenticated).toBe(false)
+      expect(localStorage.getItem('auth_token')).toBeNull()
     })
   })
 
@@ -409,6 +475,339 @@ describe('useAuthStore', () => {
     it('未认证时抛出错误', async () => {
       const store = useAuthStore()
       await expect(store.refreshUser()).rejects.toThrow('Not authenticated')
+    })
+
+    // /auth/me is the busiest API route: a navigation burst must reuse one
+    // backend answer instead of firing a request per mounted view.
+    it('5 秒内复用同一份数据', async () => {
+      mockLogin.mockResolvedValue(fakeAuthResponse)
+      const store = useAuthStore()
+      await store.login({ email: 'test@example.com', password: '123456' })
+
+      mockGetCurrentUser.mockClear()
+      mockGetCurrentUser.mockResolvedValue({ data: { ...fakeUser, username: 'reused' } })
+
+      await store.refreshUser()
+      const second = await store.refreshUser()
+
+      expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+      expect(second.username).toBe('reused')
+    })
+
+    it('force 绕过复用窗口', async () => {
+      mockLogin.mockResolvedValue(fakeAuthResponse)
+      const store = useAuthStore()
+      await store.login({ email: 'test@example.com', password: '123456' })
+
+      mockGetCurrentUser.mockClear()
+      mockGetCurrentUser.mockResolvedValue({ data: { ...fakeUser } })
+
+      await store.refreshUser()
+      await store.refreshUser({ force: true })
+
+      expect(mockGetCurrentUser).toHaveBeenCalledTimes(2)
+    })
+
+    it('并发调用只发一次请求', async () => {
+      mockLogin.mockResolvedValue(fakeAuthResponse)
+      const store = useAuthStore()
+      await store.login({ email: 'test@example.com', password: '123456' })
+
+      mockGetCurrentUser.mockClear()
+      mockGetCurrentUser.mockResolvedValue({ data: { ...fakeUser } })
+
+      await Promise.all([store.refreshUser({ force: true }), store.refreshUser({ force: true })])
+
+      expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  // --- balance refresh: on focus, at a random 1-10 minute moment, and the sync state the header shows ---
+
+  describe('balance refresh', () => {
+    let random: ReturnType<typeof vi.spyOn> | null = null
+
+    const setVisibility = (state: 'visible' | 'hidden') => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state })
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => state === 'hidden' })
+    }
+
+    const signIn = async () => {
+      mockLogin.mockResolvedValue(fakeAuthResponse)
+      mockLogout.mockResolvedValue(undefined)
+      mockRevokeAllSessions.mockResolvedValue(undefined)
+      const store = useAuthStore()
+      await store.login({ email: 'test@example.com', password: '123456' })
+      mockGetCurrentUser.mockReset()
+      mockGetCurrentUser.mockResolvedValue({ data: { ...fakeUser, balance: 55 } })
+      return store
+    }
+
+    const focusWindow = () => window.dispatchEvent(new Event('focus'))
+    const showTab = () => document.dispatchEvent(new Event('visibilitychange'))
+
+    afterEach(() => {
+      random?.mockRestore()
+      random = null
+      Reflect.deleteProperty(document, 'visibilityState')
+      Reflect.deleteProperty(document, 'hidden')
+    })
+
+    describe('when the user comes back to the page', () => {
+      it('refreshes once as soon as the window is focused again', async () => {
+        const store = await signIn()
+
+        focusWindow()
+        await vi.advanceTimersByTimeAsync(0)
+
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+        expect(store.user?.balance).toBe(55)
+      })
+
+      it('also refreshes when a hidden tab is shown', async () => {
+        const store = await signIn()
+
+        setVisibility('visible')
+        showTab()
+        await vi.advanceTimersByTimeAsync(0)
+
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+        expect(store.user?.balance).toBe(55)
+      })
+
+      it('turns the burst of events one tab switch produces into a single request', async () => {
+        await signIn()
+
+        showTab()
+        focusWindow()
+        showTab()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+
+        // Still inside the short reuse window: switching back and forth does not hammer /auth/me.
+        await vi.advanceTimersByTimeAsync(3_000)
+        focusWindow()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+
+        // Once the window has passed, coming back refreshes again.
+        await vi.advanceTimersByTimeAsync(3_000)
+        focusWindow()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(2)
+      })
+
+      it('does not refresh while the tab is hidden', async () => {
+        await signIn()
+
+        setVisibility('hidden')
+        showTab()
+        focusWindow()
+        await vi.advanceTimersByTimeAsync(0)
+
+        expect(mockGetCurrentUser).not.toHaveBeenCalled()
+      })
+
+      it('stops listening once the user signs out', async () => {
+        const store = await signIn()
+
+        await store.logout()
+        focusWindow()
+        showTab()
+        await vi.advanceTimersByTimeAsync(0)
+
+        expect(mockGetCurrentUser).not.toHaveBeenCalled()
+      })
+
+      it('stops listening and polling when the store itself is disposed', async () => {
+        random = vi.spyOn(Math, 'random').mockReturnValue(0)
+        const store = await signIn()
+
+        store.$dispose()
+        focusWindow()
+        await vi.advanceTimersByTimeAsync(11 * 60_000)
+
+        expect(mockGetCurrentUser).not.toHaveBeenCalled()
+      })
+
+      it('stays quiet when the session is already gone but a focus event still arrives', async () => {
+        const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const store = await signIn()
+
+        store.token = null
+        focusWindow()
+        await vi.advanceTimersByTimeAsync(0)
+
+        expect(mockGetCurrentUser).not.toHaveBeenCalled()
+        expect(errors).not.toHaveBeenCalled()
+      })
+    })
+
+    describe('background refresh at a random 1-10 minute moment', () => {
+      it('waits at least a minute', async () => {
+        random = vi.spyOn(Math, 'random').mockReturnValue(0)
+        await signIn()
+
+        await vi.advanceTimersByTimeAsync(59_999)
+        expect(mockGetCurrentUser).not.toHaveBeenCalled()
+
+        await vi.advanceTimersByTimeAsync(1)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+      })
+
+      it('waits at most ten minutes', async () => {
+        random = vi.spyOn(Math, 'random').mockReturnValue(0.9999999999)
+        await signIn()
+
+        await vi.advanceTimersByTimeAsync(599_999)
+        expect(mockGetCurrentUser).not.toHaveBeenCalled()
+
+        await vi.advanceTimersByTimeAsync(1)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+      })
+
+      it('picks a fresh random delay every round', async () => {
+        random = vi.spyOn(Math, 'random').mockReturnValue(0)
+        await signIn()
+
+        // Every draw after this point is the longest wait, so the second round shows the delay was drawn again.
+        random.mockReturnValue(0.9999999999)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+
+        await vi.advanceTimersByTimeAsync(599_999)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(2)
+      })
+
+      it('skips the request while the tab is hidden and carries on once it is shown', async () => {
+        random = vi.spyOn(Math, 'random').mockReturnValue(0)
+        await signIn()
+
+        setVisibility('hidden')
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(mockGetCurrentUser).not.toHaveBeenCalled()
+
+        setVisibility('visible')
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+      })
+
+      it('keeps going after a failed round', async () => {
+        random = vi.spyOn(Math, 'random').mockReturnValue(0)
+        vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        await signIn()
+        mockGetCurrentUser.mockRejectedValueOnce(new Error('network down'))
+
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(2)
+      })
+
+      it('measures the wait from the last refresh, whoever asked for it', async () => {
+        random = vi.spyOn(Math, 'random').mockReturnValue(0)
+        await signIn()
+
+        await vi.advanceTimersByTimeAsync(30_000)
+        focusWindow()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+
+        // The countdown restarted at the focus refresh: the original 60 s mark passes quietly...
+        await vi.advanceTimersByTimeAsync(30_000)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+        // ...and the next round comes a minute after the focus refresh.
+        await vi.advanceTimersByTimeAsync(30_000)
+        expect(mockGetCurrentUser).toHaveBeenCalledTimes(2)
+      })
+
+      it('stops once the user signs out', async () => {
+        random = vi.spyOn(Math, 'random').mockReturnValue(0)
+        const store = await signIn()
+
+        await store.logout()
+        await vi.advanceTimersByTimeAsync(11 * 60_000)
+
+        expect(mockGetCurrentUser).not.toHaveBeenCalled()
+      })
+    })
+
+    describe('userSyncState (what the balance chip shows)', () => {
+      it('is fresh by default', async () => {
+        const store = await signIn()
+        expect(store.userSyncState).toBe('fresh')
+      })
+
+      it('is loading while /auth/me is in flight and fresh once it answers', async () => {
+        const store = await signIn()
+        let answer!: (value: unknown) => void
+        mockGetCurrentUser.mockReturnValue(new Promise((resolve) => { answer = resolve }))
+
+        const pending = store.refreshUser({ force: true })
+        expect(store.userSyncState).toBe('loading')
+
+        answer({ data: { ...fakeUser, balance: 70 } })
+        await pending
+        expect(store.userSyncState).toBe('fresh')
+        expect(store.user?.balance).toBe(70)
+      })
+
+      it('is failed after a failed refresh and recovers on the next good one', async () => {
+        const store = await signIn()
+        mockGetCurrentUser.mockRejectedValueOnce(new Error('503'))
+
+        await expect(store.refreshUser({ force: true })).rejects.toThrow('503')
+        expect(store.userSyncState).toBe('failed')
+
+        await store.refreshUser({ force: true })
+        expect(store.userSyncState).toBe('fresh')
+      })
+
+      it('never shows loading for an answer that is reused instead of fetched', async () => {
+        const store = await signIn()
+        await store.refreshUser()
+        mockGetCurrentUser.mockClear()
+
+        const reused = store.refreshUser()
+        expect(store.userSyncState).toBe('fresh')
+        await reused
+        expect(mockGetCurrentUser).not.toHaveBeenCalled()
+      })
+
+      it('goes back to fresh on a 401 (the session is gone, so the chip disappears with it)', async () => {
+        const store = await signIn()
+        mockGetCurrentUser.mockRejectedValueOnce(Object.assign(new Error('unauthorized'), { status: 401 }))
+
+        await expect(store.refreshUser({ force: true })).rejects.toThrow('unauthorized')
+
+        expect(store.isAuthenticated).toBe(false)
+        expect(store.userSyncState).toBe('fresh')
+      })
+
+      it('is reset by signing out even while a request is still in flight', async () => {
+        const store = await signIn()
+        mockGetCurrentUser.mockReturnValue(new Promise(() => undefined))
+
+        void store.refreshUser({ force: true })
+        expect(store.userSyncState).toBe('loading')
+
+        await store.logout()
+        expect(store.userSyncState).toBe('fresh')
+      })
+
+      it('is reset by signing out', async () => {
+        const store = await signIn()
+        mockGetCurrentUser.mockRejectedValueOnce(new Error('503'))
+        await expect(store.refreshUser({ force: true })).rejects.toThrow('503')
+        expect(store.userSyncState).toBe('failed')
+
+        await store.logout()
+
+        expect(store.userSyncState).toBe('fresh')
+      })
     })
   })
 

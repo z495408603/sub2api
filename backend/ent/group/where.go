@@ -130,6 +130,11 @@ func SubscriptionType(v string) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldSubscriptionType, v))
 }
 
+// DailyResetMode applies equality check predicate on the "daily_reset_mode" field. It's identical to DailyResetModeEQ.
+func DailyResetMode(v string) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldDailyResetMode, v))
+}
+
 // DailyLimitUsd applies equality check predicate on the "daily_limit_usd" field. It's identical to DailyLimitUsdEQ.
 func DailyLimitUsd(v float64) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldDailyLimitUsd, v))
@@ -225,9 +230,29 @@ func WebSearchPricePerCall(v float64) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldWebSearchPricePerCall, v))
 }
 
+// ToolRateIndependent applies equality check predicate on the "tool_rate_independent" field. It's identical to ToolRateIndependentEQ.
+func ToolRateIndependent(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldToolRateIndependent, v))
+}
+
+// ToolRateMultiplier applies equality check predicate on the "tool_rate_multiplier" field. It's identical to ToolRateMultiplierEQ.
+func ToolRateMultiplier(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldToolRateMultiplier, v))
+}
+
 // SearchPricePer1k applies equality check predicate on the "search_price_per_1k" field. It's identical to SearchPricePer1kEQ.
 func SearchPricePer1k(v float64) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldSearchPricePer1k, v))
+}
+
+// FetchPricePer1k applies equality check predicate on the "fetch_price_per_1k" field. It's identical to FetchPricePer1kEQ.
+func FetchPricePer1k(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldFetchPricePer1k, v))
+}
+
+// OcrPricePer1kPages applies equality check predicate on the "ocr_price_per_1k_pages" field. It's identical to OcrPricePer1kPagesEQ.
+func OcrPricePer1kPages(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldOcrPricePer1kPages, v))
 }
 
 // SearchProviderBaseURL applies equality check predicate on the "search_provider_base_url" field. It's identical to SearchProviderBaseURLEQ.
@@ -310,6 +335,11 @@ func ReturnRequestedModel(v bool) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldReturnRequestedModel, v))
 }
 
+// SaveResponseMsgID applies equality check predicate on the "save_response_msg_id" field. It's identical to SaveResponseMsgIDEQ.
+func SaveResponseMsgID(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldSaveResponseMsgID, v))
+}
+
 // AllowLive applies equality check predicate on the "allow_live" field. It's identical to AllowLiveEQ.
 func AllowLive(v bool) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldAllowLive, v))
@@ -323,6 +353,16 @@ func ForceOpenaiFast(v bool) predicate.Group {
 // FreeOpenaiFast applies equality check predicate on the "free_openai_fast" field. It's identical to FreeOpenaiFastEQ.
 func FreeOpenaiFast(v bool) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldFreeOpenaiFast, v))
+}
+
+// OpenaiFastMultiplier applies equality check predicate on the "openai_fast_multiplier" field. It's identical to OpenaiFastMultiplierEQ.
+func OpenaiFastMultiplier(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldOpenaiFastMultiplier, v))
+}
+
+// OpenaiUltrafastMultiplier applies equality check predicate on the "openai_ultrafast_multiplier" field. It's identical to OpenaiUltrafastMultiplierEQ.
+func OpenaiUltrafastMultiplier(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldOpenaiUltrafastMultiplier, v))
 }
 
 // RequireOauthOnly applies equality check predicate on the "require_oauth_only" field. It's identical to RequireOauthOnlyEQ.
@@ -368,6 +408,16 @@ func ProfitMinMargin(v float64) predicate.Group {
 // ProfitSafetyBuffer applies equality check predicate on the "profit_safety_buffer" field. It's identical to ProfitSafetyBufferEQ.
 func ProfitSafetyBuffer(v float64) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldProfitSafetyBuffer, v))
+}
+
+// SubsiteDistributable applies equality check predicate on the "subsite_distributable" field. It's identical to SubsiteDistributableEQ.
+func SubsiteDistributable(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldSubsiteDistributable, v))
+}
+
+// SubsiteMinRateMultiplier applies equality check predicate on the "subsite_min_rate_multiplier" field. It's identical to SubsiteMinRateMultiplierEQ.
+func SubsiteMinRateMultiplier(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldSubsiteMinRateMultiplier, v))
 }
 
 // CreatedAtEQ applies the EQ predicate on the "created_at" field.
@@ -1140,6 +1190,71 @@ func SubscriptionTypeContainsFold(v string) predicate.Group {
 	return predicate.Group(sql.FieldContainsFold(FieldSubscriptionType, v))
 }
 
+// DailyResetModeEQ applies the EQ predicate on the "daily_reset_mode" field.
+func DailyResetModeEQ(v string) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldDailyResetMode, v))
+}
+
+// DailyResetModeNEQ applies the NEQ predicate on the "daily_reset_mode" field.
+func DailyResetModeNEQ(v string) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldDailyResetMode, v))
+}
+
+// DailyResetModeIn applies the In predicate on the "daily_reset_mode" field.
+func DailyResetModeIn(vs ...string) predicate.Group {
+	return predicate.Group(sql.FieldIn(FieldDailyResetMode, vs...))
+}
+
+// DailyResetModeNotIn applies the NotIn predicate on the "daily_reset_mode" field.
+func DailyResetModeNotIn(vs ...string) predicate.Group {
+	return predicate.Group(sql.FieldNotIn(FieldDailyResetMode, vs...))
+}
+
+// DailyResetModeGT applies the GT predicate on the "daily_reset_mode" field.
+func DailyResetModeGT(v string) predicate.Group {
+	return predicate.Group(sql.FieldGT(FieldDailyResetMode, v))
+}
+
+// DailyResetModeGTE applies the GTE predicate on the "daily_reset_mode" field.
+func DailyResetModeGTE(v string) predicate.Group {
+	return predicate.Group(sql.FieldGTE(FieldDailyResetMode, v))
+}
+
+// DailyResetModeLT applies the LT predicate on the "daily_reset_mode" field.
+func DailyResetModeLT(v string) predicate.Group {
+	return predicate.Group(sql.FieldLT(FieldDailyResetMode, v))
+}
+
+// DailyResetModeLTE applies the LTE predicate on the "daily_reset_mode" field.
+func DailyResetModeLTE(v string) predicate.Group {
+	return predicate.Group(sql.FieldLTE(FieldDailyResetMode, v))
+}
+
+// DailyResetModeContains applies the Contains predicate on the "daily_reset_mode" field.
+func DailyResetModeContains(v string) predicate.Group {
+	return predicate.Group(sql.FieldContains(FieldDailyResetMode, v))
+}
+
+// DailyResetModeHasPrefix applies the HasPrefix predicate on the "daily_reset_mode" field.
+func DailyResetModeHasPrefix(v string) predicate.Group {
+	return predicate.Group(sql.FieldHasPrefix(FieldDailyResetMode, v))
+}
+
+// DailyResetModeHasSuffix applies the HasSuffix predicate on the "daily_reset_mode" field.
+func DailyResetModeHasSuffix(v string) predicate.Group {
+	return predicate.Group(sql.FieldHasSuffix(FieldDailyResetMode, v))
+}
+
+// DailyResetModeEqualFold applies the EqualFold predicate on the "daily_reset_mode" field.
+func DailyResetModeEqualFold(v string) predicate.Group {
+	return predicate.Group(sql.FieldEqualFold(FieldDailyResetMode, v))
+}
+
+// DailyResetModeContainsFold applies the ContainsFold predicate on the "daily_reset_mode" field.
+func DailyResetModeContainsFold(v string) predicate.Group {
+	return predicate.Group(sql.FieldContainsFold(FieldDailyResetMode, v))
+}
+
 // DailyLimitUsdEQ applies the EQ predicate on the "daily_limit_usd" field.
 func DailyLimitUsdEQ(v float64) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldDailyLimitUsd, v))
@@ -1890,6 +2005,56 @@ func WebSearchPricePerCallNotNil() predicate.Group {
 	return predicate.Group(sql.FieldNotNull(FieldWebSearchPricePerCall))
 }
 
+// ToolRateIndependentEQ applies the EQ predicate on the "tool_rate_independent" field.
+func ToolRateIndependentEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldToolRateIndependent, v))
+}
+
+// ToolRateIndependentNEQ applies the NEQ predicate on the "tool_rate_independent" field.
+func ToolRateIndependentNEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldToolRateIndependent, v))
+}
+
+// ToolRateMultiplierEQ applies the EQ predicate on the "tool_rate_multiplier" field.
+func ToolRateMultiplierEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldToolRateMultiplier, v))
+}
+
+// ToolRateMultiplierNEQ applies the NEQ predicate on the "tool_rate_multiplier" field.
+func ToolRateMultiplierNEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldToolRateMultiplier, v))
+}
+
+// ToolRateMultiplierIn applies the In predicate on the "tool_rate_multiplier" field.
+func ToolRateMultiplierIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldIn(FieldToolRateMultiplier, vs...))
+}
+
+// ToolRateMultiplierNotIn applies the NotIn predicate on the "tool_rate_multiplier" field.
+func ToolRateMultiplierNotIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldNotIn(FieldToolRateMultiplier, vs...))
+}
+
+// ToolRateMultiplierGT applies the GT predicate on the "tool_rate_multiplier" field.
+func ToolRateMultiplierGT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGT(FieldToolRateMultiplier, v))
+}
+
+// ToolRateMultiplierGTE applies the GTE predicate on the "tool_rate_multiplier" field.
+func ToolRateMultiplierGTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGTE(FieldToolRateMultiplier, v))
+}
+
+// ToolRateMultiplierLT applies the LT predicate on the "tool_rate_multiplier" field.
+func ToolRateMultiplierLT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLT(FieldToolRateMultiplier, v))
+}
+
+// ToolRateMultiplierLTE applies the LTE predicate on the "tool_rate_multiplier" field.
+func ToolRateMultiplierLTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLTE(FieldToolRateMultiplier, v))
+}
+
 // SearchPricePer1kEQ applies the EQ predicate on the "search_price_per_1k" field.
 func SearchPricePer1kEQ(v float64) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldSearchPricePer1k, v))
@@ -1938,6 +2103,106 @@ func SearchPricePer1kIsNil() predicate.Group {
 // SearchPricePer1kNotNil applies the NotNil predicate on the "search_price_per_1k" field.
 func SearchPricePer1kNotNil() predicate.Group {
 	return predicate.Group(sql.FieldNotNull(FieldSearchPricePer1k))
+}
+
+// FetchPricePer1kEQ applies the EQ predicate on the "fetch_price_per_1k" field.
+func FetchPricePer1kEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldFetchPricePer1k, v))
+}
+
+// FetchPricePer1kNEQ applies the NEQ predicate on the "fetch_price_per_1k" field.
+func FetchPricePer1kNEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldFetchPricePer1k, v))
+}
+
+// FetchPricePer1kIn applies the In predicate on the "fetch_price_per_1k" field.
+func FetchPricePer1kIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldIn(FieldFetchPricePer1k, vs...))
+}
+
+// FetchPricePer1kNotIn applies the NotIn predicate on the "fetch_price_per_1k" field.
+func FetchPricePer1kNotIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldNotIn(FieldFetchPricePer1k, vs...))
+}
+
+// FetchPricePer1kGT applies the GT predicate on the "fetch_price_per_1k" field.
+func FetchPricePer1kGT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGT(FieldFetchPricePer1k, v))
+}
+
+// FetchPricePer1kGTE applies the GTE predicate on the "fetch_price_per_1k" field.
+func FetchPricePer1kGTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGTE(FieldFetchPricePer1k, v))
+}
+
+// FetchPricePer1kLT applies the LT predicate on the "fetch_price_per_1k" field.
+func FetchPricePer1kLT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLT(FieldFetchPricePer1k, v))
+}
+
+// FetchPricePer1kLTE applies the LTE predicate on the "fetch_price_per_1k" field.
+func FetchPricePer1kLTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLTE(FieldFetchPricePer1k, v))
+}
+
+// FetchPricePer1kIsNil applies the IsNil predicate on the "fetch_price_per_1k" field.
+func FetchPricePer1kIsNil() predicate.Group {
+	return predicate.Group(sql.FieldIsNull(FieldFetchPricePer1k))
+}
+
+// FetchPricePer1kNotNil applies the NotNil predicate on the "fetch_price_per_1k" field.
+func FetchPricePer1kNotNil() predicate.Group {
+	return predicate.Group(sql.FieldNotNull(FieldFetchPricePer1k))
+}
+
+// OcrPricePer1kPagesEQ applies the EQ predicate on the "ocr_price_per_1k_pages" field.
+func OcrPricePer1kPagesEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldOcrPricePer1kPages, v))
+}
+
+// OcrPricePer1kPagesNEQ applies the NEQ predicate on the "ocr_price_per_1k_pages" field.
+func OcrPricePer1kPagesNEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldOcrPricePer1kPages, v))
+}
+
+// OcrPricePer1kPagesIn applies the In predicate on the "ocr_price_per_1k_pages" field.
+func OcrPricePer1kPagesIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldIn(FieldOcrPricePer1kPages, vs...))
+}
+
+// OcrPricePer1kPagesNotIn applies the NotIn predicate on the "ocr_price_per_1k_pages" field.
+func OcrPricePer1kPagesNotIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldNotIn(FieldOcrPricePer1kPages, vs...))
+}
+
+// OcrPricePer1kPagesGT applies the GT predicate on the "ocr_price_per_1k_pages" field.
+func OcrPricePer1kPagesGT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGT(FieldOcrPricePer1kPages, v))
+}
+
+// OcrPricePer1kPagesGTE applies the GTE predicate on the "ocr_price_per_1k_pages" field.
+func OcrPricePer1kPagesGTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGTE(FieldOcrPricePer1kPages, v))
+}
+
+// OcrPricePer1kPagesLT applies the LT predicate on the "ocr_price_per_1k_pages" field.
+func OcrPricePer1kPagesLT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLT(FieldOcrPricePer1kPages, v))
+}
+
+// OcrPricePer1kPagesLTE applies the LTE predicate on the "ocr_price_per_1k_pages" field.
+func OcrPricePer1kPagesLTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLTE(FieldOcrPricePer1kPages, v))
+}
+
+// OcrPricePer1kPagesIsNil applies the IsNil predicate on the "ocr_price_per_1k_pages" field.
+func OcrPricePer1kPagesIsNil() predicate.Group {
+	return predicate.Group(sql.FieldIsNull(FieldOcrPricePer1kPages))
+}
+
+// OcrPricePer1kPagesNotNil applies the NotNil predicate on the "ocr_price_per_1k_pages" field.
+func OcrPricePer1kPagesNotNil() predicate.Group {
+	return predicate.Group(sql.FieldNotNull(FieldOcrPricePer1kPages))
 }
 
 // SearchProviderBaseURLEQ applies the EQ predicate on the "search_provider_base_url" field.
@@ -2520,6 +2785,16 @@ func ReturnRequestedModelNEQ(v bool) predicate.Group {
 	return predicate.Group(sql.FieldNEQ(FieldReturnRequestedModel, v))
 }
 
+// SaveResponseMsgIDEQ applies the EQ predicate on the "save_response_msg_id" field.
+func SaveResponseMsgIDEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldSaveResponseMsgID, v))
+}
+
+// SaveResponseMsgIDNEQ applies the NEQ predicate on the "save_response_msg_id" field.
+func SaveResponseMsgIDNEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldSaveResponseMsgID, v))
+}
+
 // AllowLiveEQ applies the EQ predicate on the "allow_live" field.
 func AllowLiveEQ(v bool) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldAllowLive, v))
@@ -2548,6 +2823,106 @@ func FreeOpenaiFastEQ(v bool) predicate.Group {
 // FreeOpenaiFastNEQ applies the NEQ predicate on the "free_openai_fast" field.
 func FreeOpenaiFastNEQ(v bool) predicate.Group {
 	return predicate.Group(sql.FieldNEQ(FieldFreeOpenaiFast, v))
+}
+
+// OpenaiFastMultiplierEQ applies the EQ predicate on the "openai_fast_multiplier" field.
+func OpenaiFastMultiplierEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldOpenaiFastMultiplier, v))
+}
+
+// OpenaiFastMultiplierNEQ applies the NEQ predicate on the "openai_fast_multiplier" field.
+func OpenaiFastMultiplierNEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldOpenaiFastMultiplier, v))
+}
+
+// OpenaiFastMultiplierIn applies the In predicate on the "openai_fast_multiplier" field.
+func OpenaiFastMultiplierIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldIn(FieldOpenaiFastMultiplier, vs...))
+}
+
+// OpenaiFastMultiplierNotIn applies the NotIn predicate on the "openai_fast_multiplier" field.
+func OpenaiFastMultiplierNotIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldNotIn(FieldOpenaiFastMultiplier, vs...))
+}
+
+// OpenaiFastMultiplierGT applies the GT predicate on the "openai_fast_multiplier" field.
+func OpenaiFastMultiplierGT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGT(FieldOpenaiFastMultiplier, v))
+}
+
+// OpenaiFastMultiplierGTE applies the GTE predicate on the "openai_fast_multiplier" field.
+func OpenaiFastMultiplierGTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGTE(FieldOpenaiFastMultiplier, v))
+}
+
+// OpenaiFastMultiplierLT applies the LT predicate on the "openai_fast_multiplier" field.
+func OpenaiFastMultiplierLT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLT(FieldOpenaiFastMultiplier, v))
+}
+
+// OpenaiFastMultiplierLTE applies the LTE predicate on the "openai_fast_multiplier" field.
+func OpenaiFastMultiplierLTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLTE(FieldOpenaiFastMultiplier, v))
+}
+
+// OpenaiFastMultiplierIsNil applies the IsNil predicate on the "openai_fast_multiplier" field.
+func OpenaiFastMultiplierIsNil() predicate.Group {
+	return predicate.Group(sql.FieldIsNull(FieldOpenaiFastMultiplier))
+}
+
+// OpenaiFastMultiplierNotNil applies the NotNil predicate on the "openai_fast_multiplier" field.
+func OpenaiFastMultiplierNotNil() predicate.Group {
+	return predicate.Group(sql.FieldNotNull(FieldOpenaiFastMultiplier))
+}
+
+// OpenaiUltrafastMultiplierEQ applies the EQ predicate on the "openai_ultrafast_multiplier" field.
+func OpenaiUltrafastMultiplierEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldOpenaiUltrafastMultiplier, v))
+}
+
+// OpenaiUltrafastMultiplierNEQ applies the NEQ predicate on the "openai_ultrafast_multiplier" field.
+func OpenaiUltrafastMultiplierNEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldOpenaiUltrafastMultiplier, v))
+}
+
+// OpenaiUltrafastMultiplierIn applies the In predicate on the "openai_ultrafast_multiplier" field.
+func OpenaiUltrafastMultiplierIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldIn(FieldOpenaiUltrafastMultiplier, vs...))
+}
+
+// OpenaiUltrafastMultiplierNotIn applies the NotIn predicate on the "openai_ultrafast_multiplier" field.
+func OpenaiUltrafastMultiplierNotIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldNotIn(FieldOpenaiUltrafastMultiplier, vs...))
+}
+
+// OpenaiUltrafastMultiplierGT applies the GT predicate on the "openai_ultrafast_multiplier" field.
+func OpenaiUltrafastMultiplierGT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGT(FieldOpenaiUltrafastMultiplier, v))
+}
+
+// OpenaiUltrafastMultiplierGTE applies the GTE predicate on the "openai_ultrafast_multiplier" field.
+func OpenaiUltrafastMultiplierGTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGTE(FieldOpenaiUltrafastMultiplier, v))
+}
+
+// OpenaiUltrafastMultiplierLT applies the LT predicate on the "openai_ultrafast_multiplier" field.
+func OpenaiUltrafastMultiplierLT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLT(FieldOpenaiUltrafastMultiplier, v))
+}
+
+// OpenaiUltrafastMultiplierLTE applies the LTE predicate on the "openai_ultrafast_multiplier" field.
+func OpenaiUltrafastMultiplierLTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLTE(FieldOpenaiUltrafastMultiplier, v))
+}
+
+// OpenaiUltrafastMultiplierIsNil applies the IsNil predicate on the "openai_ultrafast_multiplier" field.
+func OpenaiUltrafastMultiplierIsNil() predicate.Group {
+	return predicate.Group(sql.FieldIsNull(FieldOpenaiUltrafastMultiplier))
+}
+
+// OpenaiUltrafastMultiplierNotNil applies the NotNil predicate on the "openai_ultrafast_multiplier" field.
+func OpenaiUltrafastMultiplierNotNil() predicate.Group {
+	return predicate.Group(sql.FieldNotNull(FieldOpenaiUltrafastMultiplier))
 }
 
 // RequireOauthOnlyEQ applies the EQ predicate on the "require_oauth_only" field.
@@ -2893,6 +3268,66 @@ func ProfitSafetyBufferLT(v float64) predicate.Group {
 // ProfitSafetyBufferLTE applies the LTE predicate on the "profit_safety_buffer" field.
 func ProfitSafetyBufferLTE(v float64) predicate.Group {
 	return predicate.Group(sql.FieldLTE(FieldProfitSafetyBuffer, v))
+}
+
+// SubsiteDistributableEQ applies the EQ predicate on the "subsite_distributable" field.
+func SubsiteDistributableEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldSubsiteDistributable, v))
+}
+
+// SubsiteDistributableNEQ applies the NEQ predicate on the "subsite_distributable" field.
+func SubsiteDistributableNEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldSubsiteDistributable, v))
+}
+
+// SubsiteMinRateMultiplierEQ applies the EQ predicate on the "subsite_min_rate_multiplier" field.
+func SubsiteMinRateMultiplierEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldSubsiteMinRateMultiplier, v))
+}
+
+// SubsiteMinRateMultiplierNEQ applies the NEQ predicate on the "subsite_min_rate_multiplier" field.
+func SubsiteMinRateMultiplierNEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldSubsiteMinRateMultiplier, v))
+}
+
+// SubsiteMinRateMultiplierIn applies the In predicate on the "subsite_min_rate_multiplier" field.
+func SubsiteMinRateMultiplierIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldIn(FieldSubsiteMinRateMultiplier, vs...))
+}
+
+// SubsiteMinRateMultiplierNotIn applies the NotIn predicate on the "subsite_min_rate_multiplier" field.
+func SubsiteMinRateMultiplierNotIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldNotIn(FieldSubsiteMinRateMultiplier, vs...))
+}
+
+// SubsiteMinRateMultiplierGT applies the GT predicate on the "subsite_min_rate_multiplier" field.
+func SubsiteMinRateMultiplierGT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGT(FieldSubsiteMinRateMultiplier, v))
+}
+
+// SubsiteMinRateMultiplierGTE applies the GTE predicate on the "subsite_min_rate_multiplier" field.
+func SubsiteMinRateMultiplierGTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGTE(FieldSubsiteMinRateMultiplier, v))
+}
+
+// SubsiteMinRateMultiplierLT applies the LT predicate on the "subsite_min_rate_multiplier" field.
+func SubsiteMinRateMultiplierLT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLT(FieldSubsiteMinRateMultiplier, v))
+}
+
+// SubsiteMinRateMultiplierLTE applies the LTE predicate on the "subsite_min_rate_multiplier" field.
+func SubsiteMinRateMultiplierLTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLTE(FieldSubsiteMinRateMultiplier, v))
+}
+
+// SubsiteMinRateMultiplierIsNil applies the IsNil predicate on the "subsite_min_rate_multiplier" field.
+func SubsiteMinRateMultiplierIsNil() predicate.Group {
+	return predicate.Group(sql.FieldIsNull(FieldSubsiteMinRateMultiplier))
+}
+
+// SubsiteMinRateMultiplierNotNil applies the NotNil predicate on the "subsite_min_rate_multiplier" field.
+func SubsiteMinRateMultiplierNotNil() predicate.Group {
+	return predicate.Group(sql.FieldNotNull(FieldSubsiteMinRateMultiplier))
 }
 
 // HasAPIKeys applies the HasEdge predicate on the "api_keys" edge.

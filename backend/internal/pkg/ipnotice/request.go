@@ -156,6 +156,27 @@ func InjectRequest(body []byte, protocol Protocol, notice string) ([]byte, error
 	return sjson.SetBytes(body, field+".-1", message)
 }
 
+// hasReplayMarker reports whether body holds any of the three strings that mark a
+// gateway-written notice: the notice fence as UTF-8, the same fence as JSON escapes, or
+// a gateway notice message id. Its truth value is that of the three bytes.Contains calls
+// it stands for. Almost every request holds none of them, so each needle is gated by a
+// rare 2-byte-pair pivot that keeps Go's SIMD bytes.Index from tripping on common '\' or
+// '_' characters in JSON/code bodies and falling back to Rabin-Karp.
+func hasReplayMarker(body []byte) bool {
+	return (bytes.Contains(body, replayFencePivot) && bytes.Contains(body, replayFence)) ||
+		(bytes.Contains(body, replayEscapedFencePivot) && bytes.Contains(body, replayEscapedFence)) ||
+		(bytes.Contains(body, replayNoticeIDPivot) && bytes.Contains(body, replayNoticeID))
+}
+
+var (
+	replayFence             = []byte(noticeFence)
+	replayFencePivot        = []byte{0x81, 0xA3, 0xE2, 0x81}
+	replayEscapedFence      = []byte(`\u2063\u2063`)
+	replayEscapedFencePivot = []byte(`3\u20`)
+	replayNoticeID          = []byte("msg_gateway_notice_")
+	replayNoticeIDPivot     = []byte("y_not")
+)
+
 // NormalizeReplay reverses only gateway-created assistant/model notice blocks.
 // Each marker identifies a response boundary. Replaying the same input edit on
 // the preceding request prefix restores the original upstream conversation,
@@ -163,7 +184,7 @@ func InjectRequest(body []byte, protocol Protocol, notice string) ([]byte, error
 // or inspect user/tool/signature text for notices. Run this before IP matching,
 // including after an IP change or after the operator disables/edits the policy.
 func NormalizeReplay(body []byte, protocol Protocol) []byte {
-	if protocol == "" || (!bytes.Contains(body, []byte(noticeFence)) && !bytes.Contains(body, []byte(`\u2063\u2063`)) && !bytes.Contains(body, []byte("msg_gateway_notice_"))) {
+	if protocol == "" || !hasReplayMarker(body) {
 		return body
 	}
 	if !gjson.ValidBytes(body) {

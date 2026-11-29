@@ -17,8 +17,8 @@
     <UAlert v-if="notice" color="success" variant="subtle" icon="i-lucide-check-circle-2" :title="notice" />
     <UAlert v-if="revealed" color="warning" variant="subtle" icon="i-lucide-key-round" :title="text('已显示一个 Key，关闭后不会再显示', 'A key is revealed; it is hidden again when you close this')">
       <div class="mt-1 flex flex-wrap items-center gap-2">
-        <code class="break-all rounded bg-elevated px-2 py-1 text-xs">{{ revealed }}</code>
-        <UButton size="xs" color="neutral" variant="outline" :label="text('收起', 'Hide')" @click="revealed = ''" />
+        <code class="wrap-anywhere rounded bg-elevated px-2 py-1 text-xs">{{ revealed }}</code>
+        <UButton size="xs" color="neutral" variant="outline" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="text('收起', 'Hide')" @click="revealed = ''" />
       </div>
     </UAlert>
 
@@ -37,8 +37,8 @@
         <tbody>
           <tr v-for="key in rows" :key="key.id" class="border-b border-default last:border-b-0 align-top">
             <td class="p-3">
-              <p class="font-medium text-highlighted">{{ key.name || `#${key.id}` }}</p>
-              <p class="text-xs text-muted">
+              <p class="font-medium tabular-nums text-highlighted">{{ key.name || `#${key.id}` }}</p>
+              <p class="text-xs tabular-nums text-muted">
                 {{ text('到期', 'expires') }}: {{ key.expires_at ? formatTime(key.expires_at) : text('不限', 'never') }}
                 <span v-if="key.last_used_at"> · {{ text('最近使用', 'last used') }} {{ formatTime(key.last_used_at) }}</span>
               </p>
@@ -61,9 +61,9 @@
             </td>
             <td class="p-3">
               <div class="flex flex-wrap justify-end gap-1">
-                <UButton size="xs" color="neutral" variant="ghost" :label="text('显示', 'Reveal')" @click="reveal(key)" />
-                <UButton size="xs" color="neutral" variant="ghost" :label="text('编辑', 'Edit')" @click="openEdit(key)" />
-                <UButton size="xs" color="error" variant="ghost" :label="text('删除', 'Delete')" @click="askDelete(key)" />
+                <UButton size="xs" color="neutral" variant="ghost" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="text('显示', 'Reveal')" @click="reveal(key)" />
+                <UButton size="xs" color="neutral" variant="ghost" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="text('编辑', 'Edit')" @click="openEdit(key)" />
+                <UButton size="xs" color="error" variant="ghost" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="text('删除', 'Delete')" @click="askDelete(key)" />
               </div>
             </td>
           </tr>
@@ -75,11 +75,11 @@
         </tbody>
       </table>
       <div class="flex flex-wrap items-center justify-between gap-3 border-t border-default p-3 text-sm text-muted">
-        <span>{{ text(`${total} 个 Key`, `${total} keys`) }}</span>
+        <span class="tabular-nums">{{ text(`${total} 个 Key`, `${total} keys`) }}</span>
         <div class="flex items-center gap-2">
-          <UButton icon="i-lucide-chevron-left" color="neutral" variant="ghost" :disabled="loading || page <= 1" :aria-label="text('上一页', 'Previous page')" @click="load(page - 1)" />
+          <UButton icon="i-lucide-chevron-left" color="neutral" variant="ghost" class="max-sm:min-h-11 max-sm:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11" :disabled="loading || page <= 1" :aria-label="text('上一页', 'Previous page')" @click="load(page - 1)" />
           <span class="tabular-nums">{{ page }} / {{ pages || 1 }}</span>
-          <UButton icon="i-lucide-chevron-right" color="neutral" variant="ghost" :disabled="loading || page >= pages" :aria-label="text('下一页', 'Next page')" @click="load(page + 1)" />
+          <UButton icon="i-lucide-chevron-right" color="neutral" variant="ghost" class="max-sm:min-h-11 max-sm:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11" :disabled="loading || page >= pages" :aria-label="text('下一页', 'Next page')" @click="load(page + 1)" />
         </div>
       </div>
     </div>
@@ -168,6 +168,9 @@
         </div>
       </template>
     </BaseDialog>
+
+    <!-- 上游子密钥的创建/修改/删除/明文回读走 step-up 2FA 弹窗 -->
+    <TotpStepUpDialog :controller="stepUp" />
   </div>
 </template>
 
@@ -175,7 +178,9 @@
 import { onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
+import { isStepUpBlocked, isStepUpCancelled, stepUpBlockReason, useStepUp } from '@/composables/useStepUp'
 import {
   createUpstreamAPIKey,
   deleteUpstreamAPIKey,
@@ -191,6 +196,7 @@ import {
 
 const { locale } = useI18n()
 const text = (zh: string, en: string) => (locale.value.startsWith('zh') ? zh : en)
+const stepUp = useStepUp()
 
 const channels = ref<UpstreamChannel[]>([])
 const channelId = ref<number | null>(null)
@@ -239,6 +245,26 @@ const statusItems = [
 const keyStatusItems = statusItems.slice(1)
 const groupItems = ref<{ label: string; value: number | null }[]>([{ label: text('不绑定分组', 'No group'), value: null }])
 
+// 上游子密钥本身就是可用的上游调用凭据，后端写操作与明文回读都要求 step-up 2FA。
+// 命中 403 STEP_UP_REQUIRED 时弹码并重试一次；取消时提示未执行。
+async function withStepUp<T>(action: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await stepUp.run(action)
+  } catch (err) {
+    if (isStepUpCancelled(err)) {
+      notice.value = text('已取消，未执行', 'Cancelled, nothing was executed')
+      return undefined
+    }
+    if (isStepUpBlocked(err)) {
+      error.value = stepUpBlockReason(err) === 'STEP_UP_ADMIN_API_KEY_FORBIDDEN'
+        ? text('管理 API Key 无法执行此操作，请使用已通过二次验证的管理员会话', 'Admin API keys cannot perform this operation; use a two-factor verified admin session')
+        : text('此操作需要开启二次验证，请先在个人资料中启用 TOTP', 'This operation requires two-factor authentication; enable TOTP first')
+      return undefined
+    }
+    throw err
+  }
+}
+
 function formatTime(value?: string | null): string {
   return value ? new Date(value).toLocaleString() : '—'
 }
@@ -256,7 +282,8 @@ function splitList(value: string): string[] {
 
 async function loadChannels() {
   try {
-    const result = await listChannels({ page: 1, pageSize: 100 })
+    const result = await withStepUp(() => listChannels({ page: 1, pageSize: 100 }))
+    if (!result) return
     channels.value = result.items ?? []
     channelItems.value = channels.value.map(channel => ({ label: channel.name, value: channel.id }))
     if (!channelId.value && channels.value.length) channelId.value = channels.value[0].id
@@ -266,9 +293,11 @@ async function loadChannels() {
 }
 
 async function loadGroups() {
-  if (!channelId.value) return
+  const currentChannelId = channelId.value
+  if (!currentChannelId) return
   try {
-    const result = await listUpstreamAPIKeyGroups(channelId.value)
+    const result = await withStepUp(() => listUpstreamAPIKeyGroups(currentChannelId))
+    if (!result) return
     groups.value = result.items ?? []
     groupItems.value = [
       { label: text('不绑定分组', 'No group'), value: null },
@@ -284,12 +313,13 @@ async function load(pageValue = page.value) {
   loading.value = true
   error.value = ''
   try {
-    const result = await listUpstreamAPIKeys(channelId.value, {
+    const result = await withStepUp(() => listUpstreamAPIKeys(channelId.value!, {
       page: pageValue,
       pageSize,
       search: search.value,
       status: statusFilter.value === 'all' ? '' : statusFilter.value,
-    })
+    }))
+    if (!result) return
     rows.value = result.items ?? []
     total.value = result.total ?? 0
     pages.value = result.pages ?? 1
@@ -341,7 +371,7 @@ async function save() {
   error.value = ''
   try {
     if (editingKey.value) {
-      await updateUpstreamAPIKey(channelId.value, editingKey.value.id, {
+      const updated = await withStepUp(() => updateUpstreamAPIKey(channelId.value!, editingKey.value!.id, {
         name: form.name,
         group_id: form.group_id,
         status: form.status,
@@ -354,10 +384,11 @@ async function save() {
         rate_limit_5h: form.rate_limit_5h,
         rate_limit_1d: form.rate_limit_1d,
         rate_limit_7d: form.rate_limit_7d,
-      })
+      }))
+      if (!updated) return
       notice.value = text('Key 已更新', 'Key updated')
     } else {
-      await createUpstreamAPIKey(channelId.value, {
+      const created = await withStepUp(() => createUpstreamAPIKey(channelId.value!, {
         name: form.name,
         group_id: form.group_id,
         custom_key: form.custom_key.trim() || undefined,
@@ -368,7 +399,8 @@ async function save() {
         rate_limit_7d: form.rate_limit_7d,
         ip_whitelist: splitList(form.ip_whitelist),
         ip_blacklist: splitList(form.ip_blacklist),
-      })
+      }))
+      if (!created) return
       notice.value = text('Key 已创建', 'Key created')
     }
     dialogOpen.value = false
@@ -383,7 +415,8 @@ async function save() {
 async function reveal(key: UpstreamAPIKey) {
   if (!channelId.value) return
   try {
-    const result = await revealUpstreamAPIKey(channelId.value, key.id)
+    const result = await withStepUp(() => revealUpstreamAPIKey(channelId.value!, key.id))
+    if (!result) return
     revealed.value = result.key
   } catch (err) {
     error.value = reason(err, text('读取明文 Key 失败', 'Failed to reveal the key'))
@@ -396,10 +429,12 @@ function askDelete(key: UpstreamAPIKey) {
 
 async function confirmDelete() {
   if (!channelId.value || !deleteTarget.value) return
+  const target = deleteTarget.value
   deleting.value = true
   error.value = ''
   try {
-    await deleteUpstreamAPIKey(channelId.value, deleteTarget.value.id)
+    const deleted = await withStepUp(() => deleteUpstreamAPIKey(channelId.value!, target.id))
+    if (!deleted) return
     notice.value = text('Key 已删除', 'Key deleted')
     deleteTarget.value = null
     await load()

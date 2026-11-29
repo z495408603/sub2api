@@ -4,7 +4,7 @@
        header component or <PageNavbar> / <PageToolbar> (see dashboardFrame.ts). -->
   <UDashboardNavbar
     as="header"
-    class="console-navbar signal-header bg-(--app-page-bg)"
+    class="console-navbar signal-header relative z-40 bg-(--app-page-bg)/90 backdrop-blur-md"
     :ui="{ right: 'gap-1.5 sm:gap-2', left: 'min-w-0 flex-1' }"
   >
     <!-- Phones: opens the sidebar drawer (UDashboardSidebarToggle). -->
@@ -43,11 +43,16 @@
         @click="colorMode.toggle()"
       />
 
-      <!-- Balance; hover or focus shows available / frozen / total. -->
+      <!-- Balance; hover or focus shows available / frozen / total.
+           The ring around it shows the refresh: it flashes while the number is being fetched, then breathes
+           light green (see data-sync in the style block). -->
       <div
         v-if="user"
         class="header-balance group relative hidden items-center gap-1.5 sm:flex"
         tabindex="0"
+        :data-sync="balanceSync"
+        :aria-busy="balanceSync === 'loading'"
+        :style="{ '--balance-flash': `${FLASH_CYCLE_MS}ms` }"
         :aria-label="`${balanceAvailableText} ${formatHeaderMoney(availableBalance)}`"
       >
         <UIcon name="i-lucide-wallet" class="size-4 shrink-0 text-dimmed" />
@@ -74,9 +79,11 @@
     </template>
   </UDashboardNavbar>
 
+  <OperationsAreaNav class="px-4 pt-4 sm:px-6" />
+
   <!-- UDashboardToolbar: shown only while a page puts something in it (CSS :has below). -->
   <UDashboardToolbar
-    class="console-toolbar bg-(--app-page-bg)"
+    class="console-toolbar relative z-30 bg-(--app-page-bg)"
     :ui="{ root: 'overflow-visible flex-wrap gap-y-2 py-2' }"
   >
     <div :id="FRAME_TARGETS.toolbarStart" class="console-toolbar-start"></div>
@@ -91,9 +98,11 @@ import { useI18n } from 'vue-i18n'
 import { useLocale } from '@nuxt/ui/composables/useLocale'
 import { useAuthStore, useAppStore } from '@/stores'
 import { useAdminSettingsStore } from '@/stores/adminSettings'
+import { FLASH_CYCLE_MS, useBalanceSyncIndicator } from '@/composables/useBalanceSyncIndicator'
 import AnnouncementBell from '@/components/common/AnnouncementBell.vue'
 import { useSiteColorMode } from '@/composables/useSiteTheme'
 import UserMenu from './UserMenu.vue'
+import OperationsAreaNav from './OperationsAreaNav.vue'
 import { FRAME_TARGETS, useDashboardFrame } from './dashboardFrame'
 
 const route = useRoute()
@@ -106,6 +115,7 @@ const colorMode = useSiteColorMode()
 const frame = useDashboardFrame()
 
 const user = computed(() => authStore.user)
+const balanceSync = useBalanceSyncIndicator(() => authStore.userSyncState)
 const availableBalance = computed(() => Number(user.value?.balance || 0))
 const frozenBalance = computed(() => Number(user.value?.frozen_balance || 0))
 const totalBalance = computed(() => availableBalance.value + frozenBalance.value)
@@ -221,10 +231,12 @@ function formatHeaderMoney(value: number) {
   color: var(--ui-text);
 }
 
-.console-navbar .header-bell > button:hover {
-  background: color-mix(in oklab, var(--ui-bg-elevated) 100%, transparent);
-  color: var(--ui-text-highlighted);
-  scale: none;
+@media (hover: hover) and (pointer: fine) {
+  .console-navbar .header-bell > button:hover {
+    background: color-mix(in oklab, var(--ui-bg-elevated) 100%, transparent);
+    color: var(--ui-text-highlighted);
+    scale: none;
+  }
 }
 
 /* Balance: an outline neutral chip; the details card opens on hover or keyboard focus. */
@@ -269,16 +281,90 @@ function formatHeaderMoney(value: number) {
   max-width: calc(100dvw - 32px);
   margin-top: 8px;
   padding: 12px;
+  border: 1px solid var(--ui-border);
   border-radius: calc(var(--ui-radius) * 1.5);
   background: var(--ui-bg);
-  box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.08), 0 4px 6px -4px rgb(0 0 0 / 0.06), 0 0 0 1px var(--ui-border);
+  box-shadow: var(--app-shadow-popover);
   font-size: 12px;
   pointer-events: none;
 }
 
-.console-navbar .header-balance:hover .header-balance-detail,
-.console-navbar .header-balance:focus-visible .header-balance-detail {
+@media (hover: hover) and (pointer: fine) {
+  .console-navbar .header-balance:hover .header-balance-detail {
+    display: block;
+  }
+}
+
+.console-navbar .header-balance:focus-visible .header-balance-detail,
+.console-navbar .header-balance:focus-within .header-balance-detail {
   display: block;
+}
+
+/* Sync light. A ring laid over the chip border; only its opacity is animated (composited, no repaint).
+   - data-sync="loading": the number is being fetched -> a quick flash in the theme colour.
+   - data-sync="fresh":   it is current -> a slow light-green breath.
+   - data-sync="failed":  the last fetch failed -> no ring, nothing claims the number is live.
+   The green is pinned (not --ui-success): it has to stay green when the admin re-points the palette. */
+.console-navbar .header-balance {
+  --balance-live: #4ade80;
+}
+
+.dark .console-navbar .header-balance {
+  --balance-live: #9bd4b3;
+}
+
+.console-navbar .header-balance::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  corner-shape: inherit;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.console-navbar .header-balance[data-sync='loading']::after {
+  box-shadow:
+    inset 0 0 0 1px var(--ui-primary),
+    0 0 10px 0 color-mix(in oklab, var(--ui-primary) 50%, transparent);
+  animation: balance-sync-flash var(--balance-flash, 700ms) ease-in-out infinite;
+}
+
+.console-navbar .header-balance[data-sync='fresh']::after {
+  box-shadow:
+    inset 0 0 0 1px var(--balance-live),
+    0 0 10px 0 color-mix(in oklab, var(--balance-live) 45%, transparent);
+  animation: balance-sync-breathe 3.6s ease-in-out infinite;
+}
+
+/* One flash cycle starts and ends at its quietest; the breathing starts there too, so the hand-over has no jump. */
+@keyframes balance-sync-flash {
+  0%,
+  100% {
+    opacity: 0.1;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes balance-sync-breathe {
+  0%,
+  100% {
+    opacity: 0.2;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+/* Reduced motion: no pulsing, the ring just stays on so the state is still readable. */
+@media (prefers-reduced-motion: reduce) {
+  .console-navbar .header-balance[data-sync='loading']::after,
+  .console-navbar .header-balance[data-sync='fresh']::after {
+    animation: none;
+    opacity: 0.7;
+  }
 }
 
 /* Phones (<=639px): the navbar keeps one row and the toolbar splits into two lines,
@@ -313,11 +399,11 @@ function formatHeaderMoney(value: number) {
   }
 }
 
-/* Touch screens: Nuxt UI's 32px icon button is a pointer size. A finger needs 40px. */
+/* Touch screens: Nuxt UI's 32px icon button is a pointer size. A finger needs 44px. */
 @media (pointer: coarse) {
   .console-navbar :is(button, [role='button']) {
-    min-width: 40px;
-    min-height: 40px;
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 </style>

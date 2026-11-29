@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -16,10 +17,29 @@ import (
 type stubStepUpGrantChecker struct {
 	granted bool
 	err     error
+	// remaining 模拟 step-up 窗口剩余时间；<=0 时按默认 4 分钟返回，
+	// 保持既有用例只关心「有没有授权」的行为不变。
+	remaining time.Duration
+	// expireAfterCheck 模拟授权在 Has 与 Remaining 两次读取之间过期。
+	expireAfterCheck bool
+	remainingErr     error
 }
 
-func (s stubStepUpGrantChecker) HasStepUpGrant(ctx context.Context, userID int64, sessionKey string) (bool, error) {
+func (s stubStepUpGrantChecker) HasStepUpGrant(ctx context.Context, userID int64, sessionKey string, _ service.Factor) (bool, error) {
 	return s.granted, s.err
+}
+
+func (s stubStepUpGrantChecker) StepUpGrantRemaining(ctx context.Context, userID int64, sessionKey string, _ service.Factor) (time.Duration, bool, error) {
+	if s.remainingErr != nil {
+		return 0, false, s.remainingErr
+	}
+	if !s.granted || s.expireAfterCheck {
+		return 0, false, nil
+	}
+	if s.remaining > 0 {
+		return s.remaining, true, nil
+	}
+	return 4 * time.Minute, true, nil
 }
 
 type stubStepUpUserReader struct {
@@ -33,10 +53,11 @@ func (s stubStepUpUserReader) GetByID(ctx context.Context, id int64) (*service.U
 
 type stubStepUpSettingReader struct {
 	enabled bool
+	err     error
 }
 
-func (s stubStepUpSettingReader) IsStepUpEnabled(ctx context.Context) bool {
-	return s.enabled
+func (s stubStepUpSettingReader) IsStepUpEnabledStrict(ctx context.Context) (bool, error) {
+	return s.enabled, s.err
 }
 
 // stepUpEnabled 功能开关开启的设置桩，供既有门控分支测试使用。
@@ -138,6 +159,20 @@ func TestEnforceStepUpDisabledSkipsAllChecks(t *testing.T) {
 		require.True(t, ok)
 		require.False(t, c.IsAborted())
 	})
+}
+
+// 开关读取失败必须 fail-closed：存储抖动不能把 step-up 门控静默关掉。
+func TestEnforceStepUpFailsClosedOnSettingReadError(t *testing.T) {
+	c, rec := newStepUpTestContext(t)
+	c.Set(string(ContextKeyUser), AuthSubject{UserID: 1})
+
+	broken := stubStepUpSettingReader{err: errors.New("settings db down")}
+	ok := enforceStepUp(c, stubStepUpGrantChecker{granted: true}, stubStepUpUserReader{user: &service.User{ID: 1, TotpEnabled: true}}, broken)
+
+	require.False(t, ok)
+	require.True(t, c.IsAborted())
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.Contains(t, rec.Body.String(), "STEP_UP_UNAVAILABLE")
 }
 
 // settings 为 nil 时保持门控（fail-closed），避免装配缺陷静默关闭安全控制。

@@ -332,6 +332,22 @@ type ChannelMonitorV2Repository interface {
 	// Implementations must use a short error-dedup lookback and skip retention
 	// prune so a busy Postgres does not stall channel status.
 	RecomputeLiveRange(ctx context.Context, start, end time.Time) error
+	// PruneRetention drops rows past their per-tier TTL in the steady state
+	// (RecomputeLiveRange never prunes and RecomputeRange only runs while history
+	// is being walked). It must be bounded: small independent batches, a cap on the
+	// batches and the wall time of one call, and a per-statement timeout. Whatever
+	// the budget leaves is dropped by the next call.
+	PruneRetention(ctx context.Context, now time.Time) (ChannelMonitorV2PruneResult, error)
+}
+
+// ChannelMonitorV2PruneResult reports what one bounded PruneRetention call did.
+type ChannelMonitorV2PruneResult struct {
+	// Deleted is the number of rows removed across all tables.
+	Deleted int64
+	// Batches is the number of DELETE statements that completed.
+	Batches int
+	// Backlog is true when the budget ran out while expired rows may remain.
+	Backlog bool
 }
 
 // ChannelMonitorV2BootstrapProductWindow is the longest UI range that must be
@@ -1143,6 +1159,13 @@ func ChannelMonitorV2HealthForWithThresholds(metrics ChannelMonitorV2Metric, thr
 	overall := scoreSum / weightSum
 	result.Score = &overall
 	result.Overall = scoreBand(overall)
+	// 缓存率低于 30% 时，这个分组实际已经不可用：即使请求都成功，
+	// 也把整体状态压成 critical，让卡片直接显示红色。
+	cacheScoringEnabled := thresholds.WarningCacheRate > 0 || thresholds.CriticalCacheRate > 0
+	if cacheScoringEnabled && metrics.CacheRateDenominator >= result.MinimumSample && metrics.CacheRate < 0.30 {
+		result.Overall = "critical"
+		result.Cache = "critical"
+	}
 	return result
 }
 

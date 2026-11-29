@@ -1,6 +1,11 @@
 package cryptopay
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+)
 
 // The setting repository interface is defined in the service package with a
 // concrete *Setting return type, so the fake above cannot satisfy it directly.
@@ -253,9 +258,70 @@ func TestNormalizeConfigNativePriceFeed(t *testing.T) {
 		t.Fatalf("a symbol template must normalize, got %q", cfg.NativePriceURL)
 	}
 
-	for _, bad := range []string{"not-a-url", "ftp://prices.example/ticker", "https:///ticker"} {
+	for _, bad := range []string{
+		"not-a-url",
+		"ftp://prices.example/ticker",
+		"https:///ticker",
+		"http://127.0.0.1:8080/ticker",
+		"http://localhost/ticker",
+		"http://169.254.169.254/latest/meta-data",
+		"http://100.100.100.200/{symbol}",
+		"https://10.0.0.5/ticker",
+		"http://[::1]:8080/{symbol}",
+		"http://metadata.google.internal/{symbol}",
+		"http://2130706433/ticker",
+		"http://127.1/ticker",
+		"http://0xa9fea9fe/latest/meta-data",
+		"http://0177.0.0.1/ticker",
+		"https://prices.example/ticker\r\n",
+	} {
 		if _, err := NormalizeConfig(CryptoConfig{NativePriceURL: bad}); err == nil {
 			t.Fatalf("unsafe native price url %q was accepted", bad)
+		}
+	}
+}
+
+func TestNormalizeConfigRejectsPrivateExplorerAndWebhookURLs(t *testing.T) {
+	for _, bad := range []string{
+		"http://127.0.0.1:8080/api",
+		"http://localhost/api",
+		"http://169.254.169.254/latest/meta-data",
+		"http://100.100.100.200/api",
+		"https://192.168.1.10/api",
+		"http://[::1]:8080/api",
+		"https://metadata.google.internal/api",
+		"https://api.bscscan.com/v2/api?apikey=oops",
+		"http://2130706433/api",
+		"http://127.1/api",
+		"http://0xa9fea9fe/api",
+		"http://0177.0.0.1/api",
+		"https://api.bscscan.com/v2/api\r\n",
+	} {
+		if _, err := NormalizeConfig(CryptoConfig{
+			ExplorerAPIURL: map[string]string{ChainBSC: bad},
+		}); err == nil {
+			t.Fatalf("unsafe explorer_api_url %q was accepted", bad)
+		}
+	}
+
+	for _, bad := range []string{
+		"http://127.0.0.1:8080/push",
+		"http://localhost/push",
+		"http://169.254.169.254/latest/meta-data",
+		"http://100.100.100.200/push",
+		"https://10.0.0.1/push",
+		"http://[::1]:8080/push",
+		"http://metadata.google.internal/push",
+		"http://2130706433/push",
+		"http://127.1/push",
+		"http://0xa9fea9fe/push",
+		"http://0177.0.0.1/push",
+		"https://hook.example.com/push\r\n",
+	} {
+		if _, err := NormalizeConfig(CryptoConfig{
+			Notify: &CryptoNotifyConfig{Enabled: true, WebhookURL: bad},
+		}); err == nil {
+			t.Fatalf("unsafe notify.webhook_url %q was accepted", bad)
 		}
 	}
 }
@@ -267,3 +333,88 @@ func TestConfigPatchAppliesNativePriceURL(t *testing.T) {
 		t.Fatalf("patched native_price_url = %q, want %q", got.NativePriceURL, url)
 	}
 }
+
+// recordingSettingStore serves one stored raw config and records writes, so a
+// read path that silently normalizes/backfills the row can be detected.
+type recordingSettingStore struct {
+	raw     string
+	missing bool
+	writes  int
+	lastSet string
+}
+
+func (s *recordingSettingStore) GetCryptoSetting(context.Context, string) (string, error) {
+	if s.missing {
+		return "", service.ErrSettingNotFound
+	}
+	return s.raw, nil
+}
+
+func (s *recordingSettingStore) SetCryptoSetting(_ context.Context, _ string, value string) error {
+	s.writes++
+	s.lastSet = value
+	return nil
+}
+
+// An administrator-enabled channel must survive loading: the defaults used to
+// decode a partially stored row only fill absent fields, and reading the config
+// must never write the normalized row back.
+func TestLoadConfigKeepsStoredEnabledTrueWithoutWriteBack(t *testing.T) {
+	store := &recordingSettingStore{raw: `{"enabled":true,"chains":["bsc"],"rpc":{"bsc":"https://bsc.example.test"},"credit_multiplier":5.5}`}
+	cfg, err := LoadConfig(t.Context(), store)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !cfg.Enabled {
+		t.Fatal("stored enabled=true was overwritten by the disabled default")
+	}
+	if cfg.CreditMultiplier != 5.5 {
+		t.Fatalf("credit multiplier = %v, want the stored 5.5", cfg.CreditMultiplier)
+	}
+	if store.writes != 0 {
+		t.Fatalf("LoadConfig wrote %d times (value %q); reads must never normalize the stored row", store.writes, store.lastSet)
+	}
+}
+
+// Fields absent from an older stored row are filled from the defaults, while
+// fields that are present keep their stored value.
+func TestLoadConfigFillsMissingFieldsOnly(t *testing.T) {
+	store := &recordingSettingStore{raw: `{"enabled":true,"chains":["bsc"],"scan_range":{"bsc":150}}`}
+	cfg, err := LoadConfig(t.Context(), store)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !cfg.Enabled {
+		t.Fatal("present enabled=true was not preserved")
+	}
+	if cfg.ScanRange[ChainBSC] != 150 {
+		t.Fatalf("present scan_range = %d, want 150", cfg.ScanRange[ChainBSC])
+	}
+	if cfg.ScanRange[ChainEthereum] != DefaultCryptoConfig().ScanRange[ChainEthereum] {
+		t.Fatalf("missing scan_range.ethereum = %d, want the default", cfg.ScanRange[ChainEthereum])
+	}
+	if cfg.CreditMultiplier != DefaultCryptoConfig().CreditMultiplier {
+		t.Fatalf("missing credit_multiplier = %v, want the default", cfg.CreditMultiplier)
+	}
+	if store.writes != 0 {
+		t.Fatalf("LoadConfig wrote the config row while backfilling defaults (%d writes)", store.writes)
+	}
+}
+
+// A never-saved key is the normal first-run state and still yields defaults
+// without persisting them.
+func TestLoadConfigMissingKeyYieldsDefaultsWithoutWrite(t *testing.T) {
+	store := &recordingSettingStore{missing: true}
+	cfg, err := LoadConfig(t.Context(), store)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Enabled || cfg.CreditMultiplier != DefaultCryptoConfig().CreditMultiplier {
+		t.Fatalf("first-run defaults wrong: %+v", cfg)
+	}
+	if store.writes != 0 {
+		t.Fatalf("first-run load persisted defaults (%d writes)", store.writes)
+	}
+}
+
+var _ SettingStore = (*recordingSettingStore)(nil)

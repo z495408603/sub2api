@@ -532,7 +532,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 			"type": "error",
 			"error": gin.H{
 				"type":    errType,
-				"message": errMsg,
+				"message": ClientUpstreamErrorMessage(errMsg),
 			},
 		})
 
@@ -578,7 +578,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		"type": "error",
 		"error": gin.H{
 			"type":    errType,
-			"message": errMsg,
+			"message": ClientUpstreamErrorMessage(errMsg),
 		},
 	})
 
@@ -684,7 +684,7 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 			"type": "error",
 			"error": gin.H{
 				"type":    errType,
-				"message": errMsg,
+				"message": ClientUpstreamErrorMessage(errMsg),
 			},
 		})
 
@@ -718,13 +718,19 @@ type streamingResult struct {
 	usage            *ClaudeUsage
 	firstTokenMs     *int
 	clientDisconnect bool // 客户端是否在流式传输过程中断开
+	// Only errors received from the upstream waive billing; local stream failures do not.
+	nonBillableUpstreamError bool
 	// incompleteStream 表示流在没有终帧的情况下结束，上游不会再报 usage。
 	incompleteStream bool
 	// progress 记录上游已产出的内容，供无 usage 时估算输出。
 	progress *anthropicStreamProgress
 }
 
-// hasObservedTokens 报告流式过程中是否已观测到任何上游计量的 token。
+// hasObservedTokens 报告流式过程中是否已观测到任何上游计量的用量。
+//
+// 内置检索（usage.server_tool_use.web_search_requests）也是一次已经发生并被上游
+// 计费的动作：流在终帧前断掉时，只要它已经上报过，就必须保留按次费用
+// （issue #491 边际审查项：流式中断不得漏收）。
 func (u *ClaudeUsage) hasObservedTokens() bool {
 	if u == nil {
 		return false
@@ -732,7 +738,7 @@ func (u *ClaudeUsage) hasObservedTokens() bool {
 	return u.InputTokens > 0 || u.OutputTokens > 0 ||
 		u.CacheCreationInputTokens > 0 || u.CacheReadInputTokens > 0 ||
 		u.CacheCreation5mTokens > 0 || u.CacheCreation1hTokens > 0 ||
-		u.ImageOutputTokens > 0
+		u.ImageOutputTokens > 0 || u.WebSearchRequests > 0
 }
 
 // partialStreamUsageResult 在流式转发中途出错时，把已观测到 usage 的部分结果包装为
@@ -755,11 +761,15 @@ func partialStreamUsageResult(c *gin.Context, resp *http.Response, streamResult 
 	if errors.As(err, &failoverErr) {
 		return nil
 	}
-	if !streamResult.usage.hasObservedTokens() && !errors.Is(err, ErrBalanceWithholdingFailed) {
+	if !streamResult.usage.hasObservedTokens() && !isBalanceHoldTopUpError(err) {
 		return nil
 	}
+	var streamErr *AnthropicPassthroughStreamError
+	nonBillable := streamResult.nonBillableUpstreamError || errors.As(err, &streamErr)
 	return &ForwardResult{
+		NonBillableUpstreamError:      nonBillable,
 		RequestID:                     resp.Header.Get("x-request-id"),
+		ResponseMsgID:                 observedUpstreamResponseMessageID(c),
 		UpstreamHeaders:               resp.Header,
 		Usage:                         *streamResult.usage,
 		Model:                         model,
@@ -771,6 +781,7 @@ func partialStreamUsageResult(c *gin.Context, resp *http.Response, streamResult 
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  streamResult.firstTokenMs,
 		ClientDisconnect:              streamResult.clientDisconnect,
+		SearchCount:                   streamResult.usage.WebSearchRequests,
 	}
 }
 
@@ -805,11 +816,17 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		return nil, errors.New("streaming not supported")
 	}
 
+	clientOutputCommitted := false
+	if isPreOutputFailoverDisabled(ctx) {
+		clientOutputCommitted = true
+		TriggerRequestBodyRelease(ctx, c, account)
+	}
+
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	// 流式预扣补扣：仅当请求持有带 tracker 的活动预扣 guard 时非空；逐帧仅整数
 	// 累加，跨输出窗口时才原子补扣一次，补扣失败中止上游流。
-	streamBalanceGuard, _ := BalancePreauthorizationGuardFromContext(ctx)
+	streamBalanceGuardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(ctx, c)
 	scanner := bufio.NewScanner(newUpstreamErrorFrameReader(resp.Body, resolveUpstreamResponseReadLimit(s.cfg)))
 	// 设置更大的buffer以处理长行
 	maxLineSize := defaultMaxLineSize
@@ -920,6 +937,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", body)
 		flusher.Flush()
+		if !clientOutputCommitted {
+			clientOutputCommitted = true
+			TriggerRequestBodyRelease(ctx, c, account)
+		}
 	}
 
 	needModelReplace := originalModel != mappedModel
@@ -952,8 +973,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	noopDeltaKeepaliveDeltaType := ""
 
 	pendingEventLines := make([]string, 0, 4)
+	lastObservedOutputBytes := 0
 
 	processSSEEvent := func(lines []string) ([]string, string, *sseUsagePatch, error) {
+		lastObservedOutputBytes = 0
 		if len(lines) == 0 {
 			return nil, "", nil, nil
 		}
@@ -1005,11 +1028,11 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		eventType, _ := event["type"].(string)
-		if upstreamFinancialFailureEnvelope([]byte(dataLine)) {
+		if eventType == "error" || upstreamFinancialFailureEnvelope([]byte(dataLine)) {
 			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
 		}
 		observer.ObserveAnthropic([]byte(dataLine))
-		progress.observeData(dataLine)
+		lastObservedOutputBytes = progress.observeData(dataLine)
 		if eventName == "" {
 			eventName = eventType
 		}
@@ -1200,12 +1223,13 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				pendingEventLines = pendingEventLines[:0]
 				if err != nil {
 					if clientDisconnected {
-						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, nil
+						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true, nonBillableUpstreamError: true}, nil
 					}
 					return nil, err
 				}
 
 				for _, block := range outputBlocks {
+					wroteBlock := false
 					if !clientDisconnected {
 						restored := reverseToolNamesIfPresent(c, []byte(block))
 						if _, werr := fmt.Fprint(w, string(restored)); werr != nil {
@@ -1214,14 +1238,35 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 							markClientGone("client write failed")
 						} else {
 							flusher.Flush()
+							wroteBlock = true
 							lastDataAt = time.Now()
 							resetKeepaliveTimer()
-							// 输出块计量：累加已发字节作 token 上界，跨预扣窗口时补扣。
+							// 输出块计量：累加已发可见/思考/工具输出字节作 token 上界，跨预扣窗口时补扣。
 							// 补扣失败中止上游流并返回错误，避免继续产生无法结算的输出
 							// 成本。tracker 为 nil 时逐块零开销。
-							if topUpErr := streamBalanceGuard.ObserveStreamingOutput(ctx, len(restored)); topUpErr != nil {
-								logger.LegacyPrintf("service.gateway", "Stream output hold top-up failed, aborting upstream: account=%d error=%v", account.ID, topUpErr)
-								return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, wrapStreamOutputHoldTopUpFailure(topUpErr)
+							observedBytes := lastObservedOutputBytes
+							lastObservedOutputBytes = 0
+							if observedBytes > 0 {
+								if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamBalanceGuardCtx, observedBytes); topUpErr != nil {
+									if data != "" {
+										if firstTokenMs == nil && data != "[DONE]" {
+											ms := int(time.Since(startTime).Milliseconds())
+											firstTokenMs = &ms
+										}
+										if usagePatch != nil {
+											mergeSSEUsagePatch(usage, usagePatch)
+										}
+									}
+									_ = resp.Body.Close()
+									logger.LegacyPrintf("service.gateway", "Stream output hold top-up failed, aborting upstream: account=%d error=%v", account.ID, topUpErr)
+									return &streamingResult{
+										usage:            usage,
+										firstTokenMs:     firstTokenMs,
+										clientDisconnect: clientDisconnected,
+										incompleteStream: !sawTerminalEvent,
+										progress:         progress,
+									}, wrapStreamOutputHoldTopUpFailure(topUpErr)
+								}
 							}
 						}
 					}
@@ -1232,7 +1277,14 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 						}
 						if usagePatch != nil {
 							mergeSSEUsagePatch(usage, usagePatch)
+							if usage.InputTokens > 0 || usage.CacheReadInputTokens > 0 || usage.CacheCreationInputTokens > 0 {
+								MarkStreamInputUsageObserved(ctx, c)
+							}
 						}
+					}
+					if wroteBlock && !clientOutputCommitted {
+						clientOutputCommitted = true
+						TriggerRequestBodyRelease(ctx, c, account)
 					}
 				}
 				if sawTerminalEvent {
@@ -1278,6 +1330,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				continue
 			}
 			flusher.Flush()
+			if !clientOutputCommitted {
+				clientOutputCommitted = true
+				TriggerRequestBodyRelease(ctx, c, account)
+			}
 			lastDataAt = time.Now()
 			resetKeepaliveTimer()
 		}
@@ -1313,6 +1369,10 @@ type sseUsagePatch struct {
 	hasCacheCreation5m       bool
 	cacheCreation1hTokens    int
 	hasCacheCreation1h       bool
+	webSearchRequests        int
+	hasWebSearchRequests     bool
+	// refusal：message_delta.delta.stop_reason == "refusal"。该事件可以不带 usage。
+	refusal bool
 }
 
 func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePatch {
@@ -1356,30 +1416,54 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 				patch.hasCacheCreation1h = true
 			}
 		}
+		if v, exists := mapServerToolWebSearchRequests(usageObj); exists {
+			patch.webSearchRequests = v
+			patch.hasWebSearchRequests = true
+		}
 		return patch
 
 	case "message_delta":
+		patch := &sseUsagePatch{}
+		if delta, ok := event["delta"].(map[string]any); ok {
+			if reason, _ := delta["stop_reason"].(string); reason == claudeStopReasonRefusal {
+				patch.refusal = true
+			}
+		}
 		usageObj, _ := event["usage"].(map[string]any)
 		if len(usageObj) == 0 {
+			if patch.refusal {
+				return patch
+			}
 			return nil
 		}
 
-		patch := &sseUsagePatch{}
+		// An explicit input_tokens=0 is only authoritative when the same event
+		// restates the cache split (Kiro-style final usage, upstream issue
+		// #8407). A bare placeholder zero - what re-serializing relays emit -
+		// must keep the message_start input, otherwise the whole
+		// uncached-input bucket disappears from billing.
+		hasPositiveInputUsage := sseDeltaReportsPositiveInputUsage(usageObj)
 		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok {
-			patch.inputTokens = v
-			patch.hasInputTokens = true
+			if v != 0 || sseDeltaReportsPositiveCacheUsage(usageObj) {
+				patch.inputTokens = v
+				patch.hasInputTokens = true
+			}
 		}
 		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok {
 			patch.outputTokens = v
 			patch.hasOutputTokens = true
 		}
 		if v, ok := parseSSEUsageInt(usageObj["cache_creation_input_tokens"]); ok {
-			patch.cacheCreationInputTokens = v
-			patch.hasCacheCreationInput = true
+			if v != 0 || hasPositiveInputUsage {
+				patch.cacheCreationInputTokens = v
+				patch.hasCacheCreationInput = true
+			}
 		}
 		if v, ok := parseSSEUsageInt(usageObj["cache_read_input_tokens"]); ok {
-			patch.cacheReadInputTokens = v
-			patch.hasCacheReadInput = true
+			if v != 0 || hasPositiveInputUsage {
+				patch.cacheReadInputTokens = v
+				patch.hasCacheReadInput = true
+			}
 		}
 		if cc, ok := usageObj["cache_creation"].(map[string]any); ok {
 			if v, exists := parseSSEUsageInt(cc["ephemeral_5m_input_tokens"]); exists {
@@ -1391,10 +1475,58 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 				patch.hasCacheCreation1h = true
 			}
 		}
+		if v, exists := mapServerToolWebSearchRequests(usageObj); exists {
+			patch.webSearchRequests = v
+			patch.hasWebSearchRequests = true
+		}
 		return patch
 	}
 
 	return nil
+}
+
+// mapServerToolWebSearchRequests 从 map 形式的 usage 对象里读取
+// server_tool_use.web_search_requests（按次计费的内置检索调用数）。
+func mapServerToolWebSearchRequests(usageObj map[string]any) (int, bool) {
+	serverToolUse, ok := usageObj["server_tool_use"].(map[string]any)
+	if !ok || len(serverToolUse) == 0 {
+		return 0, false
+	}
+	v, exists := parseSSEUsageInt(serverToolUse["web_search_requests"])
+	if !exists {
+		return 0, false
+	}
+	if v < 0 {
+		v = 0
+	}
+	return v, true
+}
+
+// sseDeltaReportsPositiveCacheUsage reports whether a message_delta usage
+// object restates the cached portion of the prompt in the same event. The
+// helper mirrors anthropicDeltaCarriesPositiveCacheUsage for the map-based
+// event parser; see the message_delta branch in extractSSEUsagePatch.
+func sseDeltaReportsPositiveInputUsage(usageObj map[string]any) bool {
+	if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok && v > 0 {
+		return true
+	}
+	return sseDeltaReportsPositiveCacheUsage(usageObj)
+}
+
+func sseDeltaReportsPositiveCacheUsage(usageObj map[string]any) bool {
+	for _, key := range []string{"cache_read_input_tokens", "cache_creation_input_tokens", "cached_tokens"} {
+		if v, ok := parseSSEUsageInt(usageObj[key]); ok && v > 0 {
+			return true
+		}
+	}
+	if cc, ok := usageObj["cache_creation"].(map[string]any); ok {
+		for _, key := range []string{"ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"} {
+			if v, ok := parseSSEUsageInt(cc[key]); ok && v > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
@@ -1402,6 +1534,10 @@ func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 		return
 	}
 
+	// 只置位不清除：后续事件不能把已确认的拒答标记清掉（拒答照常计费，标记只决定用量日志的类型）。
+	if patch.refusal {
+		usage.Refusal = true
+	}
 	if patch.hasInputTokens {
 		usage.InputTokens = patch.inputTokens
 	}
@@ -1423,6 +1559,11 @@ func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 	}
 	if patch.hasCacheCreation1h {
 		usage.CacheCreation1hTokens = patch.cacheCreation1hTokens
+	}
+	// 累计值取最大，避免 message_start 的较小值覆盖 message_delta 的最终值，
+	// 也避免重复事件被累加成 N 倍。
+	if patch.hasWebSearchRequests && patch.webSearchRequests > usage.WebSearchRequests {
+		usage.WebSearchRequests = patch.webSearchRequests
 	}
 }
 
@@ -1548,7 +1689,40 @@ func (s *GatewayService) resolveCacheTTLUsageOverrideTarget(ctx context.Context,
 	return "", false
 }
 
-func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string) (*ClaudeUsage, error) {
+type anthropicNonStreamingResult struct {
+	*ClaudeUsage
+	nonBillableUpstreamError bool
+}
+
+// Only inspect the response envelope, never model output or tool arguments.
+// A body counts as an upstream error when it says so itself (type "error"), or
+// when it carries an error object and no message content. A relay that adds an
+// empty or null "error" field to a normal answer must stay billable.
+func anthropicNonStreamingUpstreamError(body []byte) bool {
+	root := gjson.ParseBytes(body)
+	if root.Get("type").String() == "error" {
+		return true
+	}
+	upstreamError := root.Get("error")
+	if !upstreamError.IsObject() || root.Get("content").Exists() {
+		return false
+	}
+	return upstreamError.Get("message").Exists() || upstreamError.Get("type").Exists() || upstreamError.Get("code").Exists()
+}
+
+// anthropicDataOnlyErrorLine reports a bare `data:` line whose JSON root is an
+// error frame. A relay may send its own error that way, with no event name. The
+// conversion loops pair every event line with its data line, so only the stray
+// lines they used to skip reach this check.
+func anthropicDataOnlyErrorLine(line string) bool {
+	payload, ok := extractOpenAISSEDataLine(line)
+	if !ok || !strings.Contains(payload, `"error"`) {
+		return false
+	}
+	return gjson.Get(payload, "type").String() == "error"
+}
+
+func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string) (*anthropicNonStreamingResult, error) {
 	// 更新5h窗口状态
 	s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 
@@ -1575,6 +1749,8 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 		}
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
+	// 违规拒答：只看顶层结构化 stop_reason，不看正文。
+	response.Usage.noteStopReason(gjson.GetBytes(body, "stop_reason").String())
 
 	// 解析嵌套的 cache_creation 对象中的 5m/1h 明细
 	cc5m := gjson.GetBytes(body, "usage.cache_creation.ephemeral_5m_input_tokens")
@@ -1627,8 +1803,9 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 
 	// 写入响应
 	c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBody(resp.StatusCode, body))
+	s.rateLimitService.observeModelTransientSuccess(ctx, c, account, mappedModel, body)
 
-	return &response.Usage, nil
+	return &anthropicNonStreamingResult{ClaudeUsage: &response.Usage, nonBillableUpstreamError: anthropicNonStreamingUpstreamError(body)}, nil
 }
 
 // replaceModelInResponseBody 替换响应体中的model字段

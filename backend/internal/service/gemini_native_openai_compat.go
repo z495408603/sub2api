@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/googleapi"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
@@ -77,9 +78,13 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 		}
 		endpoint = "/v1/responses"
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	SetActualOpenAIUpstreamEndpoint(c, endpoint)
 	fullURL := buildOpenAIEndpointURL(baseURL, endpoint)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(chatBody))
+	attemptCtx, attemptTrace := trackGeminiAttempt(ctx)
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, fullURL, bytes.NewReader(chatBody))
 	if err != nil {
 		return nil, s.writeGoogleError(c, http.StatusBadGateway, err.Error())
 	}
@@ -94,16 +99,35 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 		proxyURL = account.Proxy.URL()
 	}
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	releaseUpstreamRequestPayload(req, resp)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if geminiClientGoneCtx(ctx, c) {
+			clientErr := ctx.Err()
+			if clientErr == nil && c != nil && c.Request != nil {
+				clientErr = c.Request.Context().Err()
+			}
+			if attemptTrace.dispatched() {
+				return geminiClientGoneForwardResult(
+					"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, stream, start,
+				), clientErr
+			}
+			return nil, clientErr
 		}
 		return nil, s.writeGoogleError(c, http.StatusBadGateway, "Failed to contact Gemini upstream")
 	}
 	closeBody := sync.OnceFunc(func() { _ = resp.Body.Close() })
 	defer closeBody()
 	if resp.StatusCode >= 400 {
+		stopErrClosing := context.AfterFunc(ctx, closeBody)
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		stopErrClosing()
+		if geminiClientGoneCtx(ctx, c) {
+			clientErr := ctx.Err()
+			if clientErr == nil && c != nil && c.Request != nil {
+				clientErr = c.Request.Context().Err()
+			}
+			return nil, clientErr
+		}
 		defer GuardUpstreamFinancialError(c, resp.StatusCode, errBody)()
 		return nil, s.writeGoogleError(c, resp.StatusCode, sanitizeUpstreamErrorMessage(extractGeminiBridgeErrorMessage(errBody)))
 	}
@@ -112,14 +136,48 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 		// Close a blocked read on cancellation, including custom upstream transports.
 		stopClosing := context.AfterFunc(ctx, closeBody)
 		defer stopClosing()
-		result, err := s.pipeOpenAIStreamAsGemini(ctx, c, resp.Body, mappedModel, protocol, start)
+		var estimatedInputTokens int
+		var hasEstimatedInputTokens bool
+		var popRelease func()
+		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+			if len(body) > 0 {
+				estimatedInputTokens = estimateRequestInputTokens(body)
+				hasEstimatedInputTokens = true
+			}
+			body = nil
+			chatBody = nil
+		})
+		TriggerRequestBodyRelease(ctx, c, account)
+		result, outputTokens, hasFinalOutput, err := s.pipeOpenAIStreamAsGemini(ctx, c, resp.Body, mappedModel, protocol, start)
+		popRelease()
 		result.RequestID = resp.Header.Get("x-request-id")
 		result.UpstreamHeaders = resp.Header
 		result.Duration = time.Since(start)
+		if result.ClientDisconnect || isBalanceHoldTopUpError(err) {
+			event := "gemini_usage.client_gone_estimated"
+			if !result.ClientDisconnect {
+				event = "gemini_usage.balance_abort_estimated"
+			}
+			applyIncompleteGeminiUsageWithEstimate(event, account, mappedModel, &result.Usage, outputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, hasFinalOutput)
+		}
 		return result, err
 	}
+	stopBufferedClosing := context.AfterFunc(ctx, closeBody)
+	defer stopBufferedClosing()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
-	if err != nil || len(raw) > 8<<20 || !json.Valid(raw) {
+	if err != nil {
+		if geminiClientGoneCtx(ctx, c) {
+			clientErr := ctx.Err()
+			if clientErr == nil && c != nil && c.Request != nil {
+				clientErr = c.Request.Context().Err()
+			}
+			return geminiClientGoneForwardResult(
+				"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, false, start,
+			), clientErr
+		}
+		return nil, s.writeGoogleError(c, http.StatusBadGateway, "Invalid Gemini upstream response")
+	}
+	if len(raw) > 8<<20 || !json.Valid(raw) {
 		return nil, s.writeGoogleError(c, http.StatusBadGateway, "Invalid Gemini upstream response")
 	}
 	usage, _ := extractOpenAIUsageFromJSONBytes(raw)
@@ -128,15 +186,20 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 		Model: mappedModel, UpstreamModel: mappedModel, Usage: geminiBridgeClaudeUsage(usage),
 		Duration: time.Since(start),
 	}
-	if status := geminiBridgeFailureStatus(raw, ""); status != 0 {
+	if status, explicitError := geminiBridgeFailureStatus(raw, "", gjson.ParseBytes(raw), false); status != 0 {
 		defer GuardUpstreamFinancialError(c, status, raw)()
-		result.NonBillableUpstreamError = geminiBridgeNonBillableFailure(status, raw) && !geminiBridgeHasOutput(raw, result.Usage)
+		result.NonBillableUpstreamError = explicitError && geminiBridgeNonBillableFailure(raw)
 		return result, s.writeGoogleError(c, status, sanitizeUpstreamErrorMessage(extractGeminiBridgeErrorMessage(raw)))
 	}
 	usageMetadata := geminiBridgeUsageMetadata(usage, geminiBridgeUsageObject(raw))
 	if protocol == APIProtocolResponses {
 		var response apicompat.ResponsesResponse
-		if err := json.Unmarshal(raw, &response); err != nil || (response.Status != "completed" && response.Status != "incomplete") {
+		responseBody := raw
+		if root := gjson.ParseBytes(raw); root.Get("error").Type == gjson.String && geminiBridgeJSONHasAnswer(root) {
+			// Relay notes are not Responses errors and may have a different JSON type.
+			responseBody, _ = sjson.DeleteBytes(raw, "error")
+		}
+		if err := json.Unmarshal(responseBody, &response); err != nil || (response.Status != "completed" && response.Status != "incomplete") {
 			return nil, s.writeGoogleError(c, http.StatusBadGateway, "Invalid Gemini upstream response")
 		}
 		raw, err = json.Marshal(apicompat.ResponsesToChatCompletions(&response, mappedModel))
@@ -215,6 +278,8 @@ func geminiNativeRequestToChatCompletions(model string, body []byte, stream bool
 	}
 	if maxTok := gjson.GetBytes(body, "generationConfig.maxOutputTokens"); maxTok.Exists() {
 		out["max_tokens"] = maxTok.Value()
+	} else if maxTok := gjson.GetBytes(body, "generation_config.max_output_tokens"); maxTok.Exists() {
+		out["max_tokens"] = maxTok.Value()
 	}
 	return json.Marshal(out)
 }
@@ -286,8 +351,10 @@ func geminiBridgePayload(text, model, finish string, metadata map[string]any) []
 	return data
 }
 
-func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(ctx context.Context, c *gin.Context, body io.Reader, model, protocol string, start time.Time) (*ForwardResult, error) {
+func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(ctx context.Context, c *gin.Context, body io.Reader, model, protocol string, start time.Time) (*ForwardResult, int, bool, error) {
 	result := &ForwardResult{Model: model, UpstreamModel: model, Stream: true}
+	var meter geminiOutputMeter
+	hasFinalOutput := false
 	streamBalanceGuard, _ := BalancePreauthorizationGuardFromContext(ctx)
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
@@ -301,10 +368,10 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(ctx context.Conte
 	var streamErr error
 	streamStatus := http.StatusBadGateway
 	financialFailure := false
+	policyFailure := false
 	streamMessage := "Gemini upstream stream did not complete"
 	finish := ""
 	terminal := false
-	sawOutput := false
 	write := func(data []byte) error {
 		if result.ClientDisconnect {
 			return io.ErrClosedPipe
@@ -340,27 +407,29 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(ctx context.Conte
 		if usage, ok := openAIUsageFromGJSON(geminiBridgeUsageObject(parsed.data)); ok {
 			result.Usage = geminiBridgeClaudeUsage(usage)
 			metadata = geminiBridgeUsageMetadata(usage, geminiBridgeUsageObject(parsed.data))
-		}
-		sawOutput = sawOutput || geminiBridgeHasOutput(parsed.data, result.Usage) || openAIStreamFrameStartsVisibleOutput(parsed)
-		if sawOutput {
-			result.NonBillableUpstreamError = false
-		}
-		if status := geminiBridgeFailureStatus(parsed.data, parsed.eventType); status != 0 {
-			if !sawOutput && geminiBridgeNonBillableFailure(status, parsed.data) {
-				result.NonBillableUpstreamError = true
+			if protocol == APIProtocolChatCompletions && finish != "" && result.Usage.OutputTokens > 0 {
+				hasFinalOutput = true
 			}
+		}
+		failureEventType := parsed.eventType
+		if frame.EventType == "error" || frame.EventType == "response.failed" {
+			// A payload type must not hide an explicit SSE error event.
+			failureEventType = frame.EventType
+		}
+		if status, explicitError := geminiBridgeFailureStatus(parsed.data, failureEventType, parsed.root, true); status != 0 {
+			policyFailure = policyFailure || !geminiBridgeNonBillableFailure(parsed.data)
+			result.NonBillableUpstreamError = !policyFailure && (result.NonBillableUpstreamError || explicitError)
 			streamStatus = status
 			financialFailure = financialFailure || IsUpstreamFinancialError(status, parsed.data)
-			streamErr = fmt.Errorf("gemini upstream stream failed: %s", parsed.eventType)
-			// A Responses error prelude can be followed by a terminal usage snapshot.
-			terminal = protocol != APIProtocolResponses || (parsed.eventType != "error" && parsed.eventType != "")
+			streamErr = fmt.Errorf("gemini upstream stream failed: %s", failureEventType)
+			// Error preludes in either protocol may be followed by a successful finish.
+			// Keep the pending failure until that finish or EOF; never turn [DONE] alone into success.
+			terminal = failureEventType != "error" && failureEventType != ""
 			return
 		}
-		if streamErr != nil {
-			terminal = isOpenAICompatResponsesTerminalEvent(parsed.eventType)
-			return
-		}
+		// A pending provider prelude must not discard later answer deltas.
 		var chunks []apicompat.ChatCompletionsChunk
+		successfulChatFinish := false
 		if protocol == APIProtocolResponses {
 			var event apicompat.ResponsesStreamEvent
 			if err := json.Unmarshal(parsed.data, &event); err != nil {
@@ -371,6 +440,9 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(ctx context.Conte
 			event.Type = parsed.eventType
 			chunks = apicompat.ResponsesEventToChatChunks(&event, state)
 			terminal = isOpenAICompatResponsesTerminalEvent(event.Type)
+			if terminal && result.Usage.OutputTokens > 0 {
+				hasFinalOutput = true
+			}
 		} else {
 			var chunk apicompat.ChatCompletionsChunk
 			if err := json.Unmarshal(parsed.data, &chunk); err != nil {
@@ -380,10 +452,55 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(ctx context.Conte
 			}
 			chunks = []apicompat.ChatCompletionsChunk{chunk}
 		}
+		abortTopUp := func(topUpErr error) {
+			result.NonBillableUpstreamError = false
+			financialFailure = false
+			streamErr = wrapStreamOutputHoldTopUpFailure(topUpErr)
+			streamStatus = http.StatusServiceUnavailable
+			if errors.Is(topUpErr, ErrBalanceWithholdingFailed) {
+				streamStatus = http.StatusTooManyRequests
+			}
+			streamMessage = "Streaming output balance reservation failed"
+			terminal = true
+		}
 		for _, chunk := range chunks {
 			for _, choice := range chunk.Choices {
 				if choice.Index != 0 {
 					continue
+				}
+				var reasoningText string
+				switch {
+				case choice.Delta.ReasoningContent != nil && *choice.Delta.ReasoningContent != "":
+					reasoningText = *choice.Delta.ReasoningContent
+				case choice.Delta.Reasoning != nil && *choice.Delta.Reasoning != "":
+					reasoningText = *choice.Delta.Reasoning
+				}
+				if reasoningText != "" {
+					if topUpErr := streamBalanceGuard.ObserveStreamingOutput(ctx, len(reasoningText)); topUpErr != nil {
+						abortTopUp(topUpErr)
+						return
+					}
+					meter.addText(reasoningText)
+				}
+				if len(choice.Delta.ToolCalls) > 0 {
+					toolBytes := 0
+					for _, tc := range choice.Delta.ToolCalls {
+						toolBytes += len(tc.Function.Name) + len(tc.Function.Arguments)
+					}
+					if toolBytes > 0 {
+						if topUpErr := streamBalanceGuard.ObserveStreamingOutput(ctx, toolBytes); topUpErr != nil {
+							abortTopUp(topUpErr)
+							return
+						}
+						for _, tc := range choice.Delta.ToolCalls {
+							if tc.Function.Name != "" {
+								meter.addText(tc.Function.Name)
+							}
+							if tc.Function.Arguments != "" {
+								meter.addText(tc.Function.Arguments)
+							}
+						}
+					}
 				}
 				if choice.Delta.Content != nil && *choice.Delta.Content != "" {
 					if err := ctx.Err(); err != nil {
@@ -393,15 +510,10 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(ctx context.Conte
 						return
 					}
 					if topUpErr := streamBalanceGuard.ObserveStreamingOutput(ctx, len(*choice.Delta.Content)); topUpErr != nil {
-						streamErr = wrapStreamOutputHoldTopUpFailure(topUpErr)
-						streamStatus = http.StatusServiceUnavailable
-						if errors.Is(topUpErr, ErrBalanceWithholdingFailed) {
-							streamStatus = http.StatusForbidden
-						}
-						streamMessage = "Streaming output balance reservation failed"
-						terminal = true
+						abortTopUp(topUpErr)
 						return
 					}
+					meter.addText(*choice.Delta.Content)
 					if result.FirstTokenMs == nil {
 						ms := int(time.Since(start).Milliseconds())
 						result.FirstTokenMs = &ms
@@ -412,10 +524,22 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(ctx context.Conte
 						return
 					}
 				}
-				if choice.FinishReason != nil {
+				if choice.FinishReason != nil && *choice.FinishReason != "" {
 					finish = geminiBridgeFinishReason(*choice.FinishReason)
+					successfulChatFinish = true
+					if result.Usage.OutputTokens > 0 {
+						hasFinalOutput = true
+					}
 				}
 			}
+		}
+		if streamErr != nil && (parsed.eventType == "response.completed" || parsed.eventType == "response.done" ||
+			(protocol == APIProtocolChatCompletions && successfulChatFinish)) {
+			// A successful terminal supersedes a preceding provider error.
+			streamErr = nil
+			financialFailure = false
+			policyFailure = false
+			result.NonBillableUpstreamError = false
 		}
 	}
 	for !terminal && !result.ClientDisconnect && ctx.Err() == nil && scanner.Scan() {
@@ -438,15 +562,17 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(ctx context.Conte
 	if streamErr != nil {
 		if financialFailure {
 			WriteUpstreamFinancialError(c, http.StatusPaymentRequired, nil)
-			return result, streamErr
+			return result, meter.tokens(), hasFinalOutput, streamErr
 		}
-		payload, _ := json.Marshal(map[string]any{"error": map[string]any{
-			"code": streamStatus, "status": googleapi.HTTPStatusToGoogleStatus(streamStatus), "message": streamMessage,
-		}, "usageMetadata": metadata})
-		_ = write(payload)
-		return result, streamErr
+		if !result.ClientDisconnect {
+			payload, _ := json.Marshal(map[string]any{"error": map[string]any{
+				"code": streamStatus, "status": googleapi.HTTPStatusToGoogleStatus(streamStatus), "message": streamMessage,
+			}, "usageMetadata": metadata})
+			_ = write(payload)
+		}
+		return result, meter.tokens(), hasFinalOutput, streamErr
 	}
-	return result, write(geminiBridgePayload("", model, finish, metadata))
+	return result, meter.tokens(), hasFinalOutput, write(geminiBridgePayload("", model, finish, metadata))
 }
 
 func extractGeminiBridgeErrorMessage(raw []byte) string {
@@ -458,52 +584,63 @@ func extractGeminiBridgeErrorMessage(raw []byte) string {
 	return "Gemini upstream request failed"
 }
 
-func geminiBridgeFailureStatus(raw []byte, eventType string) int {
-	status := gjson.GetBytes(raw, "response.status").String()
+func geminiBridgeFailureStatus(raw []byte, eventType string, root gjson.Result, stream bool) (int, bool) {
+	status := root.Get("response.status").String()
 	if status == "" {
-		status = gjson.GetBytes(raw, "status").String()
+		status = root.Get("status").String()
 	}
-	if eventType == "error" || eventType == "response.failed" || eventType == "response.cancelled" || eventType == "response.canceled" ||
-		status == "failed" || status == "cancelled" || status == "canceled" || gjson.GetBytes(raw, "error").IsObject() || gjson.GetBytes(raw, "response.error").IsObject() {
+	explicitError := eventType == "error" || eventType == "response.failed" ||
+		root.Get("type").String() == "error" || root.Get("type").String() == "response.failed" ||
+		root.Get("status").String() == "failed" || root.Get("response.status").String() == "failed"
+	for _, choice := range root.Get("choices").Array() {
+		if choice.Get("finish_reason").String() == "error" {
+			explicitError = true
+		}
+	}
+	// Only buffered answers may carry harmless relay notes; explicit failures always win.
+	if !explicitError && (stream || !geminiBridgeJSONHasAnswer(root)) {
+		explicitError = openAIErrorValuePresent(root.Get("error")) || openAIErrorValuePresent(root.Get("response.error"))
+	}
+	if explicitError || eventType == "response.cancelled" || eventType == "response.canceled" || status == "cancelled" || status == "canceled" {
 		code := firstNonEmpty(openAIStreamFailedEventErrorCode(raw), gjson.GetBytes(raw, "code").String())
 		if strings.EqualFold(code, "input_too_small") || isOpenAINonBillableRequestError("", raw) {
-			return http.StatusBadRequest
+			return http.StatusBadRequest, explicitError
 		}
 		if isOpenAIDeterministicClientErrorMessage("", raw) {
-			return openAIDeterministicClientHTTPStatus("", raw)
+			return openAIDeterministicClientHTTPStatus("", raw), explicitError
 		}
-		return openAIStreamFailedEventSemanticStatus(raw, extractGeminiBridgeErrorMessage(raw))
+		return openAIStreamFailedEventSemanticStatus(raw, extractGeminiBridgeErrorMessage(raw)), explicitError
 	}
-	return 0
+	return 0, false
 }
 
-func geminiBridgeNonBillableFailure(status int, raw []byte) bool {
-	if status != http.StatusBadRequest {
-		return false
+func geminiBridgeJSONHasAnswer(root gjson.Result) bool {
+	for _, choice := range root.Get("choices").Array() {
+		message := choice.Get("message")
+		for _, field := range []string{"content", "reasoning_content", "reasoning"} {
+			value := message.Get(field)
+			if value.Type == gjson.String && strings.TrimSpace(value.String()) != "" {
+				return true
+			}
+		}
+		for _, part := range message.Get("content").Array() {
+			if strings.TrimSpace(part.Get("text").String()) != "" {
+				return true
+			}
+		}
+		if strings.TrimSpace(message.Get("function_call.name").String()) != "" {
+			return true
+		}
+		for _, tool := range message.Get("tool_calls").Array() {
+			if strings.TrimSpace(tool.Get("function.name").String()) != "" {
+				return true
+			}
+		}
 	}
+	return root.Get("status").String() == "completed" && len(root.Get("output").Array()) > 0
+}
+
+func geminiBridgeNonBillableFailure(raw []byte) bool {
 	policy, _, _ := detectOpenAICyberPolicy(raw)
 	return !policy
-}
-
-func geminiBridgeHasOutput(raw []byte, usage ClaudeUsage) bool {
-	if usage.OutputTokens > 0 || usage.ImageOutputTokens > 0 {
-		return true
-	}
-	root := gjson.ParseBytes(raw)
-	for _, path := range []string{"output", "response.output"} {
-		for _, item := range root.Get(path).Array() {
-			if openAIStreamItemHasVisibleOutput(item) {
-				return true
-			}
-		}
-	}
-	for _, choice := range root.Get("choices").Array() {
-		for _, path := range []string{"message", "delta"} {
-			message := choice.Get(path)
-			if message.Get("content").String() != "" || message.Get("reasoning_content").String() != "" || len(message.Get("tool_calls").Array()) > 0 {
-				return true
-			}
-		}
-	}
-	return false
 }

@@ -6,13 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -88,14 +90,16 @@ func shouldPreserveOpenAIResponsesNoneReasoningEffort(account *Account) bool {
 // Codex 0.149.0 needs a single advertised effort to directly select a visible
 // non-reasoning model. Treat that catalog-only "none" value as omission for
 // compatible upstreams, while preserving official OpenAI request semantics.
-func filterOpenAIResponsesNoneReasoningEffortForAccount(account *Account, body []byte) ([]byte, error) {
+func filterOpenAIResponsesNoneReasoningEffortForAccount(c *gin.Context, account *Account, body []byte) ([]byte, error) {
 	if len(body) == 0 || shouldPreserveOpenAIResponsesNoneReasoningEffort(account) {
 		return body, nil
 	}
 
+	// RequestBodyTop is asked again after each delete: the rewritten body is a new
+	// slice and gets its own index, so a lookup never sees the pre-delete bytes.
 	out := body
 	for _, path := range []string{"reasoning.effort", "reasoning_effort"} {
-		effort := gjson.GetBytes(out, path)
+		effort := RequestBodyTop(c, out).Get(path)
 		if effort.Type != gjson.String || !strings.EqualFold(strings.TrimSpace(effort.String()), "none") {
 			continue
 		}
@@ -105,7 +109,7 @@ func filterOpenAIResponsesNoneReasoningEffortForAccount(account *Account, body [
 		}
 		out = next
 	}
-	if reasoning := gjson.GetBytes(out, "reasoning"); reasoning.IsObject() && len(reasoning.Map()) == 0 {
+	if reasoning := RequestBodyTop(c, out).Get("reasoning"); reasoning.IsObject() && len(reasoning.Map()) == 0 {
 		next, err := sjson.DeleteBytes(out, "reasoning")
 		if err != nil {
 			return body, fmt.Errorf("strip empty reasoning object: %w", err)
@@ -138,7 +142,253 @@ func deleteOpenAIResponsesNoneReasoningEffortFromObject(account *Account, body m
 // 强制 store=false 并清除 previous_response_id（DeepSeek / Kimi 官方
 // Responses 均不支持服务端状态存储，携带这些字段会被拒绝）。
 // 非原生 Responses 协议账号原样返回。
+// stripUnsupportedDeepSeekResponseFormat removes a response_format DeepSeek
+// refuses outright. Upstream answers json_schema with
+// "This response_format type is unavailable now"; sending it costs the user a
+// retry for a feature the model simply does not have.
+func stripUnsupportedDeepSeekResponseFormat(body []byte) []byte {
+	if gjson.GetBytes(body, "response_format.type").String() != "json_schema" {
+		return body
+	}
+	if stripped, err := sjson.DeleteBytes(body, "response_format"); err == nil {
+		return stripped
+	}
+	return body
+}
+
+// responsesCallPairsIntact reports whether every tool call still has its output.
+// DeepSeek rejects the whole turn with "No tool output found for tool call X"
+// when a rewrite drops one, so a rewrite that breaks the pairing is not applied.
+func responsesCallPairsIntact(input any) bool {
+	items, ok := input.([]any)
+	if !ok {
+		return true
+	}
+	calls := make(map[string]struct{})
+	outputs := make(map[string]struct{})
+	for _, raw := range items {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		typ, _ := item["type"].(string)
+		callID, _ := item["call_id"].(string)
+		switch typ {
+		case "function_call", "custom_tool_call", "local_shell_call":
+			if callID != "" {
+				calls[callID] = struct{}{}
+			}
+		case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
+			if callID != "" {
+				outputs[callID] = struct{}{}
+			}
+		}
+	}
+	for id := range calls {
+		if _, ok := outputs[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// stripDeepSeekReasoningSummarySwitches drops reasoning.summary and
+// reasoning.generate_summary, then a reasoning object left empty, with the result
+// of three sjson deletes but far less copying: a delete whose nested key is
+// missing still copies everything in front of the reasoning key (usually the
+// whole input) before sjson finds out, and every delete that does apply copies
+// the whole body again. Here the two keys come out of the small reasoning object
+// and the body is rebuilt once, around it.
+func stripDeepSeekReasoningSummarySwitches(body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	s := jsonView(body)
+	objStart := jsonSkipSpace(s, 0)
+	if objStart >= len(s) || s[objStart] != '{' {
+		return body
+	}
+	i := objStart + 1
+	prevValEnd := 0
+	for {
+		i = jsonSkipSpace(s, i)
+		if i >= len(s) {
+			return legacyStripDeepSeekReasoningSummarySwitches(body)
+		}
+		if s[i] == '}' {
+			return body
+		}
+		if s[i] == ',' {
+			i++
+			continue
+		}
+		if s[i] != '"' {
+			return legacyStripDeepSeekReasoningSummarySwitches(body)
+		}
+		kEnd, kEsc, kOK := jsonSkipString(s, i)
+		if !kOK || kEsc {
+			return legacyStripDeepSeekReasoningSummarySwitches(body)
+		}
+		kStart := i
+		key := s[kStart+1 : kEnd-1]
+		i = jsonSkipSpace(s, kEnd)
+		if i >= len(s) || s[i] != ':' {
+			return legacyStripDeepSeekReasoningSummarySwitches(body)
+		}
+		vStart := jsonSkipSpace(s, i+1)
+		if vStart >= len(s) {
+			return legacyStripDeepSeekReasoningSummarySwitches(body)
+		}
+		switch s[vStart] {
+		case '"', '{', '[', 't', 'f', 'n', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		default:
+			return legacyStripDeepSeekReasoningSummarySwitches(body)
+		}
+		vEnd, vOK := jsonSkipValue(s, vStart)
+		if !vOK {
+			return legacyStripDeepSeekReasoningSummarySwitches(body)
+		}
+		if key != "reasoning" {
+			prevValEnd = vEnd
+			i = vEnd
+			continue
+		}
+
+		// Found first top-level "reasoning" member.
+		if s[vStart] != '{' {
+			return body
+		}
+		var rMembersBuf [8]jsonObjMember
+		rMembers := rMembersBuf[:0]
+		var dropBuf [2]int
+		drops := dropBuf[:0]
+		summaryCount := 0
+		genSummaryCount := 0
+		ri := vStart + 1
+		for {
+			ri = jsonSkipSpace(s, ri)
+			if ri >= vEnd {
+				return legacyStripDeepSeekReasoningSummarySwitches(body)
+			}
+			if s[ri] == '}' {
+				break
+			}
+			if s[ri] == ',' {
+				ri++
+				continue
+			}
+			if s[ri] != '"' {
+				return legacyStripDeepSeekReasoningSummarySwitches(body)
+			}
+			rkEnd, rkEsc, rkOK := jsonSkipString(s, ri)
+			if !rkOK || rkEsc {
+				return legacyStripDeepSeekReasoningSummarySwitches(body)
+			}
+			rk := s[ri+1 : rkEnd-1]
+			col := jsonSkipSpace(s, rkEnd)
+			if col >= vEnd || s[col] != ':' {
+				return legacyStripDeepSeekReasoningSummarySwitches(body)
+			}
+			rvStart := jsonSkipSpace(s, col+1)
+			rvEnd, rvOK := jsonSkipValue(s, rvStart)
+			if !rvOK || rvEnd > vEnd {
+				return legacyStripDeepSeekReasoningSummarySwitches(body)
+			}
+			idx := len(rMembers)
+			rMembers = append(rMembers, jsonObjMember{start: ri, end: rvEnd})
+			switch rk {
+			case "summary":
+				summaryCount++
+				if summaryCount > 1 {
+					return legacyStripDeepSeekReasoningSummarySwitches(body)
+				}
+				drops = append(drops, idx)
+			case "generate_summary":
+				genSummaryCount++
+				if genSummaryCount > 1 {
+					return legacyStripDeepSeekReasoningSummarySwitches(body)
+				}
+				drops = append(drops, idx)
+			}
+			ri = rvEnd
+		}
+
+		if len(rMembers) > 0 && len(drops) == 0 {
+			return body
+		}
+		if len(drops) == len(rMembers) {
+			next := jsonSkipSpace(s, vEnd)
+			tightBefore := (prevValEnd == 0 && kStart == objStart+1) || (prevValEnd > 0 && body[kStart-1] == ',')
+			if tightBefore && next < len(s) && s[next] == ',' && next == vEnd && next+1 < len(s) && jsonSkipSpace(s, next+1) == next+1 {
+				out, err := applyJSONEdits(body, []jsonEdit{{start: kStart, end: next + 1}})
+				if err == nil {
+					return out
+				}
+			} else if next < len(s) && s[next] == '}' && next == vEnd {
+				if prevValEnd > 0 && body[prevValEnd] == ',' && kStart == prevValEnd+1 {
+					out, err := applyJSONEdits(body, []jsonEdit{{start: prevValEnd, end: vEnd}})
+					if err == nil {
+						return out
+					}
+				} else if prevValEnd == 0 && kStart == objStart+1 {
+					out, err := applyJSONEdits(body, []jsonEdit{{start: kStart, end: vEnd}})
+					if err == nil {
+						return out
+					}
+				}
+			}
+			if nextOut, err := sjson.DeleteBytes(body, "reasoning"); err == nil {
+				return nextOut
+			}
+			return body
+		}
+
+		if jsonObjMembersTight(body, vStart, rMembers) {
+			var editBuf [2]jsonEdit
+			edits := appendJSONMemberDrops(editBuf[:0], rMembers, drops...)
+			if out, err := applyJSONEdits(body, edits); err == nil {
+				return out
+			}
+		}
+		return legacyStripDeepSeekReasoningSummarySwitches(body)
+	}
+}
+
+func legacyStripDeepSeekReasoningSummarySwitches(body []byte) []byte {
+	reasoning := gjson.GetBytes(body, "reasoning")
+	if reasoning.IsObject() {
+		nested := []byte(reasoning.Raw)
+		stripped := false
+		for _, key := range []string{"summary", "generate_summary"} {
+			if !gjson.GetBytes(nested, key).Exists() {
+				continue
+			}
+			if next, err := sjson.DeleteBytes(nested, key); err == nil {
+				nested, stripped = next, true
+			}
+		}
+		if stripped {
+			// The splice sjson performs for a nested path.
+			out := make([]byte, 0, len(body)-len(reasoning.Raw)+len(nested))
+			out = append(out, body[:reasoning.Index]...)
+			out = append(out, nested...)
+			out = append(out, body[reasoning.Index+len(reasoning.Raw):]...)
+			body = out
+			reasoning = gjson.ParseBytes(nested)
+		}
+	}
+	if reasoning.IsObject() && len(reasoning.Map()) == 0 {
+		if next, err := sjson.DeleteBytes(body, "reasoning"); err == nil {
+			body = next
+		}
+	}
+	return body
+}
+
 func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte {
+	if account != nil && account.Platform == PlatformDeepseek {
+		body = stripUnsupportedDeepSeekResponseFormat(body)
+	}
 	// Native DeepSeek accepts these fields itself (including reasoning.summary).
 	// Do not apply assumptions learned from older third-party Chat relays to a
 	// native Responses request: retain state intent, opaque ids and tool media.
@@ -147,7 +397,12 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte
 	}
 	native := account != nil && account.UsesNativeCNResponses()
 	dedupe := deepSeekDuplicateCallIDRewrite(account, body)
-	if !native && !dedupe {
+	// The reasoning repair below is not part of "duplicate call id" cleanup, so
+	// it must survive this early return: a relay body with unique call ids used
+	// to skip normalisation entirely, which is why tool-heavy DeepSeek requests
+	// kept failing after the placeholder work landed.
+	repairReasoning := servedByDeepSeekBody(account, body)
+	if !native && !dedupe && !repairReasoning {
 		return body
 	}
 	normalized := body
@@ -170,20 +425,17 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte
 	// input 里既有的 summary 历史原样保留。reasoning 里若无其它内容则整个
 	// 对象一起去掉，避免空对象再触发别的校验。
 	if dedupe {
-		strippedSwitches := false
-		for _, path := range []string{"reasoning.summary", "reasoning.generate_summary"} {
-			if stripped, err := sjson.DeleteBytes(normalized, path); err == nil {
-				normalized = stripped
-				strippedSwitches = true
-			}
-		}
-		if strippedSwitches {
-			if reasoning := gjson.GetBytes(normalized, "reasoning"); reasoning.IsObject() && len(reasoning.Map()) == 0 {
-				if next, err := sjson.DeleteBytes(normalized, "reasoning"); err == nil {
-					normalized = next
-				}
-			}
-		}
+		normalized = stripDeepSeekReasoningSummarySwitches(normalized)
+	}
+
+	// The passes below decode the whole body into maps; when the raw text proves
+	// they would all leave it alone, skip the decode (and the garbage it makes).
+	if !native && !responsesBodyMayRewrite(normalized, responsesRewriteScope{
+		dedupe:          dedupe,
+		reasoning:       true,
+		deepSeekAccount: account != nil && account.Platform == PlatformDeepseek,
+	}) {
+		return normalized
 	}
 
 	var requestBody map[string]any
@@ -200,12 +452,33 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte
 		}
 		if dedupe {
 			if deduped, did := apicompat.DedupeResponsesCallIDs(input); did {
-				input = deduped
-				changed = true
+				// Only refuse the rewrite when it is what broke the pairing: an
+				// input that already carried a call without its output is left to
+				// upstream validation, exactly as before this guard existed.
+				if !responsesCallPairsIntact(input) || responsesCallPairsIntact(deduped) {
+					input = deduped
+					changed = true
+				}
 			}
 		}
 		if changed {
 			requestBody["input"] = input
+		}
+	}
+	// Runs after the call-id rewrite so the dedupe keeps seeing the shape the
+	// client sent; the placeholder only pads what is finally forwarded.
+	// Which upstream enforces the rule is decided by the model, not by the
+	// account's platform: DeepSeek is very often reached through an openai-type
+	// relay, and gating on PlatformDeepseek left exactly those accounts failing.
+	if input, exists := requestBody["input"]; exists && servedByDeepSeek(account, requestBody) {
+		if fixed, did := apicompat.NormalizeResponsesReasoningForDeepSeek(input); did {
+			input = fixed
+			requestBody["input"] = input
+			changed = true
+		}
+		if injected, did := apicompat.InjectResponsesReasoningPlaceholders(input); did {
+			requestBody["input"] = injected
+			changed = true
 		}
 	}
 	if dedupe {
@@ -230,18 +503,13 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte
 // that just arrived. Outbound normalize still does this again for the account
 // that is actually selected.
 func RewriteInboundDeepSeekCallIDs(groupPlatform, model string, body []byte) []byte {
-	if len(body) == 0 {
+	if !shouldRewriteInboundDeepSeekCallIDs(groupPlatform, model, body) {
 		return body
 	}
-	// Native DeepSeek validates call ids itself. Keep both valid opaque ids
-	// and invalid duplicate calls intact; never drop/graft client history.
-	if deepSeekCallIDScope(groupPlatform, model) {
-		return body
-	}
-	// Scope by platform/model, but also clean any body that actually carries
-	// tool calls: routing can still land on a DeepSeek-backed upstream even when
-	// the group platform and the requested model alias say nothing about it.
-	if !deepSeekCallIDScope(groupPlatform, model) && !bodyHasToolCallIDs(body) {
+	// Tool-heavy bodies nearly always pass the check above, and almost none of
+	// them repeat an id: prove that on the raw text instead of decoding the whole
+	// body into maps first.
+	if !responsesBodyMayRewrite(body, responsesRewriteScope{dedupe: true}) {
 		return body
 	}
 	var requestBody map[string]any
@@ -271,6 +539,31 @@ func RewriteInboundDeepSeekCallIDs(groupPlatform, model string, body []byte) []b
 	return rebuilt
 }
 
+func shouldRewriteInboundDeepSeekCallIDs(groupPlatform, model string, body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	trimmedModel := strings.TrimSpace(model)
+	bodyModel := strings.TrimSpace(gjson.Get(jsonView(body), "model").String())
+	// Native DeepSeek validates call ids itself. Keep both valid opaque ids
+	// and invalid duplicate calls intact; never drop/graft client history.
+	if deepSeekCallIDScope(groupPlatform, trimmedModel) || deepSeekCallIDScope("", bodyModel) {
+		return false
+	}
+	// Explicit non-DeepSeek platforms (kimi, zhipu, minimax, grok, anthropic,
+	// gemini, etc.) and explicit non-DeepSeek models (kimi-*, gpt-*, claude-*,
+	// etc.) must never run DeepSeek call-id deduplication, which deletes valid
+	// multi-turn tool history that reuses an id across turns.
+	if !isNeutralDeepSeekAliasPlatform(groupPlatform) ||
+		isExplicitNonDeepSeekModel(trimmedModel) ||
+		isExplicitNonDeepSeekModel(bodyModel) {
+		return false
+	}
+	// Neutral platform + neutral model alias can still route to a DeepSeek-backed
+	// relay; keep body-shape deduping scoped strictly to those neutral requests.
+	return bodyHasToolCallIDs(body)
+}
+
 func deepSeekCallIDScope(platform, model string) bool {
 	if strings.EqualFold(strings.TrimSpace(platform), PlatformDeepseek) {
 		return true
@@ -278,27 +571,162 @@ func deepSeekCallIDScope(platform, model string) bool {
 	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "deepseek")
 }
 
-// deepSeekDuplicateCallIDRewrite reports that this body is going to DeepSeek.
-// Platform, mapped model, or a deepseek base URL all count. A client alias that
-// does not start with "deepseek" still has to be cleaned before that upstream.
+// isNeutralDeepSeekAliasPlatform reports whether platform can host an opaque
+// alias that might route to a third-party DeepSeek relay (empty, openai, or
+// composite). Dedicated non-DeepSeek platforms (kimi, zhipu, minimax, grok,
+// anthropic, gemini, etc.) are excluded.
+func isNeutralDeepSeekAliasPlatform(platform string) bool {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "", PlatformOpenAI, PlatformComposite:
+		return true
+	default:
+		return false
+	}
+}
+
+// isExplicitNonDeepSeekModel reports whether model clearly identifies a
+// non-DeepSeek model family (e.g. kimi-k3.1-pro, k2.5, gpt-5, claude-*, glm-*,
+// grok-*, gemini-*, minimax-*, qwen*). Opaque aliases like "some-alias" return false.
+func isExplicitNonDeepSeekModel(model string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	if normalized == "" || strings.Contains(normalized, "deepseek") {
+		return false
+	}
+	if p, ok := DetectModelPlatform(normalized); ok {
+		return p != PlatformDeepseek
+	}
+	if slash := strings.LastIndexByte(normalized, '/'); slash >= 0 {
+		normalized = strings.TrimSpace(normalized[slash+1:])
+		if p, ok := DetectModelPlatform(normalized); ok {
+			return p != PlatformDeepseek
+		}
+	}
+	return normalized == "kimi" || strings.HasPrefix(normalized, "kimi_") ||
+		normalized == "k2" || strings.HasPrefix(normalized, "k2-") || strings.HasPrefix(normalized, "k2.") ||
+		strings.HasPrefix(normalized, "k2_") || strings.HasPrefix(normalized, "k2p") ||
+		strings.HasPrefix(normalized, "k3-") || strings.HasPrefix(normalized, "k3.") ||
+		strings.HasPrefix(normalized, "k3_") || strings.HasPrefix(normalized, "k3p") ||
+		strings.HasPrefix(normalized, "qwen")
+}
+
+// deepSeekDuplicateCallIDRewrite reports whether this outbound request targets
+// a non-native DeepSeek upstream that needs duplicate call_id cleanup and
+// reasoning.summary switch stripping.
+//
+// Explicit non-DeepSeek platforms (kimi, zhipu, minimax, grok, etc.) and
+// explicit non-DeepSeek models (kimi-*, gpt-*, claude-*, etc.) are excluded
+// even when served through a relay whose URL happens to contain "deepseek" or
+// when the body carries tool calls.
 func deepSeekDuplicateCallIDRewrite(account *Account, body []byte) bool {
-	model := gjson.GetBytes(body, "model").String()
+	model := strings.TrimSpace(gjson.Get(jsonView(body), "model").String())
+	return deepSeekDuplicateCallIDRewriteForModel(account, model)
+}
+
+func deepSeekDuplicateCallIDRewriteForResolvedModel(account *Account, resolvedModel string) bool {
+	resolvedModel = strings.TrimSpace(resolvedModel)
+	if account == nil {
+		return deepSeekCallIDScope("", resolvedModel)
+	}
+	if strings.EqualFold(strings.TrimSpace(account.Platform), PlatformDeepseek) {
+		return true
+	}
+	if deepSeekCallIDScope("", resolvedModel) {
+		return true
+	}
+	if !isNeutralDeepSeekAliasPlatform(account.Platform) {
+		return false
+	}
+	if isExplicitNonDeepSeekModel(resolvedModel) {
+		return false
+	}
+	base := strings.ToLower(account.GetOpenAIBaseURL() + " " + account.GetCNProtocolBaseURL(APIProtocolResponses) + " " + account.GetCNProtocolBaseURL(APIProtocolChatCompletions))
+	return strings.Contains(base, "deepseek")
+}
+
+func deepSeekDuplicateCallIDRewriteForModel(account *Account, model string) bool {
+	model = strings.TrimSpace(model)
 	if account == nil {
 		return deepSeekCallIDScope("", model)
 	}
-	if deepSeekCallIDScope(account.Platform, model) || deepSeekCallIDScope("", account.GetMappedModel(model)) {
+	if strings.EqualFold(strings.TrimSpace(account.Platform), PlatformDeepseek) {
 		return true
 	}
-	base := strings.ToLower(account.GetOpenAIBaseURL() + " " + account.GetCNProtocolBaseURL(APIProtocolResponses) + " " + account.GetCNProtocolBaseURL(APIProtocolChatCompletions))
-	if strings.Contains(base, "deepseek") {
-		return true
+	mappedModel := strings.TrimSpace(account.GetMappedModel(model))
+	if mappedModel != "" && !strings.EqualFold(mappedModel, model) {
+		// An explicit account model mapping is authoritative over the client alias.
+		return deepSeekDuplicateCallIDRewriteForResolvedModel(account, mappedModel)
 	}
-	// A CN/aggregator account can front DeepSeek behind a neutral base URL and a
-	// neutral model alias, in which case none of the checks above fire and the
-	// duplicate call_id reaches the upstream untouched. Whenever the body
-	// actually carries tool calls, deduping is the safe move: it is a no-op for
-	// bodies without duplicates and it never invents or reorders content.
-	return bodyHasToolCallIDs(body)
+	return deepSeekDuplicateCallIDRewriteForResolvedModel(account, model)
+}
+
+// RewriteDeepSeekCallIDsForAccount deduplicates repeated tool call IDs only
+// after the target account is selected, applying the account's model_mapping
+// once when evaluating an inbound client alias.
+func RewriteDeepSeekCallIDsForAccount(account *Account, body []byte, modelOverride ...string) []byte {
+	return rewriteDeepSeekCallIDsForAccount(account, body, false, modelOverride...)
+}
+
+// RewriteDeepSeekCallIDsForForwardedAccount deduplicates repeated tool call IDs
+// on an outbound body whose model has already been resolved/mapped for account,
+// avoiding a second account.GetMappedModel hop on chained model mappings.
+func RewriteDeepSeekCallIDsForForwardedAccount(account *Account, body []byte, forwardedModel ...string) []byte {
+	return rewriteDeepSeekCallIDsForAccount(account, body, true, forwardedModel...)
+}
+
+func rewriteDeepSeekCallIDsForAccount(account *Account, body []byte, alreadyMapped bool, modelOverride ...string) []byte {
+	if account == nil || len(body) == 0 {
+		return body
+	}
+	// Native DeepSeek validates call ids itself; preserve client history intact.
+	if strings.EqualFold(strings.TrimSpace(account.Platform), PlatformDeepseek) {
+		return body
+	}
+	model := ""
+	if len(modelOverride) > 0 {
+		model = strings.TrimSpace(modelOverride[0])
+	}
+	if model == "" {
+		model = strings.TrimSpace(gjson.Get(jsonView(body), "model").String())
+	}
+	shouldRewrite := false
+	if alreadyMapped {
+		shouldRewrite = deepSeekDuplicateCallIDRewriteForResolvedModel(account, model)
+	} else {
+		shouldRewrite = deepSeekDuplicateCallIDRewriteForModel(account, model)
+	}
+	if !shouldRewrite {
+		return body
+	}
+	if !responsesBodyMayRewrite(body, responsesRewriteScope{dedupe: true}) {
+		return body
+	}
+	var requestBody map[string]any
+	if err := decodeOpenAIJSONUseNumber(body, &requestBody); err != nil {
+		return body
+	}
+	changed := false
+	if input, ok := requestBody["input"]; ok {
+		if next, did := apicompat.DedupeResponsesCallIDs(input); did {
+			if !responsesCallPairsIntact(input) || responsesCallPairsIntact(next) {
+				requestBody["input"] = next
+				changed = true
+			}
+		}
+	}
+	if messages, ok := requestBody["messages"]; ok {
+		if next, did := apicompat.DedupeChatToolCallIDs(messages); did {
+			requestBody["messages"] = next
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	rebuilt, err := marshalOpenAIUpstreamJSON(requestBody)
+	if err != nil {
+		return body
+	}
+	return rebuilt
 }
 
 // bodyHasToolCallIDs reports whether the body carries any responses-style
@@ -587,7 +1015,7 @@ func normalizeOpenAICompactRequestBody(body []byte) ([]byte, bool, error) {
 		}
 		normalized = next
 	}
-	if next, removed, err := normalizeOpenAIParallelToolCallsWithoutTools(normalized, false); err != nil {
+	if next, removed, err := normalizeOpenAIParallelToolCallsWithoutTools(nil, normalized, false); err != nil {
 		return body, false, err
 	} else if removed {
 		normalized = next
@@ -599,15 +1027,15 @@ func normalizeOpenAICompactRequestBody(body []byte) ([]byte, bool, error) {
 	return normalized, true, nil
 }
 
-func normalizeOpenAIParallelToolCallsWithoutTools(body []byte, responsesLite bool) ([]byte, bool, error) {
+func normalizeOpenAIParallelToolCallsWithoutTools(c *gin.Context, body []byte, responsesLite bool) ([]byte, bool, error) {
 	if responsesLite {
 		return body, false, nil
 	}
-	parallel := gjson.GetBytes(body, "parallel_tool_calls")
+	parallel := RequestBodyTop(c, body).Get("parallel_tool_calls")
 	if !parallel.Exists() {
 		return body, false, nil
 	}
-	if openAIRequestBodyHasTools(body) {
+	if openAIRequestBodyHasTools(c, body) {
 		return body, false, nil
 	}
 	normalized, err := sjson.DeleteBytes(body, "parallel_tool_calls")
@@ -618,11 +1046,12 @@ func normalizeOpenAIParallelToolCallsWithoutTools(body []byte, responsesLite boo
 }
 
 // openAIRequestBodyHasTools 同时识别顶层 tools 和 input[].additional_tools。
-func openAIRequestBodyHasTools(body []byte) bool {
-	if tools := gjson.GetBytes(body, "tools"); tools.IsArray() && len(tools.Array()) > 0 {
+func openAIRequestBodyHasTools(c *gin.Context, body []byte) bool {
+	top := RequestBodyTop(c, body)
+	if tools := top.Get("tools"); tools.IsArray() && len(tools.Array()) > 0 {
 		return true
 	}
-	for _, item := range gjson.GetBytes(body, "input").Array() {
+	for _, item := range top.Get("input").Array() {
 		if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
 			continue
 		}
@@ -642,23 +1071,100 @@ func openAIRequestBodyHasTools(body []byte) bool {
 // ids, and opaque extensions). Callers scope this normalization to OpenAI
 // destinations; compatible providers may still consume their own content.
 func normalizeOpenAIResponsesReasoningContentReplay(body []byte) ([]byte, bool, error) {
-	input := parseRawJSONView(body).Get("input")
-	if !input.IsArray() {
+	return normalizeOpenAIResponsesReasoningContentReplayCtx(nil, body)
+}
+
+func normalizeOpenAIResponsesReasoningContentReplayCtx(c *gin.Context, body []byte) ([]byte, bool, error) {
+	if len(body) == 0 || ((!bytes.Contains(body, []byte("reasoning")) || !bytes.Contains(body, []byte("content"))) && !bytes.Contains(body, []byte(`\u`))) {
 		return body, false, nil
 	}
-
 	needsNormalization := false
-	input.ForEach(func(_, item gjson.Result) bool {
-		if strings.TrimSpace(item.Get("type").String()) != "reasoning" {
+	if idx := RequestBodyTop(c, body).responsesInput(); idx != nil && idx.usable {
+		if !idx.isArray || !idx.hasReasoningNonEmptyContent {
+			return body, false, nil
+		}
+		needsNormalization = true
+	} else if inputStart, inputEnd, isArray, ok := locateJSONInputArraySpan(c, body); ok {
+		if !isArray {
+			return body, false, nil
+		}
+		elemOK := jsonForEachElementSpan(body, inputStart, inputEnd, func(elemStart, elemEnd int) bool {
+			if body[elemStart] != '{' {
+				return true
+			}
+			elem := jsonView(body[elemStart:elemEnd])
+			if (!strings.Contains(elem, "reasoning") || !strings.Contains(elem, "content")) && !strings.Contains(elem, `\u`) {
+				return true
+			}
+			var typeRaw string
+			var hasType, hasContent bool
+			var contentStart, contentEnd int
+			memberOK := jsonForEachMemberSpan(body, elemStart, elemEnd, func(key string, valStart, valEnd, _, _ int) bool {
+				switch key {
+				case "type":
+					if !hasType {
+						typeRaw = jsonView(body[valStart:valEnd])
+						hasType = true
+					}
+				case "content":
+					if !hasContent {
+						contentStart, contentEnd = valStart, valEnd
+						hasContent = true
+					}
+				}
+				return !hasType || !hasContent
+			})
+			if !memberOK {
+				item := gjson.Parse(elem)
+				if strings.TrimSpace(item.Get("type").String()) != "reasoning" {
+					return true
+				}
+				content := item.Get("content")
+				if content.IsArray() && len(content.Array()) > 0 {
+					needsNormalization = true
+					return false
+				}
+				return true
+			}
+			if !hasType || strings.TrimSpace(extractJSONMemberString(typeRaw, false)) != "reasoning" {
+				return true
+			}
+			if hasContent && body[contentStart] == '[' && jsonSpanArrayNonEmpty(body, contentStart, contentEnd) {
+				needsNormalization = true
+				return false
+			}
 			return true
+		})
+		if !elemOK && !needsNormalization {
+			gjson.Parse(jsonView(body[inputStart:inputEnd])).ForEach(func(_, item gjson.Result) bool {
+				if strings.TrimSpace(item.Get("type").String()) != "reasoning" {
+					return true
+				}
+				content := item.Get("content")
+				if content.IsArray() && len(content.Array()) > 0 {
+					needsNormalization = true
+					return false
+				}
+				return true
+			})
 		}
-		content := item.Get("content")
-		if content.IsArray() && len(content.Array()) > 0 {
-			needsNormalization = true
-			return false
+	} else {
+		input := parseRawJSONView(body).Get("input")
+		if !input.IsArray() {
+			return body, false, nil
 		}
-		return true
-	})
+		input.ForEach(func(_, item gjson.Result) bool {
+			if strings.TrimSpace(item.Get("type").String()) != "reasoning" {
+				return true
+			}
+			content := item.Get("content")
+			if content.IsArray() && len(content.Array()) > 0 {
+				needsNormalization = true
+				return false
+			}
+			return true
+		})
+	}
 	if !needsNormalization {
 		return body, false, nil
 	}
@@ -694,51 +1200,185 @@ func normalizeOpenAIResponsesReasoningContentReplay(body []byte) ([]byte, bool, 
 	return normalized, true, nil
 }
 
-func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body []byte, knownStoreFalse bool) ([]byte, bool, error) {
-	if !knownStoreFalse && gjson.GetBytes(body, "store").Type != gjson.False {
+func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(c *gin.Context, body []byte, knownStoreFalse bool) ([]byte, bool, error) {
+	top := RequestBodyTop(c, body)
+	if !knownStoreFalse && top.Get("store").Type != gjson.False {
 		return body, false, nil
 	}
-	root := parseRawJSONView(body)
-	input := root.Get("input")
-	if !input.IsArray() {
+
+	var (
+		rootKeysBuf [16]string
+		rootKeys    = rootKeysBuf[:0]
+		rootKeysMap map[string]struct{}
+		rootDup     bool
+		inputRaw    string
+		hasInput    bool
+	)
+	rootOK := jsonForEachMember(jsonView(body), func(key, val string) bool {
+		if rootKeysMap != nil {
+			if _, exists := rootKeysMap[key]; exists {
+				rootDup = true
+				return false
+			}
+			rootKeysMap[key] = struct{}{}
+		} else if slices.Contains(rootKeys, key) {
+			rootDup = true
+			return false
+		} else if len(rootKeys) < len(rootKeysBuf) {
+			rootKeys = append(rootKeys, key)
+		} else {
+			rootKeysMap = make(map[string]struct{}, len(rootKeys)+8)
+			for _, k := range rootKeys {
+				rootKeysMap[k] = struct{}{}
+			}
+			rootKeysMap[key] = struct{}{}
+		}
+		if key == "input" && !hasInput {
+			inputRaw = val
+			hasInput = true
+		}
+		return true
+	})
+	if !rootOK || rootDup {
+		return normalizeOpenAIAPIKeyStoreFalseReasoningReplayDecoded(body, knownStoreFalse)
+	}
+	if !hasInput || len(inputRaw) == 0 || inputRaw[0] != '[' {
 		return body, false, nil
 	}
-	if !root.IsObject() || !gjson.ValidBytes(body) || !utf8.Valid(body) || hasDuplicateJSONObjectKeys(root) {
+	bodyValid := false
+	if top.idx != nil {
+		bodyValid = top.Valid()
+	} else {
+		bodyValid = validJSON(body)
+	}
+	if !bodyValid || !utf8.Valid(body) {
 		return normalizeOpenAIAPIKeyStoreFalseReasoningReplayDecoded(body, knownStoreFalse)
 	}
 
-	// Only reasoning metadata needs decoding. Keep large image/tool results as
-	// slices of the original JSON and copy them once into the final request.
-	items := make([]string, 0)
+	// Only reasoning metadata needs decoding. Keep items slice nil while nothing
+	// changes so no-op requests incur zero heap allocations.
+	var items []string
+	unchangedCount := 0
 	changed := false
 	fallback := false
 	var itemErr error
-	input.ForEach(func(_, item gjson.Result) bool {
-		if !item.IsObject() {
-			items = append(items, item.Raw)
+
+	ensureItems := func() {
+		if items != nil {
+			return
+		}
+		items = make([]string, 0, unchangedCount+4)
+		if unchangedCount > 0 {
+			kept := 0
+			jsonForEachElement(inputRaw, func(prevElem string) bool {
+				items = append(items, prevElem)
+				kept++
+				return kept < unchangedCount
+			})
+		}
+	}
+
+	walkOK := jsonForEachElement(inputRaw, func(elem string) bool {
+		if len(elem) == 0 || elem[0] != '{' {
+			if !changed {
+				unchangedCount++
+			} else {
+				items = append(items, elem)
+			}
 			return true
 		}
-		if hasDuplicateJSONObjectKeys(item) {
+
+		var (
+			itemKeysBuf [16]string
+			itemKeys    = itemKeysBuf[:0]
+			itemKeysMap map[string]struct{}
+			typRaw      string
+			idRaw       string
+			encRaw      string
+			summaryRaw  string
+			hasSummary  bool
+			hasCallID   bool
+		)
+		itemOK := jsonForEachMember(elem, func(k, v string) bool {
+			if itemKeysMap != nil {
+				if _, exists := itemKeysMap[k]; exists {
+					fallback = true
+					return false
+				}
+				itemKeysMap[k] = struct{}{}
+			} else if slices.Contains(itemKeys, k) {
+				fallback = true
+				return false
+			} else if len(itemKeys) < len(itemKeysBuf) {
+				itemKeys = append(itemKeys, k)
+			} else {
+				itemKeysMap = make(map[string]struct{}, len(itemKeys)+8)
+				for _, ik := range itemKeys {
+					itemKeysMap[ik] = struct{}{}
+				}
+				itemKeysMap[k] = struct{}{}
+			}
+			switch k {
+			case "type":
+				if typRaw == "" {
+					typRaw = v
+				}
+			case "id":
+				if idRaw == "" {
+					idRaw = v
+				}
+			case "encrypted_content":
+				if encRaw == "" {
+					encRaw = v
+				}
+			case "summary":
+				if !hasSummary {
+					summaryRaw = v
+					hasSummary = true
+				}
+			case "call_id":
+				hasCallID = true
+			}
+			return true
+		})
+		if !itemOK || fallback {
 			fallback = true
 			return false
 		}
-		typ := strings.TrimSpace(item.Get("type").String())
-		id := strings.TrimSpace(item.Get("id").String())
-		encrypted := item.Get("encrypted_content")
-		if (typ == "reasoning" && (encrypted.Type != gjson.String || strings.TrimSpace(encrypted.Str) == "")) ||
+
+		typ := strings.TrimSpace(jsonAnyRawStringValue(typRaw))
+		id := strings.TrimSpace(jsonAnyRawStringValue(idRaw))
+		encNonEmpty := false
+		if len(encRaw) > 0 && encRaw[0] == '"' {
+			if s, ok := jsonPlainString(encRaw); ok {
+				encNonEmpty = strings.TrimSpace(s) != ""
+			} else {
+				encNonEmpty = strings.TrimSpace(jsonRawStringValue(encRaw)) != ""
+			}
+		}
+		if (typ == "reasoning" && !encNonEmpty) ||
 			(typ == "item_reference" && strings.HasPrefix(id, "rs_")) {
-			changed = true
+			if !changed {
+				ensureItems()
+				changed = true
+			}
 			return true
 		}
+
 		stripID := typ == "reasoning" && strings.HasPrefix(id, "rs_")
-		addSummary := typ == "reasoning" && item.Get("summary").Type == gjson.Null
-		stripCallID := shouldStripOpenAIResponsesNonPairCallID(typ) && item.Get("call_id").Exists()
+		addSummary := typ == "reasoning" && (!hasSummary || summaryRaw == "null")
+		stripCallID := shouldStripOpenAIResponsesNonPairCallID(typ) && hasCallID
 		if !stripID && !addSummary && !stripCallID {
-			items = append(items, item.Raw)
+			if !changed {
+				unchangedCount++
+			} else {
+				items = append(items, elem)
+			}
 			return true
 		}
+
 		var decoded map[string]any
-		if err := decodeOpenAIJSONUseNumber([]byte(item.Raw), &decoded); err != nil {
+		if err := decodeOpenAIJSONUseNumber(unsafe.Slice(unsafe.StringData(elem), len(elem)), &decoded); err != nil {
 			itemErr = err
 			return false
 		}
@@ -756,11 +1396,15 @@ func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body []byte, knownStoreFalse
 			itemErr = err
 			return false
 		}
+		if !changed {
+			ensureItems()
+			changed = true
+		}
 		items = append(items, string(encoded))
-		changed = true
 		return true
 	})
-	if fallback {
+
+	if !walkOK || fallback {
 		return normalizeOpenAIAPIKeyStoreFalseReasoningReplayDecoded(body, knownStoreFalse)
 	}
 	if itemErr != nil {
@@ -769,7 +1413,8 @@ func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body []byte, knownStoreFalse
 	if !changed {
 		return body, false, nil
 	}
-	return replaceOpenAIRawInput(body, input, items), true, nil
+	inputStart := int(uintptr(unsafe.Pointer(unsafe.StringData(inputRaw))) - uintptr(unsafe.Pointer(unsafe.SliceData(body))))
+	return replaceOpenAIRawInputSpan(body, inputStart, inputStart+len(inputRaw), items), true, nil
 }
 
 // Preserve the decoder's handling of unusual or duplicate-key input objects.
@@ -1029,8 +1674,23 @@ type openAIRequestPatch struct {
 }
 
 func newOpenAIRequestView(body []byte) openAIRequestView {
+	return newOpenAIRequestViewCtx(nil, body)
+}
+
+func newOpenAIRequestViewCtx(c *gin.Context, body []byte) openAIRequestView {
 	if len(body) == 0 {
 		return openAIRequestView{}
+	}
+	if top := RequestBodyTop(c, body); top.idx != nil {
+		return openAIRequestView{
+			body:               body,
+			Model:              strings.Clone(strings.TrimSpace(top.Get("model").String())),
+			Stream:             top.Get("stream").Bool(),
+			PromptCacheKey:     strings.Clone(strings.TrimSpace(top.Get("prompt_cache_key").String())),
+			PreviousResponseID: strings.Clone(strings.TrimSpace(top.Get("previous_response_id").String())),
+			ServiceTier:        strings.Clone(strings.TrimSpace(top.Get("service_tier").String())),
+			ReasoningEffort:    strings.Clone(strings.TrimSpace(top.Get("reasoning.effort").String())),
+		}
 	}
 
 	const (
@@ -1046,12 +1706,15 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 
 	view := openAIRequestView{body: body}
 	var seen uint8
-	// parseRawJSONView reads body without copying; view keeps body alive for extracted strings.
+	// parseRawJSONView reads body without copying, so every string it returns is a window into body.
+	// The view fields end up in OpenAIForwardResult, usage logs and billing commands, which sit in
+	// queues for as long as the database is slow: clone them, or each queued record pins the whole
+	// request body (megabytes) through a 20-byte model name.
 	parseRawJSONView(body).ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
 		case "model":
 			if seen&modelField == 0 {
-				view.Model = strings.TrimSpace(value.String())
+				view.Model = strings.Clone(strings.TrimSpace(value.String()))
 				seen |= modelField
 			}
 		case "stream":
@@ -1061,22 +1724,22 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 			}
 		case "prompt_cache_key":
 			if seen&promptCacheKeyField == 0 {
-				view.PromptCacheKey = strings.TrimSpace(value.String())
+				view.PromptCacheKey = strings.Clone(strings.TrimSpace(value.String()))
 				seen |= promptCacheKeyField
 			}
 		case "previous_response_id":
 			if seen&previousResponseIDField == 0 {
-				view.PreviousResponseID = strings.TrimSpace(value.String())
+				view.PreviousResponseID = strings.Clone(strings.TrimSpace(value.String()))
 				seen |= previousResponseIDField
 			}
 		case "service_tier":
 			if seen&serviceTierField == 0 {
-				view.ServiceTier = strings.TrimSpace(value.String())
+				view.ServiceTier = strings.Clone(strings.TrimSpace(value.String()))
 				seen |= serviceTierField
 			}
 		case "reasoning":
 			if seen&reasoningField == 0 {
-				view.ReasoningEffort = strings.TrimSpace(value.Get("effort").String())
+				view.ReasoningEffort = strings.Clone(strings.TrimSpace(value.Get("effort").String()))
 				seen |= reasoningField
 			}
 		}
@@ -1409,7 +2072,7 @@ func normalizeOpenAIResponsesCompatibilityBody(body []byte, account *Account, re
 	changed := false
 	if account.IsOpenAIOAuthLike() {
 		var err error
-		normalized, changed, err = normalizeOpenAIResponsesLegacyIngress(body)
+		normalized, changed, err = normalizeOpenAIResponsesLegacyIngress(nil, body)
 		if err != nil {
 			return body, false, err
 		}
@@ -1421,13 +2084,13 @@ func normalizeOpenAIResponsesCompatibilityBody(body []byte, account *Account, re
 		changed = true
 	}
 	if account.IsOpenAIApiKey() {
-		if next, normalizedParallel, err := normalizeOpenAIParallelToolCallsWithoutTools(normalized, responsesLite); err != nil {
+		if next, normalizedParallel, err := normalizeOpenAIParallelToolCallsWithoutTools(nil, normalized, responsesLite); err != nil {
 			return body, false, err
 		} else if normalizedParallel {
 			normalized = next
 			changed = true
 		}
-		if next, normalizedReasoning, err := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(normalized, false); err != nil {
+		if next, normalizedReasoning, err := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(nil, normalized, false); err != nil {
 			return body, false, err
 		} else if normalizedReasoning {
 			normalized = next
@@ -1502,7 +2165,7 @@ func normalizeOpenAIResponsesCompatibilityBody(body []byte, account *Account, re
 		normalized = schemaBody
 		changed = true
 	}
-	if openAIRequestBodyImageGenerationToolNeedsNormalization(normalized) {
+	if openAIRequestBodyImageGenerationToolNeedsNormalization(nil, normalized) {
 		var reqBody map[string]any
 		if err := json.Unmarshal(normalized, &reqBody); err != nil {
 			return body, false, fmt.Errorf("normalize websocket image tool body: %w", err)
@@ -1679,10 +2342,11 @@ func isOpenAICodexModel(model string) bool {
 // billingModel, originalModel）：显式 effort 的模型归一化（max 保留判定）用第一个
 // 非空候选；body 未携带 effort 时的模型后缀推导依次尝试每个候选——OAuth 的
 // normalizeCodexModel 会剥掉 upstreamModel 的 effort 后缀，只有原始模型名还留着。
-func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string) *string {
-	reasoningEffort := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
+func extractOpenAIReasoningEffortFromBody(c *gin.Context, body []byte, modelCandidates ...string) *string {
+	top := RequestBodyTop(c, body)
+	reasoningEffort := strings.TrimSpace(top.Get("reasoning.effort").String())
 	if reasoningEffort == "" {
-		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
+		reasoningEffort = strings.TrimSpace(top.Get("reasoning_effort").String())
 	}
 	if reasoningEffort != "" {
 		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, firstNonEmpty(modelCandidates...))
@@ -1699,17 +2363,20 @@ func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string
 	return &value
 }
 
-func explicitRequestedReasoningEffortFromBody(body []byte) string {
+func explicitRequestedReasoningEffortFromBody(c *gin.Context, body []byte) string {
 	// Each gjson.GetBytes call is a full body rescan, and the misses below are
 	// the common case. Skip a probe when its key text cannot appear in the body;
 	// escaped keys ("\u0072easoning") must still work, so a body containing any
 	// backslash keeps the original unconditional behaviour.
 	hasEscape := bytes.IndexByte(body, '\\') >= 0
+	// A body with any backslash defeats the prefilter above; on a large body the
+	// top-level index then answers the probes instead of one rescan each.
+	top := RequestBodyTop(c, body)
 	for _, probe := range reasoningEffortProbes {
 		if !hasEscape && !bytes.Contains(body, probe.key) {
 			continue
 		}
-		if raw := strings.TrimSpace(gjson.GetBytes(body, probe.path).String()); raw != "" {
+		if raw := strings.TrimSpace(top.Get(probe.path).String()); raw != "" {
 			return raw
 		}
 	}
@@ -1732,8 +2399,8 @@ var reasoningEffortProbes = []reasoningEffortProbe{
 // group policy rewriting and before model-family remapping (max -> xhigh).
 // Empty or unknown values return nil. "max" is preserved even for models that
 // later persist "xhigh".
-func CanonicalRequestedReasoningEffort(body []byte, modelCandidates ...string) *string {
-	if raw := explicitRequestedReasoningEffortFromBody(body); raw != "" {
+func CanonicalRequestedReasoningEffort(c *gin.Context, body []byte, modelCandidates ...string) *string {
+	if raw := explicitRequestedReasoningEffortFromBody(c, body); raw != "" {
 		canonical := NormalizeMaxReasoningEffort(raw)
 		if canonical == "" {
 			return nil
@@ -1745,7 +2412,7 @@ func CanonicalRequestedReasoningEffort(body []byte, modelCandidates ...string) *
 			return &value
 		}
 	}
-	if model := strings.TrimSpace(gjson.GetBytes(body, "model").String()); model != "" {
+	if model := strings.TrimSpace(RequestBodyTop(c, body).Get("model").String()); model != "" {
 		if value := canonicalReasoningEffortFromModelSuffix(model); value != "" {
 			return &value
 		}
@@ -1787,11 +2454,11 @@ func extractOpenAIServiceTier(reqBody map[string]any) *string {
 	return normalizeOpenAIServiceTier(raw)
 }
 
-func extractOpenAIServiceTierFromBody(body []byte) *string {
+func extractOpenAIServiceTierFromBody(c *gin.Context, body []byte) *string {
 	if len(body) == 0 {
 		return nil
 	}
-	return normalizeOpenAIServiceTier(gjson.GetBytes(body, "service_tier").String())
+	return normalizeOpenAIServiceTier(RequestBodyTop(c, body).Get("service_tier").String())
 }
 
 func normalizeOpenAIServiceTier(raw string) *string {
@@ -1846,8 +2513,8 @@ func boundInvalidOpenAIServiceTierValue(raw string) string {
 //   - an explicitly present non-string value, an empty string, or any other
 //     unknown value → *ErrInvalidOpenAIServiceTier (handler maps to HTTP 400),
 //     matching OpenAI's enum validation semantics
-func ValidateOpenAIServiceTierField(body []byte) (string, error) {
-	tierResult := gjson.GetBytes(body, "service_tier")
+func ValidateOpenAIServiceTierField(c *gin.Context, body []byte) (string, error) {
+	tierResult := RequestBodyTop(c, body).Get("service_tier")
 	if !tierResult.Exists() || tierResult.Type == gjson.Null {
 		return "", nil
 	}
@@ -2318,15 +2985,20 @@ func openAIJSONValueMayContainImageInput(value gjson.Result) bool {
 	return false
 }
 
-func openAIRequestBodyMayContainEmptyBase64InputImage(body []byte) bool {
+func openAIRequestBodyMayContainEmptyBase64InputImage(c *gin.Context, body []byte) bool {
 	if len(body) == 0 || !openAIRequestBodyMayContainInputImageToken(body) {
 		return false
 	}
-	input := gjson.GetBytes(body, "input")
+	var input gjson.Result
+	if c != nil {
+		input = RequestBodyTop(c, body).Get("input")
+	} else {
+		input = gjson.Get(jsonView(body), "input")
+	}
 	if !input.Exists() {
 		return false
 	}
-	return openAIJSONValueMayContainEmptyBase64InputImage(input)
+	return openAIRawMayContainEmptyBase64InputImage(input.Raw, 0)
 }
 
 func openAIRequestBodyMayContainInputImageToken(body []byte) bool {
@@ -2341,10 +3013,99 @@ func openAIJSONValueMayContainEmptyBase64InputImage(value gjson.Result) bool {
 	if !value.Exists() {
 		return false
 	}
+	return openAIRawMayContainEmptyBase64InputImage(value.Raw, 0)
+}
+
+func openAIRawMayContainEmptyBase64InputImage(raw string, depth int) bool {
+	i := jsonSkipSpace(raw, 0)
+	if i >= len(raw) {
+		return false
+	}
+	raw = raw[i:]
+	if !strings.Contains(raw, "input_image") && !strings.Contains(raw, "\\u") {
+		return false
+	}
+	if !strings.Contains(raw, "data:") && !strings.Contains(raw, "\\u") {
+		return false
+	}
+	return openAIRawMayContainEmptyBase64InputImageWalk(raw, depth)
+}
+
+func openAIRawMayContainEmptyBase64InputImageWalk(raw string, depth int) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if depth > 32 {
+		return openAIJSONValueMayContainEmptyBase64InputImageGJSON(gjson.Parse(raw))
+	}
+	switch raw[0] {
+	case '[':
+		found := false
+		ok := jsonForEachElement(raw, func(elem string) bool {
+			if openAIRawMayContainEmptyBase64InputImageWalk(elem, depth+1) {
+				found = true
+				return false
+			}
+			return true
+		})
+		if !ok {
+			return openAIJSONValueMayContainEmptyBase64InputImageGJSON(gjson.Parse(raw))
+		}
+		return found
+	case '{':
+		var typeRaw, imageURLRaw, contentRaw string
+		var hasType, hasImageURL, hasContent bool
+		ok := jsonForEachMember(raw, func(key, val string) bool {
+			switch key {
+			case "type":
+				if !hasType {
+					typeRaw = val
+					hasType = true
+				}
+			case "image_url":
+				if !hasImageURL {
+					imageURLRaw = val
+					hasImageURL = true
+				}
+			case "content":
+				if !hasContent {
+					contentRaw = val
+					hasContent = true
+				}
+			}
+			return true
+		})
+		if !ok {
+			return openAIJSONValueMayContainEmptyBase64InputImageGJSON(gjson.Parse(raw))
+		}
+		if hasType && len(typeRaw) > 0 && typeRaw[0] == '"' {
+			isInputImage := typeRaw == `"input_image"`
+			if !isInputImage {
+				isInputImage = strings.TrimSpace(jsonRawStringValue(typeRaw)) == "input_image"
+			}
+			if isInputImage && hasImageURL && len(imageURLRaw) > 0 && imageURLRaw[0] == '"' {
+				if isEmptyBase64DataURI(jsonRawStringValue(imageURLRaw)) {
+					return true
+				}
+			}
+		}
+		if hasContent && len(contentRaw) > 0 && (contentRaw[0] == '[' || contentRaw[0] == '{') {
+			return openAIRawMayContainEmptyBase64InputImageWalk(contentRaw, depth+1)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func openAIJSONValueMayContainEmptyBase64InputImageGJSON(value gjson.Result) bool {
+	if !value.Exists() {
+		return false
+	}
 	if value.IsArray() {
 		found := false
 		value.ForEach(func(_, item gjson.Result) bool {
-			if openAIJSONValueMayContainEmptyBase64InputImage(item) {
+			if openAIJSONValueMayContainEmptyBase64InputImageGJSON(item) {
 				found = true
 				return false
 			}
@@ -2356,13 +3117,13 @@ func openAIJSONValueMayContainEmptyBase64InputImage(value gjson.Result) bool {
 		if strings.TrimSpace(value.Get("type").String()) == "input_image" && isEmptyBase64DataURI(value.Get("image_url").String()) {
 			return true
 		}
-		return openAIJSONValueMayContainEmptyBase64InputImage(value.Get("content"))
+		return openAIJSONValueMayContainEmptyBase64InputImageGJSON(value.Get("content"))
 	}
 	return false
 }
 
-func sanitizeEmptyBase64InputImagesInOpenAIBody(body []byte) ([]byte, bool, error) {
-	if !openAIRequestBodyMayContainEmptyBase64InputImage(body) {
+func sanitizeEmptyBase64InputImagesInOpenAIBody(c *gin.Context, body []byte) ([]byte, bool, error) {
+	if !openAIRequestBodyMayContainEmptyBase64InputImage(c, body) {
 		return body, false, nil
 	}
 
@@ -2504,7 +3265,7 @@ func extractOpenAIReasoningEffort(reqBody map[string]any, modelCandidates ...str
 
 func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelCandidates ...string) *string {
 	if reqBody == nil {
-		return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
+		return CanonicalRequestedReasoningEffort(nil, nil, modelCandidates...)
 	}
 	raw := ""
 	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok {
@@ -2524,7 +3285,7 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 		}
 		return &canonical
 	}
-	return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
+	return CanonicalRequestedReasoningEffort(nil, nil, modelCandidates...)
 }
 
 func normalizeOpenAIReasoningEffort(raw string) string {
@@ -2601,4 +3362,25 @@ func validateGPT61SolCompatRequest(body []byte, model string) error {
 		}
 	}
 	return nil
+}
+
+// servedByDeepSeek reports whether this request is answered by a DeepSeek
+// backend. A relay registered as an openai account still enforces DeepSeek's
+// thinking-mode contract, so the model name has to count too.
+func servedByDeepSeek(account *Account, requestBody map[string]any) bool {
+	if account != nil && account.Platform == PlatformDeepseek {
+		return true
+	}
+	model, _ := requestBody["model"].(string)
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "deepseek")
+}
+
+// servedByDeepSeekBody is servedByDeepSeek for the raw body, used before the
+// request is decoded.
+func servedByDeepSeekBody(account *Account, body []byte) bool {
+	if account != nil && account.Platform == PlatformDeepseek {
+		return true
+	}
+	model := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
+	return strings.HasPrefix(model, "deepseek")
 }

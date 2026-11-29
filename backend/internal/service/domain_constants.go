@@ -165,6 +165,7 @@ const (
 const (
 	RedeemTypeBalance          = domain.RedeemTypeBalance
 	RedeemTypePaymentBalance   = domain.RedeemTypePaymentBalance
+	RedeemTypeCryptoRevoke     = domain.RedeemTypeCryptoRevoke
 	RedeemTypeConcurrency      = domain.RedeemTypeConcurrency
 	RedeemTypeSubscription     = domain.RedeemTypeSubscription
 	RedeemTypeInvitation       = domain.RedeemTypeInvitation
@@ -187,6 +188,12 @@ const (
 const (
 	SubscriptionTypeStandard     = domain.SubscriptionTypeStandard     // 标准计费模式（按余额扣费）
 	SubscriptionTypeSubscription = domain.SubscriptionTypeSubscription // 订阅模式（按限额控制）
+)
+
+// Subscription daily quota reset mode constants
+const (
+	DailyResetModeCalendar    = domain.DailyResetModeCalendar    // 配置时区自然日 0 点刷新（默认）
+	DailyResetModeAnchored24h = domain.DailyResetModeAnchored24h // 按订阅开通时刻 starts_at 每 24 小时刷新
 )
 
 // Subscription status constants
@@ -219,6 +226,7 @@ const (
 	// 白名单非空时，是否放行非白名单域名按主域名限量注册（每域名 1 个账户）。
 	// 默认 false：非白名单域名直接拒绝（白名单严格模式）。
 	SettingKeyRegistrationEmailDomainQuotaEnabled = "registration_email_domain_quota_enabled"
+	SettingKeyRegistrationEmailBlacklist          = "registration_email_blacklist"     // 注册邮箱精确黑名单（JSON 数组，按收件箱身份匹配；不进 SystemSettings，由专用接口读写）
 	SettingKeyPromoCodeEnabled                    = "promo_code_enabled"               // 是否启用优惠码功能
 	SettingKeyPasswordResetEnabled                = "password_reset_enabled"           // 是否启用忘记密码功能（需要先开启邮件验证）
 	SettingKeyFrontendURL                         = "frontend_url"                     // 前端基础URL，用于生成邮件中的重置密码链接
@@ -276,15 +284,21 @@ const (
 	// TOTP 双因素认证设置
 	SettingKeyTotpEnabled    = "totp_enabled"    // 是否启用 TOTP 2FA 功能
 	SettingKeyPasskeyEnabled = "passkey_enabled" // 是否启用 Passkey 登录（仍要求有效的 WebAuthn 部署配置）
+	// SettingKeyLoginShapeDisguiseEnabled 登录首步「凭据无效」是否下发按邮箱稳定伪装的二次验证挑战
+	// （审计 A-P1-02，设计见 login_shape_disguise.go）。默认关闭，关闭时凭据错误直接返回 401 INVALID_CREDENTIALS，不弹 2FA 框。
+	SettingKeyLoginShapeDisguiseEnabled = "login_shape_disguise_enabled"
 
 	// 会话安全设置
-	SettingKeySessionBindingEnabled = "session_binding_enabled" // 会话 IP/UA 绑定（变更即失效），默认关闭
+	SettingKeySessionBindingEnabled = "session_binding_enabled" // 会话 IP/UA 绑定（变更即失效），默认开启；IP 粒度见 security.session_binding_mode
 
 	// 敏感操作 step-up 2FA 设置
 	SettingKeyStepUpEnabled = "step_up_enabled" // 敏感操作（导出/备份/S3配置/提升管理员等）要求 step-up 2FA，默认关闭
 
 	// 面板 API 限流设置（JSON：PanelRateLimitSettings）
 	SettingKeyPanelRateLimitSettings = "panel_rate_limit_settings"
+
+	// 管理端 401/403 探测告警设置（JSON：AdminAuthProbeSettings）
+	SettingKeyAdminAuthProbeSettings = "admin_auth_probe_settings"
 
 	// 操作审计日志设置
 	SettingKeyAuditLogRetentionDays = "audit_log_retention_days" // 审计日志保留天数（<=0 永久保留），默认 180
@@ -762,3 +776,7 @@ const AdminAPIKeyPrefix = "admin-"
 // SettingKeyAllowUserViewErrorRequests controls whether end users can view
 // their own failed requests on the usage page. Default false (opt-in).
 const SettingKeyAllowUserViewErrorRequests = "allow_user_view_error_requests"
+
+// SettingKeySubsiteCnameTarget stores the platform-wide CNAME target domain for
+// custom subsite domains. Empty value falls back to cfg.Subsite.CnameTarget.
+const SettingKeySubsiteCnameTarget = "subsite_cname_target"

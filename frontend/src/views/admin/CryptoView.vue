@@ -5,7 +5,6 @@
         <template v-if="loadedSnapshot" #actions>
           <div class="crypto-view__header-status flex flex-wrap items-center gap-2">
             <UBadge :color="loadedSnapshot.enabled && !walletSecurityLocked ? 'success' : 'neutral'" variant="subtle">{{ t(loadedSnapshot.enabled && !walletSecurityLocked ? 'admin.crypto.channelActive' : 'admin.crypto.channelPaused') }}</UBadge>
-            <UBadge :color="walletReady ? 'success' : 'warning'" variant="subtle">{{ t(walletStateLabel) }}</UBadge>
             <CryptoGrantStatus />
           </div>
         </template>
@@ -18,7 +17,26 @@
         </template>
       </PageToolbar>
 
-      <CryptoWalletSecurityPanel v-show="!routed || section === 'overview'" class="crypto-view__security" @change="updateWalletSecurityState" @recovered="onWalletSecurityRecovered" />
+      <!-- Wallet / security monitor / signer in one strip. Abnormal segments turn
+           red and carry the entry that fixes them; minor facts live in the cards. -->
+      <CryptoOverviewStatusBar
+        v-if="!routed || section === 'overview'"
+        :segments="overviewSegments"
+        :refreshing="refreshingOverview"
+        @refresh="refreshOverview"
+        @segment-action="onOverviewSegmentAction"
+      />
+
+      <CryptoWalletSecurityPanel ref="walletSecurityPanel" v-show="!routed || section === 'overview'" class="crypto-view__security" @change="updateWalletSecurityState" @recovered="onWalletSecurityRecovered" />
+      <SignerShardsPanel
+        ref="signerShardsPanel"
+        v-show="!routed || section === 'overview'"
+        class="crypto-view__signer"
+        @change="onSignerStatusChange"
+        @open-sweep="openSweepUnlock"
+        @unlocked="onSignerUnlocked"
+        @expired="onSignerWindowExpired"
+      />
 
       <UCollapsible v-show="!routed || section === 'overview'" class="crypto-view__notifications" :unmount-on-hide="false">
         <UButton color="neutral" variant="ghost" trailing-icon="i-lucide-chevron-down" class="-mx-2.5 group" :ui="{ trailingIcon: 'transition-transform group-data-[state=open]:rotate-180' }">
@@ -33,8 +51,24 @@
       <div v-if="routed && section === 'overview'" class="flex flex-col gap-3">
         <p class="text-sm text-muted">{{ t('admin.crypto.overviewHint') }}</p>
         <UPageGrid class="gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <UPageCard v-for="entry in overviewEntries" :key="entry.section" :icon="entry.icon" :title="entry.label" :to="sectionTo(entry.section)" variant="subtle" :ui="{ leading: 'p-2.5 rounded-full bg-primary/10 ring ring-inset ring-primary/25' }" />
+          <UPageCard v-for="entry in overviewEntries" :key="entry.section" :icon="entry.icon" :title="entry.label" :to="sectionTo(entry.section)" variant="subtle" :ui="{ leading: 'icon-orb-primary' }" />
         </UPageGrid>
+        <!-- Two primary exits: run a sweep (carrying the unlock intent when the
+             signer is locked) or inspect the deposit addresses. -->
+        <div class="flex flex-wrap justify-end gap-2 pt-1" data-testid="crypto-overview-actions">
+          <UButton
+            color="neutral"
+            variant="outline"
+            icon="i-lucide-wallet"
+            :to="sectionTo('addresses')"
+            data-testid="overview-view-addresses"
+          >{{ t('admin.crypto.overview.viewAddresses') }}</UButton>
+          <UButton
+            icon="i-lucide-arrow-up-from-line"
+            :to="overviewSweepTarget"
+            data-testid="overview-run-sweep"
+          >{{ t('admin.crypto.sweepRun') }}</UButton>
+        </div>
       </div>
 
       <UAlert v-if="operationIntentError" role="alert" class="crypto-view__intent-error" color="error" variant="subtle" icon="i-lucide-circle-alert" :title="operationIntentError" />
@@ -117,6 +151,17 @@
                   <UAlert v-if="walletCanDerive && !walletReady" role="status" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :description="t('admin.crypto.walletNotReady')" />
                   <template v-if="!walletConfigured">
                     <USeparator />
+                    <!-- Empty state: numbered setup steps instead of a wall of
+                         disabled export/import controls. -->
+                    <div class="rounded-lg border border-default p-3" data-testid="crypto-wallet-setup-steps">
+                      <p class="text-sm font-medium text-highlighted">{{ t('admin.crypto.walletSetupStepsTitle') }}</p>
+                      <ol class="mt-2 grid gap-1.5 text-sm text-muted">
+                        <li v-for="(step, index) in walletSetupSteps" :key="step" class="flex gap-2">
+                          <span class="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[10px] font-semibold text-primary-700 dark:text-primary-300">{{ index + 1 }}</span>
+                          <span>{{ t(step) }}</span>
+                        </li>
+                      </ol>
+                    </div>
                     <UAlert color="error" variant="subtle" icon="i-lucide-triangle-alert" :description="t('admin.crypto.walletInitWarning')" />
                     <UFormField :label="t('admin.crypto.depositMnemonic')" :description="t('admin.crypto.depositMnemonicImpact')">
                       <UInput id="crypto-deposit-mnemonic" v-model="depositMnemonic" type="password" autocomplete="off" spellcheck="false" class="mt-2 w-full" />
@@ -229,12 +274,16 @@
                   </UFormField>
                   <template v-for="chain in config.chains" :key="`scan-limits-${chain}`">
                     <USeparator />
-                    <div class="crypto-view__network-limits grid gap-4 sm:grid-cols-2">
+                    <div class="crypto-view__network-limits grid gap-4 sm:grid-cols-3">
                       <UFormField :label="`${chain} · ${t('admin.crypto.sweepMinPerAddress')}`">
                         <UInput v-model.number="config.sweep_min_per_address[chain]" :data-testid="`crypto-sweep-min-${chain}`" type="number" min="0" step="0.001" class="mt-1 w-full" />
                       </UFormField>
                       <UFormField :label="`${chain} · ${t('admin.crypto.scanRange')}`">
                         <UInput v-model.number="config.scan_range[chain]" :data-testid="`crypto-scan-range-${chain}`" type="number" min="1" step="1" class="mt-1 w-full" />
+                      </UFormField>
+                      <UFormField :label="`${chain} · ${t('admin.crypto.scanConcurrency')}`">
+                        <UInput v-model.number="config.scan_concurrency[chain]" :data-testid="`crypto-scan-concurrency-${chain}`" type="number" min="0" max="64" step="1" placeholder="0" class="mt-1 w-full" />
+                        <p class="mt-1 text-xs text-muted">{{ t('admin.crypto.scanConcurrencyHint') }}</p>
                       </UFormField>
                     </div>
                   </template>
@@ -286,14 +335,14 @@
                     :ui="statCardUi"
                   >
                     <div class="flex items-center gap-2">
-                      <span class="text-2xl font-semibold text-highlighted">{{ count }}</span>
+                      <span class="text-2xl font-semibold tabular-nums text-highlighted">{{ count }}</span>
                       <UBadge v-if="count <= (poolStatus?.low_watermark ?? 0)" color="warning" variant="subtle">{{ t('admin.crypto.poolLow') }}</UBadge>
                     </div>
                   </UPageCard>
                   <UPageCard v-for="hw in hotWallets" :key="`hw-${hw.chain}`" variant="subtle" :title="`${hw.symbol} · ${hw.chain}`" :ui="statCardUi">
                     <p class="text-xs text-muted">{{ t('admin.crypto.hotGasWallet') }} · <span class="font-mono">{{ short(hw.address) }}</span></p>
                     <div class="flex items-center gap-2">
-                      <span class="text-2xl font-semibold" :class="hw.error ? 'text-warning text-base' : 'text-highlighted'">
+                      <span class="text-2xl font-semibold tabular-nums" :class="hw.error ? 'text-warning text-base' : 'text-highlighted'">
                         {{ hw.error ? t(hw.error_code === 'RPC_DISCOVERY_PENDING' ? 'admin.crypto.rpcDiscovering' : 'admin.crypto.hotWalletUnreachable') : hw.balance }}
                       </span>
                       <UBadge v-if="!hw.error && !hw.enough" color="warning" variant="subtle">{{ t('admin.crypto.gasInsufficient') }}</UBadge>
@@ -320,7 +369,7 @@
                 :ui="statCardUi"
                 class="lg:rounded-none first:rounded-l-lg last:rounded-r-lg"
               >
-                <span class="text-2xl font-semibold text-highlighted">{{ stat.value }}</span>
+                <span class="text-2xl font-semibold tabular-nums text-highlighted">{{ stat.value }}</span>
               </UPageCard>
             </UPageGrid>
 
@@ -412,12 +461,47 @@
               <UButton color="neutral" variant="outline" icon="i-lucide-list-checks" @click="loadSweepPlan">{{ t('admin.crypto.loadPlan') }}</UButton>
               <UButton color="neutral" variant="outline" icon="i-lucide-flask-conical" :disabled="sweeping" @click="doSweep(true)">{{ t('admin.crypto.sweepDryRun') }}</UButton>
               <UButton
+                ref="sweepRunButton"
+                data-testid="crypto-sweep-run"
                 icon="i-lucide-arrow-up-from-line"
                 :disabled="sweeping || !sweepReady"
-                :title="sweepReady ? '' : !walletOk ? t('admin.crypto.walletUnavailable') : !walletLoaded ? t('admin.crypto.hotAddressLocked') : t('admin.crypto.walletNotReady')"
+                :title="sweepBlockedTitle"
                 @click="requestSweep"
               >{{ t('admin.crypto.sweepRun') }}</UButton>
             </div>
+            <!-- Readiness is a backend verdict; show the exact blocking reason
+                 inline instead of leaving a disabled button with no explanation. -->
+            <UAlert
+              v-if="!sweepReady && signerEffectivelyLocked"
+              role="status"
+              color="warning"
+              variant="subtle"
+              :icon="windowExpiredVisible ? 'i-lucide-timer-off' : 'i-lucide-lock'"
+              :title="windowExpiredVisible ? t('admin.crypto.signer.lockedExpired') : t('admin.crypto.signer.locked')"
+              :description="windowExpiredVisible ? t('admin.crypto.sweepUnlockWindowExpired') : t('admin.crypto.sweepGate.signerLocked')"
+              :actions="[{ label: t('admin.crypto.sweepUnlockCta'), color: 'warning', variant: 'solid', onClick: () => openSweepUnlock() }]"
+              data-testid="crypto-sweep-signer-locked"
+            />
+            <UAlert
+              v-else-if="!sweepReady && sweepBlockedDescription"
+              role="alert"
+              color="warning"
+              variant="subtle"
+              icon="i-lucide-triangle-alert"
+              :title="t('admin.crypto.sweepGate.blockedTitle')"
+              :description="sweepBlockedDescription"
+              data-testid="crypto-sweep-gate-blocked"
+            />
+            <UAlert
+              v-else-if="signerUnlockRemaining > 0"
+              role="status"
+              color="success"
+              variant="subtle"
+              icon="i-lucide-timer"
+              :title="t('admin.crypto.sweepUnlockWindow', { time: signerUnlockLabel })"
+              :description="t('admin.crypto.sweepUnlockFocusHint')"
+              data-testid="crypto-sweep-unlock-window"
+            />
             <CryptoGasWalletPanel class="crypto-view__gas-funding" :available="walletCanDerive" :chains="loadedSnapshot?.chains ?? []" :revision="gasWalletRevision" />
             <UAlert v-if="activeSweep && !activeSweep.finished" color="info" variant="subtle" icon="i-lucide-loader-circle" :title="t('admin.crypto.sweepRunning')" :description="t('admin.crypto.sweepRunningHint')" />
             <UAlert v-if="sweepRunError" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :title="sweepRunError" />
@@ -507,23 +591,11 @@
                 :ui="statCardUi"
                 class="lg:rounded-none first:rounded-l-lg last:rounded-r-lg"
               >
-                <span class="text-2xl font-semibold text-highlighted">{{ stat.value }}</span>
+                <span class="text-2xl font-semibold tabular-nums text-highlighted">{{ stat.value }}</span>
               </UPageCard>
             </UPageGrid>
 
-            <UAlert v-if="scanningDeposits || activeScan" :color="scanAlertColor" variant="subtle" :icon="scanRunning ? 'i-lucide-loader-circle' : 'i-lucide-circle-alert'" :title="scanAlertTitle">
-              <template #description>
-                <div class="space-y-0.5">
-                  <p v-if="scanRunning">{{ t('admin.crypto.scanDepositsRunningHint') }}</p>
-                  <p v-if="scanProgressLine">{{ scanProgressLine }}</p>
-                  <p v-for="line in scanChainLines" :key="line">{{ line }}</p>
-                  <p v-if="activeScan?.last_error">{{ t('admin.crypto.scanRunLastError', { message: activeScan.last_error }) }}</p>
-                </div>
-              </template>
-              <template v-if="scanRunning && activeScan" #actions>
-                <UButton color="neutral" variant="outline" size="xs" :loading="cancellingScan" :disabled="cancellingScan" @click="cancelScan">{{ t('admin.crypto.scanRunCancel') }}</UButton>
-              </template>
-            </UAlert>
+            <CryptoScanProgress />
 
             <div class="crypto-view__filters flex flex-wrap items-center justify-between gap-1.5">
               <div class="flex flex-wrap items-center gap-1.5">
@@ -590,7 +662,18 @@
                 <span v-else class="text-muted">—</span>
               </template>
               <template #status-cell="{ row }">
-                <UBadge :color="statusColor(row.original.status)" variant="subtle">{{ statusLabel(row.original.status) }}</UBadge>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <UBadge :color="statusColor(row.original.status)" variant="subtle">{{ statusLabel(row.original.status) }}</UBadge>
+                  <UBadge v-if="isDepositProvisional(row.original)" color="warning" variant="subtle" :title="t('deposit.provisionalHint')" data-testid="deposit-provisional-badge">{{ t('deposit.statusProvisional') }}</UBadge>
+                  <UBadge v-if="isDepositRevoked(row.original)" color="error" variant="subtle" data-testid="deposit-revoked-badge">{{ t('deposit.statusRevoked') }}</UBadge>
+                </div>
+                <p v-if="isDepositRevoked(row.original)" class="mt-1 max-w-56 text-xs text-error" data-testid="deposit-revoked-reason">
+                  {{ depositRevokeReason(row.original) }}
+                </p>
+              </template>
+              <template #credited_at-cell="{ row }">
+                <span v-if="row.original.credited_at" class="whitespace-nowrap text-muted">{{ fmtTime(row.original.credited_at) }}</span>
+                <span v-else class="text-muted">—</span>
               </template>
               <template #tx_hash-cell="{ row }">
                 <ULink
@@ -643,6 +726,15 @@
     />
 
     <CryptoMnemonicsDialog :show="mnemonicsDialogOpen" @close="mnemonicsDialogOpen = false" />
+    <ShardUnlockDialog
+      :show="sweepUnlockOpen"
+      mode="sweep"
+      :crypto="signerCrypto"
+      :locked="signerLocked"
+      :run-sweep="runUnlockedSweep"
+      @close="sweepUnlockOpen = false"
+      @completed="onUnlockedSweepCompleted"
+    />
     <CryptoPrivateKeyDialog :address="privateKeyAddress" @close="privateKeyAddress = null" />
     <CryptoDepositConfirmDialog
       :show="depositDialogOpen"
@@ -670,7 +762,8 @@
   </AppLayout>
 </template>
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue'
+import type { Router } from 'vue-router'
 import { revealActiveNavItem } from '@/utils/revealActiveNavItem'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
@@ -685,8 +778,14 @@ import CryptoGrantStatus from '@/components/crypto/CryptoGrantStatus.vue'
 import CryptoMnemonicsDialog from '@/components/crypto/CryptoMnemonicsDialog.vue'
 import CryptoPrivateKeyDialog from '@/components/crypto/CryptoPrivateKeyDialog.vue'
 import CryptoWalletSecurityPanel from '@/components/crypto/CryptoWalletSecurityPanel.vue'
+import CryptoOverviewStatusBar from '@/components/crypto/CryptoOverviewStatusBar.vue'
+import type { OverviewStatusId, OverviewStatusSegment } from '@/components/crypto/overviewStatus'
+import SignerShardsPanel from '@/components/crypto/signer/SignerShardsPanel.vue'
+import ShardUnlockDialog from '@/components/crypto/signer/ShardUnlockDialog.vue'
 import CryptoGasWalletPanel from '@/components/crypto/CryptoGasWalletPanel.vue'
 import CryptoChainStatusPanel from '@/components/crypto/CryptoChainStatusPanel.vue'
+import CryptoScanProgress from '@/components/crypto/CryptoScanProgress.vue'
+import { cryptoScanKey, useCryptoScan } from '@/composables/useCryptoScan'
 import ProfileBarkCard from '@/components/user/profile/ProfileBarkCard.vue'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import Toggle from '@/components/common/Toggle.vue'
@@ -699,6 +798,7 @@ import { useAddressOwners } from '@/composables/useAddressOwners'
 import { useSweepRecords } from '@/composables/useSweepRecords'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { explorerTxURL } from '@/utils/cryptoExplorer'
+import { depositRevokeReasonCopy } from '@/utils/depositRevoke'
 import {
   getCryptoConfig,
   getCryptoConfigPrivate,
@@ -707,6 +807,7 @@ import {
   getPoolStatus,
   getWalletStatus,
   getSweepPlan,
+  getSweepReadiness,
   listAllAddresses,
   listDepositsPaged,
   confirmDeposits,
@@ -716,14 +817,11 @@ import {
   startSweep,
   listSweepRuns,
   waitForSweepRun,
-  startCryptoScan,
-  listScanRuns,
-  cancelScanRun,
-  waitForScanRun,
   setAddressStatus,
   exportDepositsCSV,
   initializeWallet,
   updateCryptoConfig,
+  isCryptoNoResponseError,
   testRPCEndpoint,
   autoPickRPC,
   importHotMnemonic,
@@ -732,6 +830,7 @@ import {
   type AdminAddressSummary,
   type CryptoConfig,
   type CryptoConfigPatch,
+  type CryptoConfigSaveResult,
   type DepositConfirmOutcome,
   type DepositRecord,
   type DepositSummary,
@@ -742,11 +841,15 @@ import {
   type BlockedSweep,
   type SweepSummary,
   type SweepRun,
-  type ScanRun,
+  type SweepGate,
   type WalletSecurityStatus,
   type WalletOperationAction,
   type CryptoVerification
 } from '@/api/admin/crypto'
+import type { SignerShardStatus } from '@/api/admin/cryptoSigner'
+import { detectSignerCrypto, detectSignerCryptoSupport, type SignerCrypto } from '@/utils/signer/cryptoProvider'
+import { buildSweepAuditInfo, type SweepAuditInfo } from '@/utils/signer/audit'
+import { isShareRequiredError } from '@/utils/signer/errors'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -903,7 +1006,7 @@ const tableUi = {
 const statCardUi = {
   container: 'gap-y-1.5',
   wrapper: 'items-start',
-  leading: 'p-2.5 rounded-full bg-primary/10 ring ring-inset ring-primary/25',
+  leading: 'icon-orb-primary',
   title: 'font-normal text-muted text-xs uppercase'
 }
 
@@ -968,6 +1071,7 @@ const depositTableColumns = computed<TableColumn<DepositRecord>[]>(() => [
   { accessorKey: 'native_price_usd', header: t('admin.crypto.nativePrice') },
   { accessorKey: 'native_price_at', header: t('admin.crypto.nativePriceAt') },
   { accessorKey: 'status', header: t('common.status') },
+  { accessorKey: 'credited_at', header: t('admin.crypto.depCreditedAt') },
   { accessorKey: 'tx_hash', header: 'TX' },
   { accessorKey: 'created_at', header: t('admin.crypto.colTime') }
 ])
@@ -1006,17 +1110,19 @@ const pendingChannelEnabled = ref(false)
 const pendingSweepAuto = ref(false)
 
 const deposits = ref<DepositRecord[]>([])
-const depositSummary = ref<DepositSummary>({ total: 0, credited: 0, pending: 0, ignored: 0, amount: 0 })
+const depositSummary = ref<DepositSummary>({ total: 0, credited: 0, pending: 0, ignored: 0, amount: 0, provisional: 0, revoked: 0 })
 const depositChain = ref('')
 const depositStatus = ref('')
 const depositPage = ref(1)
 const depositPageSize = 50
 const loadingDeposits = ref(false)
-const scanningDeposits = ref(false)
-const activeScan = ref<ScanRun | null>(null)
-const cancellingScan = ref(false)
-let scanPoll: AbortController | null = null
-onUnmounted(() => scanPoll?.abort())
+const cryptoScan = useCryptoScan(withCryptoVerification, async completed => {
+  if (completed) depositPage.value = 1
+  await loadDeposits()
+}, appStore)
+provide(cryptoScanKey, cryptoScan)
+const { running: scanningDeposits, resume: resumeScanRun } = cryptoScan
+const runDepositCatchup = () => cryptoScan.start()
 
 const depositTotalPages = computed(() =>
   Math.max(1, Math.ceil(depositSummary.value.total / depositPageSize))
@@ -1048,6 +1154,22 @@ const walletLoaded = ref(false)
 const walletChannelEnabled = ref(false)
 const walletOk = ref(false)
 const walletSecurityLocked = ref(false)
+// Last security-monitor snapshot, kept for the merged overview status strip.
+const walletSecurityStatus = ref<WalletSecurityStatus | null>(null)
+// v3 vault state from the signer shard setup (PR #519 contract).
+const walletSignerLocked = ref(false)
+const signerStatus = ref<SignerShardStatus | null>(null)
+// Backend-owned sweep readiness (GET /admin/crypto/sweep/readiness). Null means
+// the endpoint is unavailable (older backend/spec) and the local fallback runs.
+const sweepGate = ref<SweepGate | null>(null)
+const signerCrypto = ref<SignerCrypto | null>(null)
+const sweepUnlockOpen = ref(false)
+// Detail cards expose their loaders so the single overview refresh can update
+// them together with the page statistics.
+const walletSecurityPanel = ref<{ refresh?: () => Promise<void> } | null>(null)
+const signerShardsPanel = ref<{ refresh?: () => Promise<void> } | null>(null)
+const refreshingOverview = ref(false)
+const signerLocked = computed(() => signerStatus.value?.locked === true || walletSignerLocked.value)
 const walletCanDerive = computed(() => walletOk.value && walletLoaded.value && !walletSecurityLocked.value)
 const walletReady = computed(() => walletCanDerive.value && walletChannelEnabled.value)
 const walletStateLabel = computed(() => walletSecurityLocked.value ? 'admin.crypto.walletSecurityLocked'
@@ -1068,12 +1190,188 @@ const hotMnemonic = ref('')
 
 // A real sweep needs a destination. Without one the backend refuses anyway;
 // blocking here stops the operator before they wonder why nothing happened.
-const sweepReady = computed(() => {
-  if (!walletReady.value) return false
+const sweepDestinationConfigured = computed(() => {
   const hot = config.value?.hot_wallet_evm?.trim() ?? ''
   if (!hot) return false
   return hot.replace(/^0x/i, '').replace(/0/g, '') !== ''
 })
+// Fallback used only when the readiness endpoint is unavailable: the old local
+// derivation, so an older backend still gets a working (if less precise) page.
+const sweepGateFallbackReady = computed(() => walletReady.value && sweepDestinationConfigured.value)
+const sweepGateReason = computed(() => sweepGate.value?.reason ?? '')
+const sweepGateReasonKey = computed(() => {
+  switch (sweepGateReason.value) {
+    case 'wallet_unavailable': return 'admin.crypto.sweepGate.walletUnavailable'
+    case 'destination_missing': return 'admin.crypto.sweepGate.destinationMissing'
+    case 'destination_mismatch': return 'admin.crypto.sweepGate.destinationMismatch'
+    case 'destination_invalid': return 'admin.crypto.sweepGate.destinationInvalid'
+    case 'channel_disabled': return 'admin.crypto.sweepGate.channelDisabled'
+    case 'security_locked': return 'admin.crypto.sweepGate.securityLocked'
+    case 'wallet_not_ready': return 'admin.crypto.sweepGate.walletNotReady'
+    case 'signer_locked': return 'admin.crypto.sweepGate.signerLocked'
+    default: return 'admin.crypto.sweepGate.walletNotReady'
+  }
+})
+const sweepReady = computed(() => sweepGate.value ? sweepGate.value.ready : sweepGateFallbackReady.value)
+const sweepBlockedDescription = computed(() => {
+  if (sweepGate.value) {
+    return sweepGate.value.ready ? '' : t(sweepGateReasonKey.value)
+  }
+  // Pre-readiness-endpoint fallback wording (matches the old tooltip).
+  if (sweepGateFallbackReady.value) return ''
+  return !walletOk.value
+    ? t('admin.crypto.walletUnavailable')
+    : !walletLoaded.value
+      ? t('admin.crypto.hotAddressLocked')
+      : t('admin.crypto.walletNotReady')
+})
+const sweepBlockedTitle = computed(() => (sweepReady.value ? '' : sweepBlockedDescription.value))
+
+// The signer window is published by the backend (signer/status.unlocked_until).
+// Count down locally only against that deadline; when it lapses the state is
+// re-read so the button goes back to disabled on its own.
+const unlockClock = ref(Date.now())
+let unlockTicker: ReturnType<typeof setInterval> | null = null
+const signerUnlockUntilMs = computed(() => {
+  const raw = signerStatus.value?.unlocked_until ?? sweepGate.value?.signer_unlocked_until
+  if (!raw) return 0
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed) ? parsed : 0
+})
+const signerUnlockRemaining = computed(() => {
+  if (!signerUnlockUntilMs.value) return 0
+  return Math.max(0, Math.ceil((signerUnlockUntilMs.value - unlockClock.value) / 1000))
+})
+const signerUnlockLabel = computed(() => {
+  const total = signerUnlockRemaining.value
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
+})
+const signerWindowExpired = ref(false)
+watch(signerUnlockRemaining, (remaining, previous) => {
+  if (previous > 0 && remaining === 0) {
+    // The 15-minute lease ran out: the signer is sealed again.
+    signerWindowExpired.value = true
+    void refreshSweepState()
+  } else if (remaining > 0) {
+    signerWindowExpired.value = false
+  }
+})
+
+// A lease that lapsed on this page means the signer is already locked, even
+// before the next status read confirms it. Badges, the sweep gate alert and the
+// overview CTA all key off these two computeds so they can never disagree.
+const signerWindowExpiredNow = computed(() => !signerLocked.value && signerUnlockUntilMs.value > 0 && signerUnlockRemaining.value === 0)
+const signerEffectivelyLocked = computed(() => signerLocked.value || signerWindowExpiredNow.value)
+const windowExpiredVisible = computed(() => signerWindowExpired.value || signerWindowExpiredNow.value)
+const securityMonitoringHealthy = computed(() => !!walletSecurityStatus.value
+  && walletSecurityStatus.value.enabled
+  && !walletSecurityStatus.value.deposits_paused
+  && !walletSecurityLocked.value)
+const signerHealthy = computed(() => !!signerStatus.value?.configured && !signerEffectivelyLocked.value)
+const overviewSweepTarget = computed(() => (signerEffectivelyLocked.value
+  ? { name: 'AdminCryptoSweeps', query: { unlock: '1' } }
+  : { name: 'AdminCryptoSweeps' }))
+const securityHintKey = computed(() => {
+  if (!walletSecurityStatus.value) return 'admin.crypto.overview.statusUnknown'
+  if (walletSecurityLocked.value) return 'admin.crypto.walletSecurityLocked'
+  if (walletSecurityStatus.value.deposits_paused) return 'admin.crypto.walletSecurityDepositsPaused'
+  if (!walletSecurityStatus.value.enabled) return 'admin.crypto.walletSecurityDisabled'
+  return 'admin.crypto.walletSecurityMonitoring'
+})
+const signerHintKey = computed(() => {
+  if (!signerStatus.value?.configured) return 'admin.crypto.signer.notConfiguredTitle'
+  if (windowExpiredVisible.value) return 'admin.crypto.signer.lockedExpired'
+  if (signerLocked.value) return 'admin.crypto.signer.locked'
+  return 'admin.crypto.signer.unlocked'
+})
+const overviewSegments = computed<OverviewStatusSegment[]>(() => [
+  {
+    id: 'wallet',
+    ok: walletReady.value,
+    titleKey: 'admin.crypto.overview.walletSegment',
+    hintKey: walletReady.value ? 'admin.crypto.walletReady' : walletStateLabel.value,
+    actionLabel: 'admin.crypto.overview.walletAction'
+  },
+  {
+    id: 'security',
+    ok: securityMonitoringHealthy.value,
+    titleKey: 'admin.crypto.overview.securitySegment',
+    hintKey: securityHintKey.value,
+    actionLabel: 'admin.crypto.overview.securityAction'
+  },
+  {
+    id: 'signer',
+    ok: signerHealthy.value,
+    titleKey: 'admin.crypto.overview.signerSegment',
+    hintKey: signerHintKey.value,
+    actionLabel: 'admin.crypto.overview.signerAction'
+  }
+])
+const walletSetupSteps = [
+  'admin.crypto.walletSetupStep1',
+  'admin.crypto.walletSetupStep2',
+  'admin.crypto.walletSetupStep3'
+] as const
+
+function goSection(target: CryptoSection): void {
+  if (routed) section.value = target
+  else switchTab(target)
+}
+
+function scrollToDetail(selector: string): void {
+  const element = document.querySelector(selector)
+  if (!element || typeof (element as HTMLElement).scrollIntoView !== 'function') return
+  ;(element as HTMLElement).scrollIntoView({ block: 'center' })
+}
+
+function onOverviewSegmentAction(id: OverviewStatusId): void {
+  if (id === 'wallet') {
+    goSection('config')
+    return
+  }
+  if (id === 'security') {
+    scrollToDetail('.crypto-view__security')
+    return
+  }
+  // A configured signer is fixed by unlocking it; an unconfigured one first
+  // needs the setup card, which is right below on the overview.
+  if (signerStatus.value?.configured) {
+    openSweepUnlock()
+    return
+  }
+  scrollToDetail('.crypto-view__signer')
+}
+
+/**
+ * The single overview refresh: status sources (wallet, security monitor,
+ * signer, sweep readiness) plus the address/deposit statistics in one click.
+ */
+async function refreshOverview(): Promise<void> {
+  if (refreshingOverview.value) return
+  refreshingOverview.value = true
+  try {
+    await Promise.allSettled([
+      refreshSweepState(),
+      walletSecurityPanel.value?.refresh?.(),
+      signerShardsPanel.value?.refresh?.(),
+      loadAddresses(),
+      loadDeposits()
+    ])
+  } finally {
+    refreshingOverview.value = false
+  }
+}
+
+// The card re-reads the signer by itself; here only the page-level flag has to
+// follow so the sweep gate wording turns into "window expired" immediately.
+function onSignerWindowExpired(): void {
+  signerWindowExpired.value = true
+}
+
+// UButton instance ref; used to focus 执行归集 right after an unlock.
+const sweepRunButton = ref<{ $el?: HTMLElement } | null>(null)
+let disposed = false
+const routerInstance = getCurrentInstance()?.appContext.config.globalProperties.$router as Router | undefined
 
 const sweepConfirmMessage = computed(() =>
   t('admin.crypto.sweepConfirmMessage', {
@@ -1138,6 +1436,24 @@ function statusColor(status: string): 'success' | 'warning' | 'error' | 'neutral
   return 'neutral'
 }
 
+// Instant-credit state for one deposit row. provisional=true without a
+// revocation means the balance was credited at 0 confirmations and is still
+// inside the risk window; revoked_at means the chain invalidated it and the
+// credit was clawed back. Older backends omit both fields: degrade to nothing.
+function isDepositProvisional(row: DepositRecord): boolean {
+  return Boolean(row.provisional) && !row.revoked_at
+}
+
+function isDepositRevoked(row: DepositRecord): boolean {
+  return Boolean(row.revoked_at)
+}
+
+function depositRevokeReason(row: DepositRecord): string {
+  if (!row.revoked_at) return ''
+  const copy = depositRevokeReasonCopy(row.revoke_reason)
+  return copy.params ? t(copy.key, copy.params) : t(copy.key)
+}
+
 const addressStats = computed(() => [
   { label: 'admin.crypto.statAddresses', icon: 'i-lucide-wallet-cards', value: addressSummary.value.address_count },
   { label: 'admin.crypto.statDeposits', icon: 'i-lucide-inbox', value: addressSummary.value.deposit_count },
@@ -1150,7 +1466,11 @@ const depositStats = computed(() => [
   { label: 'admin.crypto.depCredited', icon: 'i-lucide-circle-check', value: depositSummary.value.credited },
   { label: 'admin.crypto.depPending', icon: 'i-lucide-hourglass', value: depositSummary.value.pending },
   { label: 'admin.crypto.depIgnored', icon: 'i-lucide-circle-alert', value: depositSummary.value.ignored },
-  { label: 'admin.crypto.depAmount', icon: 'i-lucide-coins', value: fmtAmount(depositSummary.value.amount) }
+  { label: 'admin.crypto.depAmount', icon: 'i-lucide-coins', value: fmtAmount(depositSummary.value.amount) },
+  // Instant-credit risk window: a nonzero provisional count means money is out
+  // before final confirmation; revoked counts the claw-backs (subset of reverted).
+  { label: 'admin.crypto.depProvisional', icon: 'i-lucide-timer', value: depositSummary.value.provisional ?? 0 },
+  { label: 'admin.crypto.depRevoked', icon: 'i-lucide-undo-2', value: depositSummary.value.revoked ?? 0 }
 ])
 
 // --- RPC endpoint table -------------------------------------------------
@@ -1321,6 +1641,7 @@ async function loadConfig() {
       gas_topup: loaded.gas_topup ?? {},
       confirmations: loaded.confirmations ?? {},
       scan_range: loaded.scan_range ?? {},
+      scan_concurrency: loaded.scan_concurrency ?? {},
       hot_wallet_evm: loaded.hot_wallet_evm ?? '',
       hot_wallet_solana: loaded.hot_wallet_solana ?? '',
       hot_index: 0,
@@ -1368,7 +1689,7 @@ async function manageRPC() {
 // Keep this strict allowlist aligned with the server. Any other changed field
 // requires payment verification, including fields added in the future.
 const LOW_RISK_CONFIG_FIELDS = new Set<keyof CryptoConfigPatch>([
-  'sweep_global_threshold', 'sweep_min_per_address', 'scan_range',
+  'sweep_global_threshold', 'sweep_min_per_address', 'scan_range', 'scan_concurrency',
   'credit_min_amount', 'credit_max_amount'
 ])
 
@@ -1429,10 +1750,20 @@ async function saveConfig() {
     // rewrite maps the UI never renders (rpc, gas_topup, confirmations,
     // scan_range, per-chain thresholds) — a null map could blank them.
     const save = async (verification?: CryptoVerification) => {
-      await updateCryptoConfig(patch, verification)
+      let result: CryptoConfigSaveResult
+      try {
+        result = await updateCryptoConfig(patch, verification)
+      } catch (err) {
+        // No answer does not mean the save failed: the server may have stored it
+        // and only been slow to answer. Say that instead of "check your connection".
+        if (isCryptoNoResponseError(err)) throw new Error(t('admin.crypto.saveNoResponse'))
+        throw err
+      }
       loadedSnapshot.value = snapshot
       if (rpcUnlocked.value) configuredRPCChains.value = Object.keys(snapshot.rpc).filter(chain => snapshot.rpc[chain]?.trim())
       configSaved.value = true
+      // Stored, but a sweep or scan in progress delays the apply. It is not a failure.
+      if (!result.applied) appStore.showInfo(t('admin.crypto.saveApplyDeferred'), 10000)
       await loadWalletStatus()
     }
     const requiresVerification = Object.keys(patch).some(key => !LOW_RISK_CONFIG_FIELDS.has(key as keyof CryptoConfigPatch))
@@ -1572,6 +1903,7 @@ async function doSweep(dryRun: boolean, chains?: string[]) {
   if (sweeping.value) return
   sweeping.value = true
   const operationTab = activeTab.value
+  let shareRequired = false
   try {
     if (!dryRun && !await notifyOperationIntent('sweep')) return
     if (activeTab.value !== operationTab) return
@@ -1579,12 +1911,64 @@ async function doSweep(dryRun: boolean, chains?: string[]) {
     if (activeTab.value !== operationTab) return
     const label = dryRun ? t('admin.crypto.sweepDryRun') : sweepConfirmMessage.value
     const completed = await withCryptoVerification(label, async (verification) => {
-      activeSweep.value = await startSweep(dryRun, verification, chains)
+      try {
+        activeSweep.value = await startSweep(dryRun, verification, chains)
+      } catch (error) {
+        // A v3 vault can reject the run even when the shard status was not
+        // loaded yet; route the operator to the share prompt instead of a
+        // generic failure.
+        if (!dryRun && isShareRequiredError(error)) shareRequired = true
+        throw error
+      }
     })
     if (completed && activeSweep.value) await followSweepRun(activeSweep.value)
   } finally {
     sweeping.value = false
+    if (shareRequired) {
+      walletSignerLocked.value = true
+      openSweepUnlock()
+    }
   }
+}
+
+/**
+ * Executes one real sweep after the operator unlocked the signer with a share.
+ * Returns the audit summary shown inside the unlock dialog.
+ */
+async function runUnlockedSweep(share: string, totpCode: string): Promise<SweepAuditInfo> {
+  if (!await notifyOperationIntent('sweep')) throw new Error(t('admin.crypto.walletOperationNotifyFailed'))
+  await loadSweepPlan()
+  const plan = sweepPlan.value
+  sweeping.value = true
+  sweepRunError.value = ''
+  sweepPoll?.abort()
+  const controller = new AbortController()
+  sweepPoll = controller
+  try {
+    const run = await startSweep(false, { totpCode }, undefined, share)
+    activeSweep.value = run
+    const finished = await waitForSweepRun(run, controller.signal, next => { activeSweep.value = next })
+    sweepSummary.value = finished.summary ?? null
+    await Promise.all([loadSweepRecords(), loadSweepPlan()])
+    if (finished.error) {
+      sweepRunError.value = finished.error
+      throw new Error(finished.error)
+    }
+    appStore.showSuccess(t('admin.crypto.sweepCompleted'))
+    return buildSweepAuditInfo({ plan, summary: finished.summary, finished: finished.finished })
+  } finally {
+    if (sweepPoll === controller) {
+      sweepPoll = null
+      sweeping.value = false
+    }
+  }
+}
+
+function onUnlockedSweepCompleted(): void {
+  walletSignerLocked.value = false
+  if (signerStatus.value) signerStatus.value = { ...signerStatus.value, locked: false }
+  signerWindowExpired.value = false
+  void refreshSweepState().then(() => focusSweepRunButton())
 }
 
 // A released failure no longer holds its address, so the normal sweep run is
@@ -1618,9 +2002,14 @@ async function followSweepRun(run: SweepRun) {
 }
 
 // The run button opens a confirmation that restates the destination and the
-// amount: two deliberate clicks before any funds move.
+// amount: two deliberate clicks before any funds move. A locked signer needs
+// a recovery share first, so it opens the unlock dialog instead.
 function requestSweep() {
   if (!sweepReady.value) return
+  if (signerLocked.value) {
+    openSweepUnlock()
+    return
+  }
   void doSweep(false)
 }
 
@@ -1728,6 +2117,8 @@ async function loadWalletStatus() {
     walletConfigured.value = st.configured === true
     walletLoaded.value = st.ready === true
     walletChannelEnabled.value = st.enabled === true
+    walletSignerLocked.value = st.signer_locked === true
+    if (st.shards) signerStatus.value = st.shards
     if (st.security) updateWalletSecurityState(st.security)
   } catch {
     // Reflect unavailable state in the wallet badge without breaking the page.
@@ -1739,9 +2130,161 @@ async function loadWalletStatus() {
   }
 }
 
+// The backend owns the "can I sweep" verdict; keep wallet/status and the gate
+// in step so the button and its reason never disagree.
+async function loadSweepGate() {
+  try {
+    const gate = await getSweepReadiness()
+    // Only a well-formed verdict replaces the local fallback; a spec/mock or an
+    // older backend must not accidentally make the button unusable.
+    sweepGate.value = gate && typeof gate.ready === 'boolean' ? gate : null
+  } catch {
+    // Older backend or a transient read failure: keep the local fallback.
+    sweepGate.value = null
+  }
+}
+
+async function refreshSweepState() {
+  await Promise.all([loadWalletStatus(), loadSweepGate()])
+}
+
+// Focus 执行归集 after an unlock so the operator lands on the enabled action.
+async function focusSweepRunButton() {
+  await nextTick()
+  const element = sweepRunButton.value?.$el
+  if (!element || typeof element.focus !== 'function') return
+  element.focus()
+  if (typeof element.scrollIntoView === 'function') element.scrollIntoView({ block: 'center' })
+}
+
 function updateWalletSecurityState(state: WalletSecurityStatus) {
+  walletSecurityStatus.value = state
   walletSecurityLocked.value = state.locked || state.deposits_paused
   if (walletSecurityLocked.value) reflectSecurityChannelPause()
+}
+
+function onSignerStatusChange(next: SignerShardStatus) {
+  signerStatus.value = next
+  walletSignerLocked.value = next.locked
+  // A verify+unlock changes both the signer and the sweep gate.
+  void loadSweepGate()
+}
+
+/**
+ * Verify+unlock succeeded on the signer panel. Refresh the sweep gate, jump to
+ * the sweep panel (routed mode) and focus the now-enabled run button.
+ */
+async function onSignerUnlocked(next: SignerShardStatus): Promise<void> {
+  signerStatus.value = next
+  walletSignerLocked.value = next.locked
+  signerWindowExpired.value = false
+  await refreshSweepState()
+  // The signer card already raised the unlock toast; do not double-toast here.
+  if (!routed) {
+    switchTab('sweep')
+    await focusSweepRunButton()
+    return
+  }
+  const current = routerInstance?.currentRoute.value
+  if (!routerInstance || current?.name === 'AdminCryptoSweeps') {
+    await focusSweepRunButton()
+    return
+  }
+  // The sub-page switch remounts this view, so the focus request travels as an
+  // explicit route intent instead of local state.
+  void routerInstance.push({ name: 'AdminCryptoSweeps', query: { ...current?.query, unlock: 'ready' } })
+}
+
+/**
+ * Resolve the browser crypto implementation on demand. A non-secure context
+ * or a missing CSPRNG disables the flow with an explicit message; there is no
+ * weak-random fallback.
+ */
+function ensureSignerCrypto(): boolean {
+  if (signerCrypto.value) return true
+  const support = detectSignerCryptoSupport()
+  if (!support.supported) {
+    appStore.showError(describeCryptoUnavailable(support.reason))
+    return false
+  }
+  try {
+    signerCrypto.value = detectSignerCrypto()
+    return true
+  } catch {
+    appStore.showError(describeCryptoUnavailable(support.reason))
+    return false
+  }
+}
+
+function openUnlockDialog(): void {
+  if (!ensureSignerCrypto()) return
+  sweepUnlockOpen.value = true
+}
+
+// Drop the one-shot route intent so a refresh, a back/forward step or a second
+// click cannot replay the unlock dialog.
+function stripUnlockIntent(): void {
+  if (!routerInstance) return
+  const current = routerInstance.currentRoute.value
+  if (String(current.query.unlock ?? '') === '') return
+  const { unlock: _unlock, ...rest } = current.query
+  void routerInstance.replace({ name: current.name ?? undefined, query: rest, hash: current.hash })
+}
+
+/**
+ * Opens the signer unlock flow.
+ *
+ * Routing is the trap that made 「去解锁并归集」 a dead end: each crypto
+ * sub-page is its own route with its own page key, so switching to
+ * /admin/crypto/sweeps remounts the view and silently drops any local
+ * "dialog open" flag. The intent therefore travels in the URL and the sweeps
+ * route consumes it on mount.
+ */
+function openSweepUnlock(): void {
+  if (!routed) {
+    switchTab('sweep')
+    openUnlockDialog()
+    return
+  }
+  if (!routerInstance) return
+  const current = routerInstance.currentRoute.value
+  if (current.name === 'AdminCryptoSweeps') {
+    // Already on the sweep page and still mounted: open locally.
+    openUnlockDialog()
+    return
+  }
+  const query = { ...current.query, unlock: '1' }
+  void routerInstance.push({ name: 'AdminCryptoSweeps', query }).then(() => {
+    // If the view was remounted (production), the next instance consumes the
+    // intent; if it was reused (specs, keep-alive), open it here.
+    if (disposed) return
+    openUnlockDialog()
+    stripUnlockIntent()
+  })
+}
+
+/**
+ * Runs on mount: consumes `?unlock=1` (open the shard dialog) or
+ * `?unlock=ready` (signer just unlocked, focus 执行归集).
+ */
+async function consumeUnlockIntent(): Promise<void> {
+  if (!routerInstance) return
+  const intent = String(routerInstance.currentRoute.value.query.unlock ?? '')
+  if (!intent) return
+  stripUnlockIntent()
+  if (intent === 'ready') {
+    await focusSweepRunButton()
+    return
+  }
+  if (signerEffectivelyLocked.value) openUnlockDialog()
+}
+
+function describeCryptoUnavailable(reason: string | null): string {
+  return t(reason === 'insecure-context'
+    ? 'admin.crypto.signer.insecureContext'
+    : reason === 'no-csprng'
+      ? 'admin.crypto.signer.noCsprng'
+      : 'admin.crypto.signer.noAes')
 }
 
 function reflectSecurityChannelPause() {
@@ -1755,7 +2298,7 @@ function reflectSecurityChannelPause() {
 
 async function onWalletSecurityRecovered() {
   reflectSecurityChannelPause()
-  await loadWalletStatus()
+  await refreshSweepState()
 }
 
 // Derive the Gas wallet addresses in the main service and fill the destination.
@@ -1917,126 +2460,27 @@ async function submitDepositConfirm(note: string) {
   }
 }
 
-async function runDepositCatchup() {
-  if (scanningDeposits.value) return
-  scanningDeposits.value = true
-  activeScan.value = null
-  try {
-    // Forward catch-up only: needs no second factor, runs in the background on
-    // the server and keeps going until the cursor reaches the confirmed head.
-    const run = await startCryptoScan(0)
-    if (!run) {
-      // A server that predates background scans has already finished one pass.
-      depositPage.value = 1
-      await loadDeposits()
-      appStore.showSuccess(t('admin.crypto.scanDepositsDone'))
-      return
-    }
-    activeScan.value = run
-    await followScanRun(run)
-  } catch (error) {
-    // A scan that is already running (409) or one whose start response was lost
-    // is picked up instead of reported as a failure.
-    const running = await findRunningScan()
-    if (running) {
-      await followScanRun(running)
-    } else {
-      appStore.showError(extractApiErrorMessage(error, t('admin.crypto.scanDepositsFailed')))
-    }
-  } finally {
-    if (!scanPoll) scanningDeposits.value = false
-  }
-}
-
-async function findRunningScan(): Promise<ScanRun | null> {
-  try {
-    return (await listScanRuns()).find(run => run.status === 'running') ?? null
-  } catch {
-    return null
-  }
-}
-
-// Polls one run. Leaving the page aborts only this polling: the scan keeps
-// running on the server and is picked up again by resumeScanRun.
-async function followScanRun(run: ScanRun) {
-  scanPoll?.abort()
-  const controller = new AbortController()
-  scanPoll = controller
-  scanningDeposits.value = true
-  try {
-    const result = await waitForScanRun(run, controller.signal, next => { activeScan.value = next })
-    if (result.status === 'completed') {
-      activeScan.value = null
-      depositPage.value = 1
-    }
-    // A scan that stopped early may still have recorded deposits.
-    await loadDeposits()
-    if (result.status === 'completed') appStore.showSuccess(t('admin.crypto.scanDepositsDone'))
-    else if (result.status === 'failed') appStore.showError(scanStopTitle(result))
-  } catch (error) {
-    if (!controller.signal.aborted) appStore.showError(extractApiErrorMessage(error, t('admin.crypto.scanDepositsFailed')))
-  } finally {
-    if (scanPoll === controller) {
-      scanPoll = null
-      scanningDeposits.value = false
-    }
-  }
-}
-
-// The scan outlives the page, so entering the tab re-attaches to a running one.
-async function resumeScanRun() {
-  if (scanPoll || scanningDeposits.value) return
-  const running = await findRunningScan()
-  if (running) void followScanRun(running)
-}
-
-// Cancelling needs the same fresh proof as a sweep. Saved progress stays saved;
-// the polling already running reports the final "cancelled" state.
-async function cancelScan() {
-  const run = activeScan.value
-  if (!run || run.status !== 'running' || cancellingScan.value) return
-  cancellingScan.value = true
-  try {
-    await withCryptoVerification(t('admin.crypto.scanRunCancelVerify'), async (verification) => {
-      await cancelScanRun(run.id, verification)
-    })
-  } finally {
-    cancellingScan.value = false
-  }
-}
-
-function scanStopTitle(run: ScanRun | null): string {
-  if (run?.status === 'cancelled') return t('admin.crypto.scanRunCancelled')
-  if (run?.stop_reason === 'stalled') return t('admin.crypto.scanRunStalled')
-  if (run?.stop_reason === 'deadline') return t('admin.crypto.scanRunDeadline')
-  return t('admin.crypto.scanDepositsFailed')
-}
-
-const scanRunning = computed(() => scanningDeposits.value && (!activeScan.value || activeScan.value.status === 'running'))
-const scanAlertTitle = computed(() => scanRunning.value ? t('admin.crypto.scanDepositsRunning') : scanStopTitle(activeScan.value))
-const scanAlertColor = computed(() => {
-  if (scanRunning.value) return 'info'
-  return activeScan.value?.status === 'cancelled' ? 'warning' : 'error'
-})
-const scanProgressLine = computed(() => {
-  const run = activeScan.value
-  if (!run || (run.rounds === 0 && run.busy_retries === 0)) return ''
-  const parts = [t('admin.crypto.scanRunRounds', { count: run.rounds })]
-  if (run.busy_retries > 0) parts.push(t('admin.crypto.scanRunWaited', { count: run.busy_retries }))
-  return parts.join(' · ')
-})
-const scanChainLines = computed(() => (activeScan.value?.chains ?? []).map(chain => chain.head_known
-  ? t('admin.crypto.scanRunChain', { chain: chain.chain, cursor: chain.cursor, head: chain.confirmed_head, remaining: chain.remaining })
-  : t('admin.crypto.scanRunChainPending', { chain: chain.chain, cursor: chain.cursor })))
-
 // Sub-page routes drive the tab panels; the overview keeps the addresses panel ready behind it.
 watch(section, value => { if (routed && value !== 'overview' && value !== activeTab.value) switchTab(value) }, { immediate: true })
 
-onMounted(() => {
+onMounted(async () => {
   void loadConfig()
   // The default tab is addresses, so load it without waiting for a click.
   void loadAddresses()
-  // The lock badge lives in the config tab but reflects live state.
-  void loadWalletStatus()
+  // The lock badge lives in the config tab but reflects live state; the sweep
+  // gate is what enables 执行归集 and names the blocking reason.
+  await refreshSweepState()
+  await consumeUnlockIntent()
+  unlockTicker = setInterval(() => {
+    if (document.visibilityState === 'visible' && signerUnlockUntilMs.value > 0) {
+      unlockClock.value = Date.now()
+    }
+  }, 1000)
+})
+
+onUnmounted(() => {
+  disposed = true
+  if (unlockTicker) clearInterval(unlockTicker)
+  unlockTicker = null
 })
 </script>

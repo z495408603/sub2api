@@ -109,6 +109,12 @@ interface Props {
   closeOnEscape?: boolean
   closeOnClickOutside?: boolean
   showCloseButton?: boolean
+  /**
+   * Render the header close button in its disabled state instead of hiding it. Used by dialogs
+   * that must stay on screen for a minimum time (one-time API key receipt) so the control is
+   * visibly unavailable rather than missing.
+   */
+  closeButtonDisabled?: boolean
   zIndex?: number
   /**
    * Text of the quiet "restored your unsubmitted input" line (see useDialogDraft); empty hides
@@ -129,6 +135,7 @@ const props = withDefaults(defineProps<Props>(), {
   closeOnEscape: true,
   closeOnClickOutside: false,
   showCloseButton: true,
+  closeButtonDisabled: false,
   zIndex: 50,
   draftNotice: '',
   draftDiscardLabel: ''
@@ -161,7 +168,7 @@ const widthClasses: Record<DialogWidth, string> = {
 // centring: a resting transform would make the panel the containing block of `position: fixed`
 // content inside it.
 const modalUi = computed(() => ({
-  content: `base-dialog-panel relative inset-auto translate-none w-full max-h-[95vh] sm:max-h-[90vh] ${widthClasses[props.width]}`,
+  content: `base-dialog-panel relative inset-auto translate-none w-full max-h-[95dvh] sm:max-h-[90dvh] ${widthClasses[props.width]}`,
   header: ['base-dialog-header', props.showCloseButton && 'pe-14 sm:pe-14'].filter(Boolean).join(' '),
   body: 'base-dialog-body',
   footer: 'base-dialog-footer justify-end gap-2'
@@ -179,7 +186,11 @@ const panelElement = () => overlayRef.value?.querySelector<HTMLElement>('.base-d
 
 // Only the close button, Escape and the veil close the dialog. UModal's own `update:open` is not
 // used: reka also reports Escape and outside interaction through it, which this layer owns.
-const closeButtonProps = { onClick: () => emit('close') }
+// `closeButtonDisabled` keeps the control visible but inert for minimum-display dialogs.
+const closeButtonProps = computed(() => ({
+  onClick: () => emit('close'),
+  disabled: props.closeButtonDisabled
+}))
 
 const onPanelLeft = () => {
   if (props.show) return
@@ -299,11 +310,11 @@ onUnmounted(() => {
 }
 
 .base-dialog.modal-overlay[data-state='open'] {
-  animation: base-dialog-veil-in 200ms cubic-bezier(0.2, 0, 0, 1);
+  animation: base-dialog-veil-in 200ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .base-dialog.modal-overlay[data-state='closed'] {
-  animation: base-dialog-veil-out 200ms cubic-bezier(0.2, 0, 0, 1) forwards;
+  animation: base-dialog-veil-out 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)) forwards;
   pointer-events: none;
 }
 

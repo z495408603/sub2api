@@ -59,6 +59,12 @@ func (s *GatewayService) SelectAccountForModel(ctx context.Context, groupID *int
 
 // SelectAccountForModelWithExclusions selects an account supporting the requested model while excluding specified accounts.
 func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
+	return withModelTransientFallback(ctx, func(ctx context.Context) (*Account, error) {
+		return s.selectAccountForModelWithExclusionsOnce(ctx, groupID, sessionHash, requestedModel, excludedIDs)
+	})
+}
+
+func (s *GatewayService) selectAccountForModelWithExclusionsOnce(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
 	if err := CheckSecurityPenaltySchedulingGroup(ctx, groupID); err != nil {
 		return nil, err
 	}
@@ -130,6 +136,12 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 // metadataUserID: 用于客户端亲和调度，从中提取客户端 ID
 // sub2apiUserID: 系统用户 ID，用于二维亲和调度
 func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
+	return withModelTransientFallback(ctx, func(ctx context.Context) (*AccountSelectionResult, error) {
+		return s.selectAccountWithLoadAwarenessOnce(ctx, groupID, sessionHash, requestedModel, excludedIDs, metadataUserID, sub2apiUserID)
+	})
+}
+
+func (s *GatewayService) selectAccountWithLoadAwarenessOnce(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
 	if err := CheckSecurityPenaltySchedulingGroup(ctx, groupID); err != nil {
 		return nil, err
 	}
@@ -269,7 +281,11 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		if unsupported > 0 && strings.TrimSpace(requestedModel) != "" {
 			return nil, noAvailableAccountsDueToModelSupport(requestedModel, unsupported)
 		}
-		return nil, ErrNoAvailableAccounts
+		// 平台/分组维度没有任何可调度账号：把 group/platform/model 带进错误文本，
+		// 避免线上只看到裸 "no available accounts" 无法判断是哪一层过滤掉了账号。
+		// 模型名由调用方控制，只放在括号外；本分支没有逐账号计数，分类走 503。
+		return nil, noAvailableAccountsDetail(requestedModel,
+			fmt.Sprintf("group=%v platform=%s schedulable_accounts=0", derefGroupID(groupID), platform))
 	}
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
@@ -588,7 +604,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				profitOK := s.isGatewayAccountProfitEligible(ctx, account)
 				modelSupported := requestedModel == "" || s.isModelSupportedByAccountWithContext(ctx, account, requestedModel)
 				channelOK := !isChannelRestricted(account)
-				modelSchedulable := s.isAccountSchedulableForModelSelection(ctx, account, requestedModel)
+				modelSchedulable := platformOK && profitOK && modelSupported && channelOK && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel)
 				quotaOK := s.isAccountSchedulableForQuota(account)
 				windowCostOK := s.isAccountSchedulableForWindowCost(ctx, account, true)
 				rpmOK := s.isAccountSchedulableForRPM(ctx, account, true)
@@ -746,7 +762,10 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				"total_accounts", len(accounts))
 			return nil, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
 		}
-		return nil, ErrNoAvailableAccounts
+		// 候选被逐账号过滤光了：带上每个过滤原因的计数（平台/模型/调度/配额等），
+		// handler 据此能区分「模型不支持」「平台不匹配」「全忙/限流」。
+		stats := s.logDetailedSelectionFailure(ctx, groupID, sessionHash, requestedModel, platform, accounts, excludedIDs, useMixed)
+		return nil, noAvailableAccountsFromStats(requestedModel, fmt.Sprintf("group=%v platform=%s", derefGroupID(groupID), platform), stats)
 	}
 
 	accountLoads := make([]AccountWithConcurrency, 0, len(candidates))
@@ -834,7 +853,10 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			MaxWaiting:     cfg.FallbackMaxWaiting,
 		})
 	}
-	return nil, ErrNoAvailableAccounts
+	// 等待队列也放不下（会话/候选择尽）：同样附带分组/平台与候选数，禁止裸错误。
+	// 模型名放括号外；这里是容量耗尽而非模型判决，没有计数，分类走 503。
+	return nil, noAvailableAccountsDetail(requestedModel,
+		fmt.Sprintf("group=%v platform=%s candidates=%d wait_plan_exhausted=true", derefGroupID(groupID), platform, len(candidates)))
 }
 
 func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates []*Account, groupID *int64, sessionHash string, preferOAuth bool) (*AccountSelectionResult, bool, error) {
@@ -1273,13 +1295,19 @@ func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool
 }
 
 func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Context, account *Account, requestedModel string) bool {
-	if account == nil {
+	if !account.IsSchedulableForModelWithContext(ctx, requestedModel) {
 		return false
 	}
 	if s.rateLimitService != nil && !s.rateLimitService.ModelTransientAllowed(account.ID, requestedModel) {
-		return false
+		probe, _ := ctx.Value(modelTransientFallbackContextKey{}).(*modelTransientFallbackProbe)
+		if probe == nil || !probe.bypass {
+			if probe != nil {
+				probe.blocked.Store(true)
+			}
+			return false
+		}
 	}
-	return account.IsSchedulableForModelWithContext(ctx, requestedModel)
+	return true
 }
 
 // isAccountInGroup checks if the account belongs to the specified group.
@@ -1679,9 +1707,9 @@ func (s *GatewayService) withWindowCostPrefetch(ctx context.Context, accounts []
 }
 
 // isAccountSchedulableForQuota 检查账号是否在配额限制内
-// 适用于配置了 quota_limit 的 apikey 和 bedrock 类型账号
+// 适用于配置了 quota_limit 的 apikey、bedrock 和 Vertex service_account 类型账号
 func (s *GatewayService) isAccountSchedulableForQuota(account *Account) bool {
-	if !account.IsAPIKeyOrBedrock() {
+	if !account.SupportsAccountQuota() {
 		return true
 	}
 	return !account.IsQuotaExceeded()
@@ -2601,7 +2629,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 	if selected == nil {
 		stats := s.logDetailedSelectionFailure(ctx, groupID, sessionHash, requestedModel, platform, accounts, excludedIDs, false)
 		if requestedModel != "" {
-			return nil, fmt.Errorf("%w supporting model: %s (%s)", ErrNoAvailableAccounts, requestedModel, summarizeSelectionFailureStats(stats))
+			return nil, noAvailableAccountsFromStats(requestedModel, "", stats)
 		}
 		return nil, ErrNoAvailableAccounts
 	}
@@ -2868,7 +2896,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 	if selected == nil {
 		stats := s.logDetailedSelectionFailure(ctx, groupID, sessionHash, requestedModel, nativePlatform, accounts, excludedIDs, true)
 		if requestedModel != "" {
-			return nil, fmt.Errorf("%w supporting model: %s (%s)", ErrNoAvailableAccounts, requestedModel, summarizeSelectionFailureStats(stats))
+			return nil, noAvailableAccountsFromStats(requestedModel, "", stats)
 		}
 		return nil, ErrNoAvailableAccounts
 	}
@@ -3008,7 +3036,7 @@ func (s *GatewayService) diagnoseSelectionFailure(
 			Detail:   fmt.Sprintf("model=%s", requestedModel),
 		}
 	}
-	if !s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) {
+	if !acc.IsSchedulableForModelWithContext(ctx, requestedModel) || (s.rateLimitService != nil && s.rateLimitService.modelTransient.isCooling(acc.ID, requestedModel)) {
 		remaining := acc.GetRateLimitRemainingTimeWithContext(ctx, requestedModel).Truncate(time.Second)
 		return selectionFailureDiagnosis{
 			Category: "model_rate_limited",
@@ -3053,8 +3081,22 @@ func appendSelectionFailureRateSample(samples []string, accountID int64, remaini
 	return append(samples, fmt.Sprintf("%d(%s)", accountID, remaining))
 }
 
+// failureCounts is the structured counterpart of summarizeSelectionFailureStats:
+// the pool size and the per-model verdict counters the handler classifies from.
+func (stats selectionFailureStats) failureCounts() SelectionFailureCounts {
+	pool := stats.Total
+	if pool <= 0 {
+		pool = stats.Eligible + stats.Excluded + stats.Unschedulable + stats.PlatformFiltered +
+			stats.ModelUnsupported + stats.ModelRateLimited + stats.ProfitThreshold + stats.ProfitInvalidRate
+	}
+	return SelectionFailureCounts{Pool: pool, ModelNotSupported: stats.ModelUnsupported, ModelRateLimited: stats.ModelRateLimited}
+}
+
+// summarizeSelectionFailureStats renders the per-reason counters for logs and
+// ops. The trailing pool= / model_not_supported= / model_rate_limited= fields
+// mirror failureCounts() for readers of the text; classification never parses it.
 func summarizeSelectionFailureStats(stats selectionFailureStats) string {
-	return fmt.Sprintf(
+	summary := fmt.Sprintf(
 		"total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d profit_threshold=%d profit_invalid_account_rate=%d",
 		stats.Total,
 		stats.Eligible,
@@ -3066,6 +3108,11 @@ func summarizeSelectionFailureStats(stats selectionFailureStats) string {
 		stats.ProfitThreshold,
 		stats.ProfitInvalidRate,
 	)
+	if counts := stats.failureCounts(); counts.Pool > 0 {
+		summary += fmt.Sprintf(" pool=%d model_not_supported=%d model_rate_limited=%d",
+			counts.Pool, counts.ModelNotSupported, counts.ModelRateLimited)
+	}
+	return summary
 }
 
 // isModelSupportedByAccountWithContext 根据账户平台检查模型支持（带 context）

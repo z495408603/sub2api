@@ -5,18 +5,53 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
+
+// usageBillingMergeFallbackLogInterval 限制「要求合并结算但没有消费者」日志的频率。
+const usageBillingMergeFallbackLogInterval = time.Minute
 
 type usageBillingRepository struct {
 	db *sql.DB
+
+	// mergeBalanceSettlement 把普通余额扣费改走持久化队列 billing_balance_settlements，
+	// 由 UsageBalanceSettlementWorker 按用户合并成一次 users.balance 更新。
+	// 关闭时保持逐请求同步 UPDATE（历史行为）。
+	mergeBalanceSettlement bool
+
+	lastMergeFallbackLog atomic.Int64
 }
 
+// NewUsageBillingRepository builds the billing repository with the legacy
+// per-request settlement mode. Production wiring goes through
+// ProvideUsageBillingRepository so the merge-settlement switch is applied;
+// tests that do not care about that switch can keep using this constructor.
 func NewUsageBillingRepository(_ *dbent.Client, sqlDB *sql.DB) service.UsageBillingRepository {
-	return &usageBillingRepository{db: sqlDB}
+	return newUsageBillingRepository(sqlDB, nil)
+}
+
+// ProvideUsageBillingRepository is the wire provider that applies
+// billing.balance_merge_settlement_enabled.
+func ProvideUsageBillingRepository(_ *dbent.Client, sqlDB *sql.DB, cfg *config.Config) service.UsageBillingRepository {
+	return newUsageBillingRepository(sqlDB, cfg)
+}
+
+func newUsageBillingRepository(sqlDB *sql.DB, cfg *config.Config) service.UsageBillingRepository {
+	mergeBalanceSettlement := false
+	if cfg != nil {
+		mergeBalanceSettlement = cfg.Billing.BalanceMergeSettlementEnabled
+	}
+	return &usageBillingRepository{
+		db:                     sqlDB,
+		mergeBalanceSettlement: mergeBalanceSettlement,
+	}
 }
 
 func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBillingCommand) (_ *service.UsageBillingApplyResult, err error) {
@@ -47,7 +82,15 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 		return nil, err
 	}
 	if !applied {
-		return &service.UsageBillingApplyResult{Applied: false}, nil
+		result := &service.UsageBillingApplyResult{Applied: false}
+		if cmd.BalancePreauthorized {
+			pending, pendingErr := r.isBalanceFinalizationPendingTx(ctx, tx, cmd.RequestID, cmd.APIKeyID)
+			if pendingErr != nil {
+				return nil, pendingErr
+			}
+			result.BalanceFinalizationPending = pending
+		}
+		return result, nil
 	}
 
 	result := &service.UsageBillingApplyResult{Applied: true}
@@ -67,46 +110,83 @@ func (r *usageBillingRepository) claimUsageBillingKey(ctx context.Context, tx *s
 }
 
 func (r *usageBillingRepository) claimUsageBillingRequest(ctx context.Context, tx *sql.Tx, requestID string, apiKeyID int64, requestFingerprint string) (bool, error) {
-	var id int64
+	// 单条 CTE 合并归档查重、热表查重与热表认领：
+	// 1. 先查 usage_billing_dedup_archive（含 local: 请求，严禁跳过）；
+	// 2. 在同一语句快照下同步查 usage_billing_dedup，彻底关闭「旧记录正被 CleanupUsageBillingDedup
+	//    原子迁入归档并删除热表行」期间的 READ COMMITTED 竞态窗口：
+	//    - 若归档事务先提交，archived 必命中；
+	//    - 若归档事务未提交，其热表 DELETE 尚未对本快照可见，existing 必命中并阻止重新 INSERT；
+	// 3. 仅当两表均未命中时才执行 INSERT INTO usage_billing_dedup ... ON CONFLICT DO NOTHING，
+	//    正常新请求、归档重放与常规热表重放均仅 1 次 SQL 往返且重放不造 dead tuple。
+	var insertedID sql.NullInt64
+	var archivedFingerprint sql.NullString
+	var existingFingerprint sql.NullString
 	err := tx.QueryRowContext(ctx, `
-		INSERT INTO usage_billing_dedup (request_id, api_key_id, request_fingerprint)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (request_id, api_key_id) DO NOTHING
-		RETURNING id
-	`, requestID, apiKeyID, requestFingerprint).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		var existingFingerprint string
-		if err := tx.QueryRowContext(ctx, `
+		WITH archived AS (
+			SELECT request_fingerprint
+			FROM usage_billing_dedup_archive
+			WHERE request_id = $1 AND api_key_id = $2
+		),
+		existing AS (
 			SELECT request_fingerprint
 			FROM usage_billing_dedup
 			WHERE request_id = $1 AND api_key_id = $2
-		`, requestID, apiKeyID).Scan(&existingFingerprint); err != nil {
-			return false, err
-		}
-		if strings.TrimSpace(existingFingerprint) != strings.TrimSpace(requestFingerprint) {
+		),
+		inserted AS (
+			INSERT INTO usage_billing_dedup (request_id, api_key_id, request_fingerprint)
+			SELECT $1, $2, $3
+			WHERE NOT EXISTS (SELECT 1 FROM archived)
+			  AND NOT EXISTS (SELECT 1 FROM existing)
+			ON CONFLICT (request_id, api_key_id) DO NOTHING
+			RETURNING id
+		)
+		SELECT
+			(SELECT id FROM inserted) AS inserted_id,
+			(SELECT request_fingerprint FROM archived) AS archived_fingerprint,
+			(SELECT request_fingerprint FROM existing) AS existing_fingerprint
+	`, requestID, apiKeyID, requestFingerprint).Scan(&insertedID, &archivedFingerprint, &existingFingerprint)
+	if err != nil {
+		return false, err
+	}
+	if insertedID.Valid {
+		return true, nil
+	}
+	if archivedFingerprint.Valid {
+		if strings.TrimSpace(archivedFingerprint.String) != strings.TrimSpace(requestFingerprint) {
 			return false, service.ErrUsageBillingRequestConflict
 		}
 		return false, nil
+	}
+	if existingFingerprint.Valid {
+		if strings.TrimSpace(existingFingerprint.String) != strings.TrimSpace(requestFingerprint) {
+			return false, service.ErrUsageBillingRequestConflict
+		}
+		return false, nil
+	}
+
+	// 并发新请求唯一冲突（两笔全新事务在彼此提交前同时进入 CTE）：
+	// 另发一条 SELECT 在新 READ COMMITTED 快照下读取已提交指纹。
+	var concurrentFingerprint string
+	err = tx.QueryRowContext(ctx, `
+		SELECT request_fingerprint
+		FROM usage_billing_dedup
+		WHERE request_id = $1 AND api_key_id = $2
+	`, requestID, apiKeyID).Scan(&concurrentFingerprint)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 极罕见竞态：在 CTE 冲突与此回查之间，该行刚好被归档清理任务移入归档表。
+		err = tx.QueryRowContext(ctx, `
+			SELECT request_fingerprint
+			FROM usage_billing_dedup_archive
+			WHERE request_id = $1 AND api_key_id = $2
+		`, requestID, apiKeyID).Scan(&concurrentFingerprint)
 	}
 	if err != nil {
 		return false, err
 	}
-	var archivedFingerprint string
-	err = tx.QueryRowContext(ctx, `
-		SELECT request_fingerprint
-		FROM usage_billing_dedup_archive
-		WHERE request_id = $1 AND api_key_id = $2
-	`, requestID, apiKeyID).Scan(&archivedFingerprint)
-	if err == nil {
-		if strings.TrimSpace(archivedFingerprint) != strings.TrimSpace(requestFingerprint) {
-			return false, service.ErrUsageBillingRequestConflict
-		}
-		return false, nil
+	if strings.TrimSpace(concurrentFingerprint) != strings.TrimSpace(requestFingerprint) {
+		return false, service.ErrUsageBillingRequestConflict
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	return true, nil
+	return false, nil
 }
 
 func (r *usageBillingRepository) ReserveBatchImageBalance(ctx context.Context, cmd *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error) {
@@ -184,31 +264,49 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 		}
 		result.BalanceFinalizationPending = true
 	} else if cmd.BalanceCost > 0 {
-		newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
-		if err != nil {
-			return err
+		if r.balanceMergeSettlementActive() {
+			// 合并结算：只把扣费作为不可变事件持久化到队列（与 dedup 认领同一事务，
+			// 因此和直接扣费一样精确一次）。真正的 users.balance 更新由
+			// UsageBalanceSettlementWorker 按用户合并执行，同一用户的并发扣费不再
+			// 争抢同一行锁。金额、最终余额和失败语义与直接扣费一致。
+			if err := enqueueUsageBillingBalance(ctx, tx, cmd); err != nil {
+				return err
+			}
+			result.BalanceSettlementDeferred = true
+		} else {
+			newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
+			if err != nil {
+				return err
+			}
+			result.NewBalance = &newBalance
+			result.BalanceOverdrafted = !sufficient
 		}
-		result.NewBalance = &newBalance
-		result.BalanceOverdrafted = !sufficient
 	}
 
 	// API Key 在请求进行中被删除时，其自身的额度/限速计数已无意义，跳过即可；
 	// 但用户余额、订阅与账号额度必须照常结算，不能因此回滚整个计费事务。
-	if cmd.APIKeyQuotaCost > 0 {
+	// 同笔计费若同时更新额度与窗口限速，合并为单条 UPDATE api_keys，减半行锁与往返。
+	switch {
+	case cmd.APIKeyQuotaCost > 0 && cmd.APIKeyRateLimitCost > 0:
+		exhausted, err := incrementUsageBillingAPIKeyQuotaAndRateLimit(ctx, tx, cmd.APIKeyID, cmd.APIKeyQuotaCost, cmd.APIKeyRateLimitCost)
+		if err != nil && !errors.Is(err, service.ErrAPIKeyNotFound) {
+			return err
+		}
+		result.APIKeyQuotaExhausted = exhausted
+	case cmd.APIKeyQuotaCost > 0:
 		exhausted, err := incrementUsageBillingAPIKeyQuota(ctx, tx, cmd.APIKeyID, cmd.APIKeyQuotaCost)
 		if err != nil && !errors.Is(err, service.ErrAPIKeyNotFound) {
 			return err
 		}
 		result.APIKeyQuotaExhausted = exhausted
-	}
-
-	if cmd.APIKeyRateLimitCost > 0 {
+	case cmd.APIKeyRateLimitCost > 0:
 		if err := incrementUsageBillingAPIKeyRateLimit(ctx, tx, cmd.APIKeyID, cmd.APIKeyRateLimitCost); err != nil && !errors.Is(err, service.ErrAPIKeyNotFound) {
 			return err
 		}
 	}
 
-	if cmd.AccountQuotaCost > 0 && (strings.EqualFold(cmd.AccountType, service.AccountTypeAPIKey) || strings.EqualFold(cmd.AccountType, service.AccountTypeBedrock)) {
+	// 账号配额计数只对支持配额的账号类型生效；账号已删除等错误仍按原语义回滚计费事务。
+	if cmd.AccountQuotaCost > 0 && service.AccountTypeSupportsQuota(cmd.AccountType) {
 		quotaState, err := incrementUsageBillingAccountQuota(ctx, tx, cmd.AccountID, cmd.AccountQuotaCost)
 		if err != nil {
 			return err
@@ -253,6 +351,64 @@ func beginUsageBillingBalanceFinalization(ctx context.Context, tx *sql.Tx, cmd *
 	return nil
 }
 
+func (r *usageBillingRepository) isBalanceFinalizationPendingTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	requestID string,
+	apiKeyID int64,
+) (bool, error) {
+	var status int16
+	err := tx.QueryRowContext(ctx, `
+		SELECT status
+		FROM billing_balance_settlements
+		WHERE request_id = $1 AND api_key_id = $2
+	`, requestID, apiKeyID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return status == service.BalanceSettlementFinalizationPending, nil
+}
+
+// balanceMergeSettlementActive 判断本次扣费是否走合并结算队列。
+//
+// 只有当配置开启且本进程确实有结算消费者在运行时才入队：如果配置开启但后台任务
+// 被关闭（如测试模式 / SUB2API_DISABLE_BACKGROUND_JOBS），队列里的扣费将永远没人
+// 结算。这种情况下退回同步扣费，宁可少一次合并，也不能把已提交的扣费留在队列里。
+//
+// 队列积压超过阈值（待结算行数或最老一笔的等待时间，见
+// billing.balance_merge_settlement_max_backlog / _max_age_seconds）时同样退回同步扣费，
+// 带迟滞地恢复。这里只读一个由结算 worker 周期刷新的进程内原子变量，请求路径不查库。
+// 退回后走的就是开关关闭时的那条扣费代码（同一事务语义）；队列里已有的行继续由 worker
+// 结算，同一请求的重试仍由 usage_billing_dedup 保证只扣一次。
+func (r *usageBillingRepository) balanceMergeSettlementActive() bool {
+	if r == nil || !r.mergeBalanceSettlement {
+		return false
+	}
+	if !service.UsageBalanceSettlementConsumerRunning() {
+		now := time.Now().UnixNano()
+		prev := r.lastMergeFallbackLog.Load()
+		if now-prev >= int64(usageBillingMergeFallbackLogInterval) &&
+			r.lastMergeFallbackLog.CompareAndSwap(prev, now) {
+			logger.LegacyPrintf("repository.usage_billing",
+				"ALERT: billing.balance_merge_settlement_enabled=true but no balance settlement consumer is running; falling back to synchronous balance deduction")
+		}
+		return false
+	}
+	if service.UsageBalanceSettlementBacklogFallbackActive() {
+		service.RecordUsageBalanceSettlementFallbackCharge()
+		return false
+	}
+	return true
+}
+
+// enqueueUsageBillingBalance 把一笔余额扣费写入持久化结算队列。
+//
+// 行与 usage_billing_dedup 的认领在同一个事务里提交：事务成功即代表这笔扣费已经被
+// 持久化（进程崩溃也不会丢），事务失败则两者一起回滚。队列按 (request_id, api_key_id)
+// 唯一，配合 dedup 保证一笔请求只扣一次。
 func enqueueUsageBillingBalance(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand) error {
 	var status int16
 	err := tx.QueryRowContext(ctx, `
@@ -274,6 +430,12 @@ func enqueueUsageBillingBalance(ctx context.Context, tx *sql.Tx, cmd *service.Us
 		return service.ErrUsageBillingRequestConflict
 	}
 	if err != nil {
+		// users(id) 外键拒绝等价于旧路径的 ErrUserNotFound：用户已被删除时，
+		// 直接扣费返回 ErrUserNotFound，合并路径必须返回同样的语义。
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23503" {
+			return service.ErrUserNotFound
+		}
 		return err
 	}
 	if status != service.BalanceSettlementPending {
@@ -345,6 +507,11 @@ func deductUsageBillingBalance(ctx context.Context, tx *sql.Tx, userID int64, am
 func reserveUsageBillingBatchImageBalance(ctx context.Context, tx *sql.Tx, cmd *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error) {
 	if cmd.HoldAmount <= 0 {
 		return &service.BatchImageBalanceHoldResult{}, nil
+	}
+	if preauthID := strings.TrimSpace(cmd.PreauthRequestID); preauthID != "" {
+		if err := advanceDirectPGHoldToFinalizationPending(ctx, tx, preauthID, cmd.APIKeyID, cmd.HoldAmount); err != nil {
+			return nil, err
+		}
 	}
 	var balance, frozen float64
 	err := tx.QueryRowContext(ctx, `
@@ -481,6 +648,38 @@ func userExistsForBilling(ctx context.Context, tx *sql.Tx, userID int64) (bool, 
 		return false, err
 	}
 	return true, nil
+}
+
+func incrementUsageBillingAPIKeyQuotaAndRateLimit(ctx context.Context, tx *sql.Tx, apiKeyID int64, quotaAmount, rateLimitCost float64) (bool, error) {
+	var exhausted bool
+	err := tx.QueryRowContext(ctx, `
+		UPDATE api_keys
+		SET quota_used = quota_used + $1,
+			status = CASE
+				WHEN quota > 0
+					AND status = $4
+					AND quota_used < quota
+					AND quota_used + $1 >= quota
+				THEN $5
+				ELSE status
+			END,
+			usage_5h = CASE WHEN window_5h_start IS NOT NULL AND window_5h_start + INTERVAL '5 hours' <= NOW() THEN $2 ELSE usage_5h + $2 END,
+			usage_1d = CASE WHEN window_1d_start IS NOT NULL AND window_1d_start + INTERVAL '24 hours' <= NOW() THEN $2 ELSE usage_1d + $2 END,
+			usage_7d = CASE WHEN window_7d_start IS NOT NULL AND window_7d_start + INTERVAL '7 days' <= NOW() THEN $2 ELSE usage_7d + $2 END,
+			window_5h_start = CASE WHEN window_5h_start IS NULL OR window_5h_start + INTERVAL '5 hours' <= NOW() THEN NOW() ELSE window_5h_start END,
+			window_1d_start = CASE WHEN window_1d_start IS NULL OR window_1d_start + INTERVAL '24 hours' <= NOW() THEN date_trunc('day', NOW()) ELSE window_1d_start END,
+			window_7d_start = CASE WHEN window_7d_start IS NULL OR window_7d_start + INTERVAL '7 days' <= NOW() THEN date_trunc('day', NOW()) ELSE window_7d_start END,
+			updated_at = NOW()
+		WHERE id = $3 AND deleted_at IS NULL
+		RETURNING quota > 0 AND quota_used >= quota AND quota_used - $1 < quota
+	`, quotaAmount, rateLimitCost, apiKeyID, service.StatusAPIKeyActive, service.StatusAPIKeyQuotaExhausted).Scan(&exhausted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, service.ErrAPIKeyNotFound
+	}
+	if err != nil {
+		return false, err
+	}
+	return exhausted, nil
 }
 
 func incrementUsageBillingAPIKeyQuota(ctx context.Context, tx *sql.Tx, apiKeyID int64, amount float64) (bool, error) {

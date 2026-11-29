@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"net/http"
 	"strconv"
 	"strings"
@@ -98,6 +99,10 @@ func NewGatewayHandler(
 	pingInterval := time.Duration(0)
 	maxAccountSwitches := 10
 	maxAccountSwitchesGemini := 3
+	// 单个请求的重试硬上限（总尝试次数/总耗时/退避），进程级，见 retry_guard.go。
+	ConfigureRetryGuard(cfg)
+	// 「没有可用账号」的 503 用断路器的最早恢复时间算 Retry-After（见 retry_after.go）。
+	registerCircuitRecoveryHint(gatewayService)
 	if cfg != nil {
 		pingInterval = time.Duration(cfg.Concurrency.PingInterval) * time.Second
 		if cfg.Gateway.MaxAccountSwitches > 0 {
@@ -198,7 +203,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 	body = parsedReq.Body.Bytes()
-	reqModel := parsedReq.Model
+	// parsedReq.Model 是请求体里的零拷贝子串：它会被 usage 任务、日志、结果带到请求之外，
+	// 一个 26 字节的模型名就能把整份（可达 MB 级的）请求体钉在内存里，所以只留一份拷贝。
+	reqModel := strings.Clone(parsedReq.Model)
 	finishModelResponse := service.InstallRequestedModelResponse(c, "anthropic", clientRequestModel, func() bool {
 		return service.ContextShouldReturnRequestedModel(c)
 	})
@@ -226,7 +233,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			return
 		}
 		body = parsedReq.Body.Bytes()
-		reqModel = parsedReq.Model
+		reqModel = strings.Clone(parsedReq.Model)
 		reqStream = parsedReq.Stream
 	}
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
@@ -310,16 +317,18 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		h.handleStreamingAwareError(c, status, code, message, streamStarted)
 		return
 	}
-	preauthorizationBody := body
-	if channelMapping.Mapped {
-		preauthorizationBody = h.gatewayService.ReplaceModelInBody(body, channelMapping.MappedModel)
-	}
-	balanceGuard, err := preauthorizeTextGatewayRequest(
-		c.Request.Context(), h.balancePreauthorizer, h.gatewayService,
-		apiKey, subscription, preauthorizationBody,
-		service.BalancePreauthorizationBillingModel(reqModel, channelMapping),
-		pricingAt, gjson.GetBytes(preauthorizationBody, "service_tier").String(),
-	)
+	balanceGuard, err := func() (*service.BalancePreauthorizationGuard, error) {
+		preauthorizationBody := body
+		if channelMapping.Mapped {
+			preauthorizationBody = h.gatewayService.ReplaceModelInBody(body, channelMapping.MappedModel)
+		}
+		return preauthorizeTextGatewayRequest(
+			c.Request.Context(), h.balancePreauthorizer, h.gatewayService,
+			apiKey, subscription, preauthorizationBody,
+			service.BalancePreauthorizationBillingModel(reqModel, channelMapping),
+			pricingAt, gjson.GetBytes(preauthorizationBody, "service_tier").String(),
+		)
+	}()
 	if err != nil {
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
@@ -345,7 +354,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	defer stopStreamHeaderKeepalive()
 
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
+	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(c, reqModel, body))
 	if err != nil {
 		reqLog.Info("gateway.inflight_reservation_rejected", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
@@ -411,6 +420,39 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// 判断是否真的绑定了粘性会话：有 sessionKey 且已经绑定到某个账号
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
 
+	var activeAttemptParsedReq *service.ParsedRequest
+	var activeAttemptBody []byte
+	var precomputedRequestPayloadHash string
+	hookCtx, releaseHook := service.WithRequestBodyReleaseHook(c.Request.Context(), c, func(_ *service.Account) {
+		var hashSource []byte
+		if activeAttemptParsedReq != nil && activeAttemptParsedReq.Body != nil {
+			hashSource = activeAttemptParsedReq.Body.Bytes()
+		}
+		if len(hashSource) == 0 {
+			hashSource = activeAttemptBody
+		}
+		if len(hashSource) == 0 {
+			hashSource = body
+		}
+		if len(hashSource) > 0 && precomputedRequestPayloadHash == "" {
+			precomputedRequestPayloadHash = service.HashUsageRequestPayload(hashSource)
+		}
+		if activeAttemptParsedReq != nil {
+			activeAttemptParsedReq.ReleaseBody()
+		}
+		activeAttemptParsedReq = nil
+		activeAttemptBody = nil
+		if parsedReq != nil {
+			parsedReq.ReleaseBody()
+		}
+		if bodyRef != nil {
+			bodyRef.Replace(nil)
+		}
+		body = nil
+	})
+	c.Request = c.Request.WithContext(hookCtx)
+	defer releaseHook.Clear(c)
+
 	if platform == service.PlatformGemini {
 		fs := NewFillFailoverState(h.maxAccountSwitchesGemini, hasBoundSession)
 
@@ -442,16 +484,19 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					if !cls.ModelNotFound {
 						markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 					}
+					// 调度内部诊断只进日志，客户端只看稳定文案（见 clientNoAccountMessage）。
 					reqLog.Warn("gateway.select_account_no_available",
 						zap.String("model", reqModel),
 						zap.Int64p("group_id", apiKey.GroupID),
 						zap.String("platform", platform),
 						zap.Bool("model_not_found", cls.ModelNotFound),
+						zap.String("protocol_diagnostics", service.SelectionFailureProtocolDiagnostics(c, apiKey, c.Request.URL.Path)),
 						zap.Error(err),
 					)
-					message := cls.Message
-					if !cls.ModelNotFound {
-						message = "No available accounts: " + err.Error()
+					message := clientNoAccountMessage(cls)
+					if cls.Code != "" {
+						h.handleStreamingAwareErrorWithCode(c, cls.Status, cls.ErrType, cls.Code, message, streamStarted)
+						return
 					}
 					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, message, streamStarted)
 					return
@@ -616,7 +661,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				userAgent := c.GetHeader("User-Agent")
 				clientIP := ip.GetClientIP(c)
-				requestPayloadHash := service.HashUsageRequestPayload(body)
+				requestPayloadHash := precomputedRequestPayloadHash
+				if requestPayloadHash == "" && len(body) > 0 {
+					requestPayloadHash = service.HashUsageRequestPayload(body)
+				}
 				inboundEndpoint := GetInboundEndpoint(c)
 				upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 				if partial.ReasoningEffort == nil {
@@ -632,7 +680,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				forceCacheBilling := fs.ForceCacheBilling
 				quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
 				sessionID := service.ExtractClientSessionID(c)
-				channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, partial.UpstreamModel)
+				channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, partial.UpstreamModel).Detached()
+				// 结果里的字符串可能是请求体的子串：复制后，排队的计费任务不再钉住请求体。
+				partial.DetachRequestStrings()
 				h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 					if recordErr := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 						Result:             partial,
@@ -664,6 +714,23 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				})
 			}
 			if err != nil {
+				if service.IsBalanceHoldTopUpError(err) {
+					if !service.IsResponseCommitted(c) && !gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err) && !failoverClientGone(c) {
+						status, code, message, retryAfter := billingErrorDetails(err)
+						if retryAfter > 0 {
+							c.Header("Retry-After", strconv.Itoa(retryAfter))
+						}
+						h.handleStreamingAwareError(c, status, code, message, streamStarted || c.Writer.Written())
+					}
+					reqLog.Warn("gateway.balance_hold_topup_aborted",
+						zap.Int64("account_id", account.ID),
+						zap.String("account_name", account.Name),
+						zap.String("account_platform", account.Platform),
+						zap.Error(err),
+					)
+					submitGeminiUsage(result)
+					return
+				}
 				h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), apiKey.GroupID, sessionKey, account, err)
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
@@ -771,6 +838,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 				return
 			}
+			activeAttemptParsedReq = attemptParsedReq
 
 			// 选择支持该模型的账号
 			reqLog.Debug("sticky.selecting_account",
@@ -805,11 +873,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.String("platform", platform),
 						zap.Bool("fallback_used", fallbackUsed),
 						zap.Bool("model_not_found", cls.ModelNotFound),
+						zap.String("protocol_diagnostics", service.SelectionFailureProtocolDiagnostics(c, currentAPIKey, c.Request.URL.Path)),
 						zap.Error(err),
 					)
-					message := cls.Message
-					if !cls.ModelNotFound {
-						message = "No available accounts: " + err.Error()
+					message := clientNoAccountMessage(cls)
+					if cls.Code != "" {
+						h.handleStreamingAwareErrorWithCode(c, cls.Status, cls.ErrType, cls.Code, message, streamStarted)
+						return
 					}
 					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, message, streamStarted)
 					return
@@ -1012,9 +1082,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				return
 			}
 			attemptBody := attemptParsedReq.Body.Bytes()
+			activeAttemptBody = attemptBody
 
 			// 转发请求 - 根据账号平台分流
-			c.Set("parsed_request", attemptParsedReq)
 			var result *service.ForwardResult
 			requestCtx := c.Request.Context()
 			if fs.SwitchCount > 0 {
@@ -1055,7 +1125,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				userAgent := c.GetHeader("User-Agent")
 				clientIP := ip.GetClientIP(c)
 				// Forward 内部可能继续改写 body，usage 去重指纹必须使用最终上游接受的当前 body。
-				requestPayloadHash := service.HashUsageRequestPayload(attemptParsedReq.Body.Bytes())
+				requestPayloadHash := precomputedRequestPayloadHash
+				if requestPayloadHash == "" && attemptParsedReq != nil && attemptParsedReq.Body != nil {
+					requestPayloadHash = service.HashUsageRequestPayload(attemptParsedReq.Body.Bytes())
+				}
 				inboundEndpoint := GetInboundEndpoint(c)
 				upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 
@@ -1077,6 +1150,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				forceCacheBilling := fs.ForceCacheBilling
 				quotaPlatform := service.QuotaPlatform(c.Request.Context(), currentAPIKey)
 				sessionID := service.ExtractClientSessionID(c)
+				// worker 在请求结束后才跑：闭包里不能再带着 gin.Context（它连着整份请求体）。
+				channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel).Detached()
+				// result 里的模型名等字符串可能是请求体的子串：复制后，排队的计费任务不再钉住请求体。
+				result.DetachRequestStrings()
 				h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 					if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 						Result:             result,
@@ -1094,7 +1171,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						RequestPayloadHash: requestPayloadHash,
 						ForceCacheBilling:  forceCacheBilling,
 						APIKeyService:      h.apiKeyService,
-						ChannelUsageFields: clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel),
+						ChannelUsageFields: channelUsageFields,
 					}); err != nil {
 						logger.L().With(
 							zap.String("component", "handler.gateway.messages"),
@@ -1109,6 +1186,26 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 
 			if err != nil {
+				if service.IsBalanceHoldTopUpError(err) {
+					if !service.IsResponseCommitted(c) && !gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err) && !failoverClientGone(c) {
+						status, code, message, retryAfter := billingErrorDetails(err)
+						if retryAfter > 0 {
+							c.Header("Retry-After", strconv.Itoa(retryAfter))
+						}
+						h.handleStreamingAwareError(c, status, code, message, streamStarted || c.Writer.Written())
+					}
+					reqLog.Warn("gateway.balance_hold_topup_aborted",
+						zap.Int64("account_id", account.ID),
+						zap.String("account_name", account.Name),
+						zap.String("account_platform", account.Platform),
+						zap.Error(err),
+					)
+					if result != nil {
+						submitForwardUsage(result)
+						upstreamServedSession = true
+					}
+					return
+				}
 				h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), currentAPIKey.GroupID, sessionKey, account, err)
 				// Beta policy block: return 400 immediately, no failover
 				var betaBlockedErr *service.BetaBlockedError
@@ -1814,6 +1911,8 @@ func cloneAPIKeyWithGroup(apiKey *service.APIKey, group *service.Group) *service
 	return &cloned
 }
 
+const apiKeyUsageStatsBudget = 2 * time.Second
+
 // Usage handles getting account balance and usage statistics for CC Switch integration
 // GET /v1/usage
 //
@@ -1836,7 +1935,7 @@ func (h *GatewayHandler) Usage(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	// 解析可选的日期范围参数（用于 model_stats 查询）
-	startTime, endTime := h.parseUsageDateRange(c)
+	startTime, endTime := h.parseUsageDateRange(c, apiKey.ID)
 	days, ok := parseAPIKeyDailyUsageDays(c.DefaultQuery("days", ""))
 	if !ok {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Invalid days, allowed range is 1-90")
@@ -1860,15 +1959,33 @@ func (h *GatewayHandler) Usage(c *gin.Context) {
 		latestUser = user
 	}
 
-	// Best-effort: 获取用量统计（按当前 API Key 过滤），失败不影响基础响应
-	usageData := h.buildUsageData(ctx, apiKey.ID)
-	dailyUsage := h.buildAPIKeyDailyUsage(c, subject.UserID, apiKey.ID, days)
-
-	// Best-effort: 获取模型统计
-	var modelStats any
-	if h.usageService != nil {
-		if stats, err := h.usageService.GetAPIKeyModelStats(ctx, apiKey.ID, startTime, endTime); err == nil && len(stats) > 0 {
-			modelStats = stats
+	// Give all optional reports one wait budget. Keep the core response available
+	// when aggregate queries are slow, and keep any reports already available.
+	statsCtx, cancelStats := context.WithTimeout(ctx, apiKeyUsageStatsBudget)
+	defer cancelStats()
+	usageData := h.buildUsageData(statsCtx, apiKey.ID)
+	var dailyUsage, modelStats any
+	if statsCtx.Err() == nil {
+		dailyUsage = h.buildAPIKeyDailyUsage(statsCtx, subject.UserID, apiKey.ID, days, c.Query("timezone"))
+	}
+	if statsCtx.Err() == nil && h.usageService != nil {
+		if stats, err := h.usageService.GetAPIKeyModelStats(statsCtx, apiKey.ID, startTime, endTime); err == nil && len(stats) > 0 {
+			// Project to userModelStat so internal upstream AccountCost is never exposed via /v1/usage.
+			projected := make([]userModelStat, 0, len(stats))
+			for _, st := range stats {
+				projected = append(projected, userModelStat{
+					Model:               st.Model,
+					Requests:            st.Requests,
+					InputTokens:         st.InputTokens,
+					OutputTokens:        st.OutputTokens,
+					CacheCreationTokens: st.CacheCreationTokens,
+					CacheReadTokens:     st.CacheReadTokens,
+					TotalTokens:         st.TotalTokens,
+					Cost:                st.Cost,
+					ActualCost:          st.ActualCost,
+				})
+			}
+			modelStats = projected
 		}
 	}
 
@@ -1880,11 +1997,41 @@ func (h *GatewayHandler) Usage(c *gin.Context) {
 	h.usageUnrestricted(c, ctx, apiKey, subject, latestUser, usageData, dailyUsage, modelStats)
 }
 
+// usageDefaultRangeBucket is the step the default (no start_date / end_date) 30-day window of GET /v1/usage
+// moves in. The window is part of the aggregate cache key, so a window that moved every minute made every
+// poll a new key and a new scan of the key's usage_logs; polls in the same bucket now share one answer.
+// The price: the model report lags by up to this much (the today / total summary is not windowed, and stays live).
+// It must not exceed repository.usageStatsKeyWindowTTL (kept equal), so that an answer computed anywhere inside
+// a bucket is still cached when the bucket ends.
+const usageDefaultRangeBucket = 15 * time.Minute
+
+// usageKeyPhase is where one API key's bucket grid starts: whole seconds in [0, usageDefaultRangeBucket).
+// With one shared grid every key's window moves at the same instants, so every heavy key is re-aggregated in
+// the same moment once per bucket: a taller spike than the one the bucket removes. Giving each key its own
+// phase spreads those scans over the whole bucket. It is a pure function of the id (Fibonacci hashing, so
+// neighbouring ids land far apart), because both gateways share one Redis and must cut the same window for
+// the same key: do not seed it per process.
+func usageKeyPhase(apiKeyID int64) time.Duration {
+	hi, _ := bits.Mul64(uint64(apiKeyID)*0x9E3779B97F4A7C15, uint64(usageDefaultRangeBucket/time.Second))
+	return time.Duration(hi) * time.Second
+}
+
+// usageDefaultRange is the moving 30-day window of one API key, cut on that key's grid (bucket steps shifted by
+// usageKeyPhase). end is the last grid point at or before now, so it is never in the future and start < end
+// always holds; both bounds sit on the same grid, so every poll of the key inside one bucket asks the identical
+// question.
+func usageDefaultRange(now time.Time, apiKeyID int64) (time.Time, time.Time) {
+	phase := usageKeyPhase(apiKeyID)
+	floor := func(at time.Time) time.Time { return at.Add(-phase).Truncate(usageDefaultRangeBucket).Add(phase) }
+	end := floor(now)
+	return floor(end.AddDate(0, 0, -30)), end
+}
+
 // parseUsageDateRange 解析 start_date / end_date query params，默认返回近 30 天范围
-func (h *GatewayHandler) parseUsageDateRange(c *gin.Context) (time.Time, time.Time) {
-	now := timezone.Now()
-	endTime := now
-	startTime := now.AddDate(0, 0, -30)
+func (h *GatewayHandler) parseUsageDateRange(c *gin.Context, apiKeyID int64) (time.Time, time.Time) {
+	// Moving defaults must be stable long enough to reuse aggregate cache entries.
+	// Explicit date ranges below retain their original day boundaries.
+	startTime, endTime := usageDefaultRange(timezone.Now(), apiKeyID)
 
 	if s := c.Query("start_date"); s != "" {
 		if t, err := timezone.ParseInLocation("2006-01-02", s); err == nil {
@@ -1935,12 +2082,12 @@ func (h *GatewayHandler) buildUsageData(ctx context.Context, apiKeyID int64) gin
 	}
 }
 
-func (h *GatewayHandler) buildAPIKeyDailyUsage(c *gin.Context, userID, apiKeyID int64, days int) any {
+func (h *GatewayHandler) buildAPIKeyDailyUsage(ctx context.Context, userID, apiKeyID int64, days int, userTZ string) any {
 	if h.usageService == nil {
 		return nil
 	}
-	startTime, endTime := apiKeyDailyUsageRange(days, c.Query("timezone"))
-	stats, err := h.usageService.GetAPIKeyDailyUsage(c.Request.Context(), userID, apiKeyID, startTime, endTime)
+	startTime, endTime := apiKeyDailyUsageRange(days, userTZ)
+	stats, err := h.usageService.GetAPIKeyDailyUsage(ctx, userID, apiKeyID, startTime, endTime)
 	if err != nil {
 		return nil
 	}
@@ -1949,9 +2096,10 @@ func (h *GatewayHandler) buildAPIKeyDailyUsage(c *gin.Context, userID, apiKeyID 
 
 // usageQuotaLimited 处理 quota_limited 模式的响应
 func (h *GatewayHandler) usageQuotaLimited(c *gin.Context, ctx context.Context, apiKey *service.APIKey, usageData gin.H, dailyUsage any, modelStats any) {
+	isValid := apiKey.Status == service.StatusAPIKeyActive && !apiKey.IsQuotaExhausted() && !apiKey.IsExpired()
 	resp := gin.H{
 		"mode":    "quota_limited",
-		"isValid": apiKey.Status == service.StatusAPIKeyActive || apiKey.Status == service.StatusAPIKeyQuotaExhausted || apiKey.Status == service.StatusAPIKeyExpired,
+		"isValid": isValid,
 		"status":  apiKey.Status,
 	}
 
@@ -2042,11 +2190,15 @@ func (h *GatewayHandler) usageQuotaLimited(c *gin.Context, ctx context.Context, 
 
 // usageUnrestricted 处理 unrestricted 模式的响应（向后兼容）
 func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, latestUser *service.User, usageData gin.H, dailyUsage any, modelStats any) {
+	isValid := !apiKey.IsExpired() && !apiKey.IsQuotaExhausted() &&
+		apiKey.Status != service.StatusAPIKeyExpired &&
+		apiKey.Status != service.StatusAPIKeyQuotaExhausted &&
+		(apiKey.Status == "" || apiKey.Status == service.StatusAPIKeyActive)
 	// 订阅模式
 	if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() {
 		resp := gin.H{
 			"mode":     "unrestricted",
-			"isValid":  true,
+			"isValid":  isValid,
 			"planName": apiKey.Group.Name,
 			"unit":     "USD",
 		}
@@ -2090,7 +2242,7 @@ func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, 
 
 	resp := gin.H{
 		"mode":      "unrestricted",
-		"isValid":   true,
+		"isValid":   isValid,
 		"planName":  "钱包余额",
 		"remaining": latestUser.Balance,
 		"unit":      "USD",
@@ -2164,9 +2316,13 @@ func (h *GatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotT
 }
 
 func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, platform string, streamStarted bool) {
+	markUpstreamPassthroughError(c, failoverErr) // 上游错误的透传，不属于网关自己的 503/429（见 retry_after.go）
 
 	if failoverErr != nil {
 		defer service.GuardUpstreamFinancialError(c, failoverErr.StatusCode, failoverErr.ResponseBody)()
+		// Preserve the supplier's explicit retry boundary (the request-body
+		// budget rejection carries Retry-After: 1) on the final response.
+		copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
 	}
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
@@ -2229,6 +2385,7 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 
 // handleFailoverExhaustedSimple 简化版本，用于没有响应体的情况
 func (h *GatewayHandler) handleFailoverExhaustedSimple(c *gin.Context, statusCode int, streamStarted bool) {
+	markUpstreamPassthroughError(c, nil) // 上游错误的透传，不属于网关自己的 503/429（见 retry_after.go）
 	status, errType, errMsg := wrapUpstreamClientError(statusCode, nil)
 	status, errType, errMsg = exhaustedFailoverResponse(status, errType, errMsg)
 	service.SetOpsUpstreamError(c, statusCode, errMsg, "")
@@ -2291,7 +2448,7 @@ func (h *GatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, statu
 			if code != "" {
 				errorCode = `,"code":` + strconv.Quote(code)
 			}
-			errorEvent := `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + errorCode + `,"message":` + strconv.Quote(message) + `}}` + "\n\n"
+			errorEvent := `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + errorCode + `,"message":` + strconv.Quote(service.ClientUpstreamErrorMessage(message)) + `}}` + "\n\n"
 			if _, err := fmt.Fprint(c.Writer, errorEvent); err != nil {
 				_ = c.Error(err)
 			}
@@ -2411,10 +2568,11 @@ func (h *GatewayHandler) errorResponseWithCode(c *gin.Context, status int, errTy
 		return
 	}
 
-	errorObject := gin.H{"type": errType, "message": message}
+	errorObject := gin.H{"type": errType, "message": service.ClientUpstreamErrorMessage(message)}
 	if code != "" {
 		errorObject["code"] = code
 	}
+	setGatewayRetryAfter(c, status, errType, code, message)
 	c.JSON(status, gin.H{
 		"type":  "error",
 		"error": errorObject,

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -39,13 +40,15 @@ func (s *GatewayService) ForwardAsResponses(
 
 	// 分组级跨协议转换开关：Anthropic 平台分组收到 /v1/responses（OpenAI 协议族），
 	// 必须经 Responses→Anthropic 转换链。与 ForwardAsChatCompletions 同口径：
-	// 关闭时返回可诊断的 400，不静默转换。
+	// 关闭时返回携带 path/group_platform/hint 的 400 PROTOCOL_MISMATCH，不静默转换，
+	// 也不再落到「无可用账号」的 503。
 	if !CrossProtocolConversionAllowed(getAPIKeyFromContext(c)) {
-		writeResponsesError(c, http.StatusBadRequest, crossProtocolDisabledCode, crossProtocolDisabledMessage)
+		path, platform := inboundProtocolMismatchCoordinates(c, "/v1/responses")
+		WriteProtocolMismatchError(c, path, platform)
 		return nil, CrossProtocolConversionError{}
 	}
 
-	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngress(body)
+	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngress(c, body)
 	if err != nil {
 		return nil, err
 	}
@@ -67,8 +70,21 @@ func (s *GatewayService) ForwardAsResponses(
 	originalModel := responsesReq.Model
 	clientStream := responsesReq.Stream
 
-	// 3. Convert Responses → Anthropic
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
+	// 3. Convert Responses → Anthropic，并收集要原样并入请求体的顶层字段。
+	//
+	// 透明账号（accounts.extra.anthropic_passthrough：只替换认证、不改写请求，上游是
+	// 宽容的中转）按「透传优先」：转换器不认识的顶层字段（previous_response_id、store、
+	// include、prompt_cache_key……）全部原样并入，reasoning 也原样带给上游（不合成
+	// thinking/output_config），上游拒绝就原样报错。
+	//
+	// 其余账号（OAuth / Vertex / 官方或未知上游的 API Key）保持 2.3.153 的转换口径：
+	// reasoning.effort 映射成 thinking/output_config，未映射字段丢弃，只放行 Anthropic
+	// 白名单键。原因：Anthropic 官方对未知顶层字段返回 400，且 400 不换号、不重试。
+	transparent := account.IsAnthropicAPIKeyPassthroughEnabled()
+	anthropicReq, passthroughFields, err := apicompat.ResponsesToAnthropicRequestWithPassthrough(&responsesReq, adaptedBody, &apicompat.ResponsesToAnthropicOptions{
+		PassthroughReasoning:      transparent,
+		PassthroughUnmappedFields: transparent,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
 	}
@@ -110,6 +126,8 @@ func (s *GatewayService) ForwardAsResponses(
 	if err != nil {
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
+	// 5b. 未映射的 Responses 顶层字段原样透传（转换结果优先，不覆盖 messages 等）。
+	anthropicBody = mergeResponsesPassthroughFieldsBestEffort(anthropicBody, passthroughFields)
 
 	// 6. Apply Claude Code mimicry for OAuth accounts (non-Claude-Code endpoints).
 	// OpenAI Responses 协议进来的请求永远不是 Claude Code 客户端，所以对 OAuth 账号
@@ -137,7 +155,8 @@ func (s *GatewayService) ForwardAsResponses(
 	// 7c. 同 CC 入站路径：Responses→Anthropic 转换合成的
 	// thinking.type="enabled"+budget_tokens 对 Claude 5.x 必 400，按映射后的
 	// 出站模型名统一修正（enabled/disabled/between_tools 三种取值）。
-	anthropicBody = sanitizeAnthropicThinkingForModel(anthropicBody, mappedModel)
+	// 开关默认关闭：关闭时不碰 thinking，原样透传。
+	anthropicBody = s.settingService.RewriteAnthropicThinkingForModel(ctx, anthropicBody, mappedModel)
 
 	// 8. Get access token
 	token, tokenType, err := s.GetAccessToken(ctx, account)
@@ -159,9 +178,14 @@ func (s *GatewayService) ForwardAsResponses(
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
+	// 入站 query 只放行白名单内的键（目前仅 beta），且不覆盖 buildUpstreamRequest
+	// 已写入的 ?beta=true；其余键（access_token、alt、key 等会改变上游鉴权或
+	// 响应形态的参数）一律丢弃，不原样带给上游。
+	mergeInboundQueryParams(upstreamReq, c)
 
 	// 11. Send request
 	resp, err := s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	releaseUpstreamRequestPayload(upstreamReq, resp)
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
@@ -212,13 +236,17 @@ func (s *GatewayService) ForwardAsResponses(
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
+				ResponseHeaders:        resp.Header.Clone(),
 				RetryableOnSameAccount: !shouldDisable && PoolModeSameAccountRetry(account, resp.StatusCode, resp.Header, respBody),
 			}
 		}
 
-		// Non-failover error: return Responses-formatted error to client
+		// Non-failover error: 上游状态码、错误码与错误文本原样透传。只做协议
+		// envelope 的必要搬运（Anthropic error.type → Responses error.code），
+		// 不把上游的 "Unsupported value: 'none'" 之类改写成统一的
+		// "Upstream request failed"，客户端才能看到真实原因。
 		defer GuardUpstreamFinancialError(c, resp.StatusCode, respBody)()
-		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		writeConvertedUpstreamError(c, resp.StatusCode, respBody)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
@@ -227,6 +255,19 @@ func (s *GatewayService) ForwardAsResponses(
 	var result *ForwardResult
 	var handleErr error
 	if clientStream {
+		var popRelease func()
+		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+			if len(estimate.body) > 0 {
+				estimate.precomputedInputToks = estimateRequestInputTokens(estimate.body)
+				estimate.hasPrecomputed = true
+			}
+			estimate.body = nil
+			body = nil
+			anthropicBody = nil
+			wireBody = nil
+		})
+		TriggerRequestBodyRelease(ctx, c, account)
+		popRelease()
 		result, handleErr = s.handleResponsesStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping, estimate)
 	} else {
 		result, handleErr = s.handleResponsesBufferedStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping, estimate)
@@ -339,7 +380,10 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
 		dst.CacheReadInputTokens = cacheReadTokens
 		dst.CacheCreationInputTokens = src.CacheCreationInputTokens
 	} else {
-		if src.HasInputTokens() {
+		// An explicit input_tokens=0 is only authoritative when the same event
+		// restates the cache split; a bare placeholder zero must keep the
+		// message_start input instead of dropping the uncached-input bucket.
+		if src.HasInputTokens() && (src.InputTokens != 0 || src.HasPositiveCacheTokens()) {
 			dst.InputTokens = src.InputTokens
 		}
 		if src.HasCacheReadInputTokens() {
@@ -369,6 +413,10 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
 	if src.HasOutputTokens() {
 		dst.OutputTokens = src.OutputTokens
 	}
+	// 内置检索工具按次计费的来源；累计值取最大，避免流式重复事件被累加。
+	if n := src.WebSearchRequests(); n > dst.WebSearchRequests {
+		dst.WebSearchRequests = n
+	}
 }
 
 func claudeUsageToAnthropicUsage(usage ClaudeUsage) apicompat.AnthropicUsage {
@@ -383,6 +431,10 @@ func claudeUsageToAnthropicUsage(usage ClaudeUsage) apicompat.AnthropicUsage {
 			Ephemeral5mInputTokens: &usage.CacheCreation5mTokens,
 			Ephemeral1hInputTokens: &usage.CacheCreation1hTokens,
 		}
+	}
+	if usage.WebSearchRequests > 0 {
+		n := usage.WebSearchRequests
+		out.ServerToolUse = &apicompat.AnthropicServerToolUse{WebSearchRequests: &n}
 	}
 	return out
 }
@@ -424,7 +476,8 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
 	progress := &anthropicStreamProgress{}
-	sawStop := false
+	sawStop, sawError := false, false
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(context.Background(), c)
 	// 客户端一走就关上游，不再读完整个应答。
 	clientWatch := newAnthropicClientWatch(context.Background(), c, resp.Body)
 	defer clientWatch.stop()
@@ -433,7 +486,13 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		line := scanner.Text()
 		eventType, ok := parseAnthropicSSEField(line, "event")
 		if !ok {
+			if anthropicDataOnlyErrorLine(line) {
+				sawError = true
+			}
 			continue
+		}
+		if eventType == "error" {
+			sawError = true
 		}
 
 		// Read the data line
@@ -447,7 +506,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		}
 
 		if upstreamFinancialFailureEnvelope([]byte(payload)) && WriteUpstreamFinancialError(c, 0, []byte(payload)) {
-			return &ForwardResult{Usage: usage}, fmt.Errorf("anthropic upstream financial error")
+			return &ForwardResult{Usage: usage, NonBillableUpstreamError: true}, fmt.Errorf("anthropic upstream financial error")
 		}
 
 		var event apicompat.AnthropicStreamEvent
@@ -458,6 +517,9 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 				zap.String("event_type", eventType),
 			)
 			continue
+		}
+		if event.Type == "error" {
+			sawError = true
 		}
 		progress.observeEvent(&event)
 		if event.Type == "message_stop" {
@@ -475,8 +537,11 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 			if event.Usage != nil {
 				mergeAnthropicUsage(&usage, *event.Usage)
 			}
-			if event.Delta != nil && event.Delta.StopReason != "" && finalResp != nil {
-				finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+			if event.Delta != nil {
+				usage.noteStopReason(event.Delta.StopReason)
+				if event.Delta.StopReason != "" && finalResp != nil {
+					finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+				}
 			}
 		}
 
@@ -497,6 +562,32 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 				}
 			}
 		}
+		if observedBytes := anthropicEventOutputBytes(&event); observedBytes > 0 {
+			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
+				_ = resp.Body.Close()
+				if !sawStop {
+					estimate.fill(&usage, progress, requestID, false, topUpErr)
+				}
+				status, code, msg := balanceHoldAbortClientError(topUpErr)
+				writeResponsesError(c, status, code, msg)
+				responseMsgID := ""
+				if finalResp != nil {
+					responseMsgID = normalizeUsageTraceID(finalResp.ID)
+				}
+				return &ForwardResult{
+					RequestID:       requestID,
+					ResponseMsgID:   responseMsgID,
+					UpstreamHeaders: resp.Header,
+					Usage:           usage,
+					Model:           originalModel,
+					UpstreamModel:   mappedModel,
+					ReasoningEffort: reasoningEffort,
+					Stream:          false,
+					Duration:        time.Since(startTime),
+					SearchCount:     usage.WebSearchRequests,
+				}, wrapStreamOutputHoldTopUpFailure(topUpErr)
+			}
+		}
 	}
 
 	scanErr := scanner.Err()
@@ -505,16 +596,24 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	if !sawStop && clientWatch.isGone() {
 		clientWatch.markGone()
 		estimate.fill(&usage, progress, requestID, true, scanErr)
+		responseMsgID := ""
+		if finalResp != nil {
+			responseMsgID = finalResp.ID
+		}
 		return &ForwardResult{
-			RequestID:        requestID,
-			UpstreamHeaders:  resp.Header,
-			Usage:            usage,
-			Model:            originalModel,
-			UpstreamModel:    mappedModel,
-			ReasoningEffort:  reasoningEffort,
-			Stream:           false,
-			Duration:         time.Since(startTime),
-			ClientDisconnect: true,
+			RequestID:                requestID,
+			ResponseMsgID:            responseMsgID,
+			UpstreamHeaders:          resp.Header,
+			Usage:                    usage,
+			Model:                    originalModel,
+			UpstreamModel:            mappedModel,
+			ReasoningEffort:          reasoningEffort,
+			Stream:                   false,
+			Duration:                 time.Since(startTime),
+			ClientDisconnect:         true,
+			NonBillableUpstreamError: sawError && !sawStop,
+			// Anthropic 上游已完成的检索在客户端断开时仍要收费（issue #491）。
+			SearchCount: usage.WebSearchRequests,
 		}, newAnthropicClientGoneError(anthropicGoneStream, scanErr)
 	}
 	if scanErr != nil {
@@ -565,15 +664,25 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		c.JSON(http.StatusOK, responsesResp)
 	}
 
+	if sawStop && !sawError && scanErr == nil {
+		s.rateLimitService.observeModelTransientSuccess(context.Background(), c, estimate.account, mappedModel)
+	}
+	var responseMsgID string
+	if finalResp != nil {
+		responseMsgID = normalizeUsageTraceID(finalResp.ID)
+	}
 	return &ForwardResult{
-		RequestID:       requestID,
-		UpstreamHeaders: resp.Header,
-		Usage:           billedUsage,
-		Model:           originalModel,
-		UpstreamModel:   mappedModel,
-		ReasoningEffort: reasoningEffort,
-		Stream:          false,
-		Duration:        time.Since(startTime),
+		RequestID:                requestID,
+		ResponseMsgID:            responseMsgID,
+		UpstreamHeaders:          resp.Header,
+		Usage:                    billedUsage,
+		NonBillableUpstreamError: sawError && !sawStop,
+		Model:                    originalModel,
+		UpstreamModel:            mappedModel,
+		ReasoningEffort:          reasoningEffort,
+		Stream:                   false,
+		Duration:                 time.Since(startTime),
+		SearchCount:              billedUsage.WebSearchRequests,
 	}, nil
 }
 
@@ -607,10 +716,13 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 	var usage ClaudeUsage
 	var firstTokenMs *int
+	var responseMsgID string
 	firstChunk := true
 	clientDisconnected := false
-	sawStop := false
+	sawStop, sawError := false, false
 	progress := &anthropicStreamProgress{}
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(context.Background(), c)
+	var balanceAbortErr error
 
 	scanner := bufio.NewScanner(newUpstreamErrorFrameReader(resp.Body, resolveUpstreamResponseReadLimit(s.cfg)))
 	maxLineSize := defaultMaxLineSize
@@ -642,16 +754,19 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
-			RequestID:        requestID,
-			UpstreamHeaders:  resp.Header,
-			Usage:            usage,
-			Model:            originalModel,
-			UpstreamModel:    mappedModel,
-			ReasoningEffort:  reasoningEffort,
-			Stream:           true,
-			Duration:         time.Since(startTime),
-			FirstTokenMs:     firstTokenMs,
-			ClientDisconnect: clientDisconnected,
+			RequestID:                requestID,
+			ResponseMsgID:            responseMsgID,
+			UpstreamHeaders:          resp.Header,
+			Usage:                    usage,
+			Model:                    originalModel,
+			UpstreamModel:            mappedModel,
+			ReasoningEffort:          reasoningEffort,
+			Stream:                   true,
+			Duration:                 time.Since(startTime),
+			FirstTokenMs:             firstTokenMs,
+			ClientDisconnect:         clientDisconnected,
+			NonBillableUpstreamError: sawError && !sawStop,
+			SearchCount:              usage.WebSearchRequests,
 		}
 	}
 
@@ -665,14 +780,24 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms
 		}
+		if event.Type == "error" {
+			sawError = true
+		}
 		progress.observeEvent(event)
 
 		// Extract usage from message_delta
 		if event.Type == "message_delta" && event.Usage != nil {
 			mergeAnthropicUsage(&usage, *event.Usage)
 		}
+		// 违规拒答的 message_delta 可以不带 usage，stop_reason 单独记。
+		if event.Type == "message_delta" && event.Delta != nil {
+			usage.noteStopReason(event.Delta.StopReason)
+		}
 		// Also capture usage from message_start
 		if event.Type == "message_start" && event.Message != nil {
+			if responseMsgID == "" && event.Message.ID != "" {
+				responseMsgID = normalizeUsageTraceID(event.Message.ID)
+			}
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 
@@ -712,6 +837,13 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		if len(events) > 0 && !clientDisconnected {
 			c.Writer.Flush()
 		}
+		if observedBytes := anthropicEventOutputBytes(event); observedBytes > 0 {
+			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
+				_ = resp.Body.Close()
+				balanceAbortErr = wrapStreamOutputHoldTopUpFailure(topUpErr)
+				return true
+			}
+		}
 		return false
 	}
 
@@ -723,7 +855,10 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 					continue
 				}
 				out := string(reverseToolNamesIfPresent(c, []byte(sse)))
-				fmt.Fprint(c.Writer, out) //nolint:errcheck
+				if _, err := fmt.Fprint(c.Writer, out); err != nil {
+					markClientGone("client write failed")
+					break
+				}
 			}
 			c.Writer.Flush()
 		}
@@ -740,7 +875,13 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 		eventType, ok := parseAnthropicSSEField(line, "event")
 		if !ok {
+			if anthropicDataOnlyErrorLine(line) {
+				sawError = true
+			}
 			continue
+		}
+		if eventType == "error" {
+			sawError = true
 		}
 
 		// Read data line
@@ -755,6 +896,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 
 		if upstreamFinancialFailureEnvelope([]byte(payload)) && (clientDisconnected || WriteUpstreamFinancialError(c, 0, []byte(payload))) {
+			sawError = true
 			return resultWithUsage(), fmt.Errorf("anthropic upstream financial error")
 		}
 
@@ -769,6 +911,12 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 
 		if processEvent(&event) {
+			if balanceAbortErr != nil {
+				if !sawStop {
+					estimate.fill(&usage, progress, requestID, clientDisconnected, balanceAbortErr)
+				}
+				return resultWithUsage(), balanceAbortErr
+			}
 			return resultWithUsage(), nil
 		}
 		if event.Type == "message_stop" {
@@ -799,7 +947,11 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		return resultWithUsage(), err
 	}
 
-	return finalizeStream()
+	result, err := finalizeStream()
+	if err == nil && sawStop && !sawError && !clientDisconnected {
+		s.rateLimitService.observeModelTransientSuccess(context.Background(), c, estimate.account, mappedModel)
+	}
+	return result, err
 }
 
 // appendRawJSON appends a JSON fragment string to existing raw JSON.
@@ -821,7 +973,7 @@ func writeResponsesError(c *gin.Context, statusCode int, code, message string) {
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"code":    code,
-			"message": message,
+			"message": ClientUpstreamErrorMessage(message),
 		},
 	})
 }
@@ -832,4 +984,124 @@ func mapUpstreamStatusCode(code int) int {
 		return code
 	}
 	return http.StatusBadGateway
+}
+
+// mergeResponsesPassthroughFieldsBestEffort merges the Responses top-level
+// fields the bridge does not map into the converted Anthropic body. Merging is
+// additive and conversion results win; a merge failure must never fail the
+// request (the worst case is the previous behavior: the field is dropped).
+func mergeResponsesPassthroughFieldsBestEffort(body []byte, fields map[string]json.RawMessage) []byte {
+	if len(fields) == 0 {
+		return body
+	}
+	merged, err := apicompat.MergeResponsesPassthroughFields(body, fields)
+	if err != nil {
+		logger.L().Debug("responses passthrough fields merge skipped",
+			zap.Int("field_count", len(fields)),
+			zap.Error(err),
+		)
+		return body
+	}
+	return merged
+}
+
+// forwardedInboundQueryKeys is the allow list of inbound query parameters the
+// Responses -> Anthropic bridge copies onto the upstream URL. The Messages
+// endpoint defines a single query parameter, beta (set by the Anthropic SDK and
+// Claude Code). Any other key a client puts on POST /v1/responses either means
+// something only to this gateway or steers the upstream (access_token, alt, key
+// and the like act as credentials or response-format switches at some
+// providers), so it is dropped. Keys match exactly (case-sensitive), as the
+// upstream would read them.
+var forwardedInboundQueryKeys = map[string]struct{}{"beta": {}}
+
+// deniedInboundQueryKeys is the defence-in-depth deny list: credential-like names
+// (compared case-insensitively, ignoring "-" and "_") never reach the upstream,
+// even if forwardedInboundQueryKeys is widened later.
+var deniedInboundQueryKeys = map[string]struct{}{
+	"key": {}, "apikey": {}, "xapikey": {}, "token": {}, "accesstoken": {}, "authtoken": {},
+	"idtoken": {}, "refreshtoken": {}, "bearer": {}, "authorization": {}, "auth": {},
+	"secret": {}, "clientsecret": {}, "password": {}, "signature": {}, "sig": {},
+}
+
+var queryKeyNormalizer = strings.NewReplacer("-", "", "_", "")
+
+const (
+	// maxInboundQueryKeys: a normal client sends a couple of query parameters.
+	// A request carrying more is not forwarded any of them.
+	maxInboundQueryKeys = 16
+	// maxForwardedQueryValueLen bounds the bytes of one forwarded value; a longer
+	// value is dropped, not truncated.
+	maxForwardedQueryValueLen = 64
+)
+
+func isCredentialQueryKey(key string) bool {
+	_, denied := deniedInboundQueryKeys[queryKeyNormalizer.Replace(strings.ToLower(key))]
+	return denied
+}
+
+// mergeInboundQueryParams copies the allow-listed inbound query parameters onto
+// the converted upstream request. A parameter the upstream URL already carries
+// (for example beta=true) is never overridden, the existing query string stays
+// byte-for-byte as built, and new parameters are appended in key order.
+func mergeInboundQueryParams(upstreamReq *http.Request, c *gin.Context) {
+	if upstreamReq == nil || upstreamReq.URL == nil || c == nil || c.Request == nil || c.Request.URL == nil {
+		return
+	}
+	inbound := c.Request.URL.Query()
+	if len(inbound) == 0 || len(inbound) > maxInboundQueryKeys {
+		return
+	}
+	current := upstreamReq.URL.Query()
+	extra := url.Values{}
+	for key, values := range inbound {
+		if _, ok := forwardedInboundQueryKeys[key]; !ok || isCredentialQueryKey(key) {
+			continue
+		}
+		if _, exists := current[key]; exists || len(values) == 0 || len(values[0]) > maxForwardedQueryValueLen {
+			continue
+		}
+		extra[key] = values[:1]
+	}
+	if len(extra) == 0 {
+		return
+	}
+	if upstreamReq.URL.RawQuery != "" {
+		upstreamReq.URL.RawQuery += "&"
+	}
+	upstreamReq.URL.RawQuery += extra.Encode()
+}
+
+// convertedUpstreamErrorRawBodyMax caps how much of a non-JSON upstream body
+// (for example a relay's HTML error page) may be used as the client-facing
+// message when the upstream gave no error.message at all.
+const convertedUpstreamErrorRawBodyMax = 512
+
+// writeConvertedUpstreamError forwards a non-failover Anthropic upstream error to
+// an OpenAI Responses client while preserving the upstream status code, error
+// code/type and error text. It is a transport/envelope adaptation only: the
+// message is never replaced with a generic "Upstream request failed" string.
+//
+// The text is still redacted at this client boundary (clientprivacy.Text): the
+// upstream's own wording is kept, but upstream hosts/IPs/URLs, account or proxy
+// identifiers, e-mail addresses and echoed credentials ("Incorrect API key
+// provided: sk-…") must never reach the end user — that is what hides which
+// relay/provider sits behind the gateway.
+func writeConvertedUpstreamError(c *gin.Context, statusCode int, respBody []byte) {
+	errorType := strings.TrimSpace(gjson.GetBytes(respBody, "error.type").String())
+	errorCode := strings.TrimSpace(gjson.GetBytes(respBody, "error.code").String())
+	message := strings.TrimSpace(gjson.GetBytes(respBody, "error.message").String())
+	if message == "" {
+		message = strings.TrimSpace(extractUpstreamErrorMessage(respBody))
+	}
+	if message == "" {
+		message = truncateString(strings.TrimSpace(string(respBody)), convertedUpstreamErrorRawBodyMax)
+	}
+	if errorCode == "" {
+		errorCode = errorType
+	}
+	if errorCode == "" {
+		errorCode = "upstream_error"
+	}
+	writeResponsesError(c, mapUpstreamStatusCode(statusCode), sanitizeUpstreamErrorMessage(errorCode), sanitizeUpstreamErrorMessage(message))
 }

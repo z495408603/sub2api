@@ -243,7 +243,9 @@ export default {
         failed: '读取失败',
         reading: '读取中',
         notRead: '未读取',
-        keyQuotaShort: '密钥额度',
+        keyQuotaShort: 'Key 额度',
+        keyQuotaValue: 'Key {value}',
+        forbidden: '未授权查询',
         walletShort: '账户 {value}',
         walletOnlyShort: '账户余额',
         usedPercent: '已用 {value}%',
@@ -257,8 +259,8 @@ export default {
         unlimitedNote: '上游把这个密钥设成了无限额度，所以没有剩余金额。',
         notProvidedNote: '上游只返回了已用金额，没有返回可用余额；系统会每 10 分钟继续探测。',
         keptLastValueNote: '最近一次读取失败，显示的是上次成功读到的值。',
-        readingNote: '上游已识别为 Sub2API / New API，余额读取失败时后台会自动重试（1 秒、3 秒、9 秒退避），读到之前只显示上次成功的值，不显示失败。',
-        refreshHint: '余额默认每 10 分钟刷新一次；识别到 Sub2API / New API 的上游，读取失败会一直重试，列表只显示上次成功读到的值。',
+        readingNote: '后台重试余额读取；New API 每站至少间隔 61 秒，限流或服务端错误会继续退避。',
+        refreshHint: '按配置周期刷新余额；有余额规则的账号由后台扫描补充刷新，页面读取缓存，不重复请求上游。',
         staleNote: '已超过有效期，显示的是上次读到的值，可能已经变了。',
         detail: {
           kind: '上游类型',
@@ -285,6 +287,9 @@ export default {
           custom_usage: '自定义提取器'
         },
         failure: {
+          invalid_key: 'Key 无效或已禁用',
+          ip_forbidden: 'IP 不在上游白名单',
+          rate_limited: '被限流，等待退避重试',
           unsupported: '上游没有这个接口（404/405）',
           http_error: '上游返回了错误状态码',
           invalid_response: '响应格式不对',
@@ -863,6 +868,10 @@ export default {
         imagesUrlToB64Json: '生图结果 URL 转 base64',
         imagesUrlToB64JsonDesc:
           '仅对 OpenAI API Key 的 Images 非流式响应生效。上游返回的图片缺少 b64_json 但带 url 时，网关下载该 url 并以 base64 回填 b64_json（url 保留），兼容按官方接口实现的客户端；下载失败则原样返回。',
+        imageSizeTiers: '生图尺寸档位',
+        imageSizeTiersDesc:
+          '限制本账号承接的生图尺寸档位，档位与计费一致：最长边 ≤1024 为 1K，≤2048 为 2K，更大为 4K（2560x1440 属于 4K）。指定了尺寸的请求只会调度到允许该档位的账号；未传尺寸或 auto 的请求优先调度到不限档位的账号，没有时依次选允许 4K、2K、1K 的账号。全选即不限，对 Images 接口与 Responses 生图工具生效。',
+        imageSizeTiersAtLeastOne: '至少保留一个档位',
         endpointCapabilities: '端点能力',
         endpointCapabilitiesDesc:
           '用于调度筛选。文本端点会跟随上方 Responses API 支持显示为 Responses、Chat Completions 或自动模式；Embeddings 独立控制 /v1/embeddings。',
@@ -1798,6 +1807,28 @@ export default {
         onlyFailed: '只看失败',
         showAll: '查看全部',
         skippedMismatch: '该账号没有这个模型',
+        concurrencyLimit: '并发上限',
+        concurrencyHint: '同时测试的模型数量，默认 3；太大会给上游和面板带来压力。',
+        cancelRow: '取消',
+        failure: {
+          auth: {
+            label: 'Key/权限',
+            hint: '上游返回 4xx：Key 失效、无权限或额度不足，去账号页换 Key 或补权限。'
+          },
+          rate_limit: {
+            label: '限流 429',
+            hint: '被上游限流：稍后重试，或先换一只号，避免同一账号继续打。'
+          },
+          network: {
+            label: '网络/超时',
+            hint: '网络超时或连接失败：检查该账号的代理和上游连通性。'
+          },
+          other: {
+            label: '其他',
+            hint: '其他错误：展开看上游原始返回，或到账号页核对配置。'
+          },
+          fixAccount: '去账号页处理'
+        },
         catalogFailed: '读取模型列表失败'
       },
       retry: '重试',

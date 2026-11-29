@@ -29,6 +29,7 @@ type scannerMockPG struct {
 	acquire, release *scannerPGReply
 	beforeWork       func(context.Context, string) error
 	openErr          error
+	key              int64 // expected advisory key; zero means the shared deposit-scan key
 }
 
 type scannerPGReply struct {
@@ -93,8 +94,12 @@ func (c *scannerPGConn) QueryContext(ctx context.Context, query string, args []d
 		return nil, err
 	}
 	if strings.Contains(query, "pg_try_advisory_lock") || strings.Contains(query, "pg_advisory_unlock") {
-		// Keep this literal independent of scanLockKey to catch a wrong key.
-		if len(args) != 1 || args[0].Value != int64(0x43525950544f5343) {
+		// Keep these literals independent of scanLockKey to catch a wrong key.
+		wantKey := int64(0x43525950544f5343)
+		if c.pg.key != 0 {
+			wantKey = c.pg.key
+		}
+		if len(args) != 1 || args[0].Value != wantKey {
 			return nil, fmt.Errorf("unexpected scanner advisory key: %v", args)
 		}
 		p := c.pg
@@ -272,6 +277,39 @@ func TestScannerScanAllHoldsDedicatedSessionThroughCursor(t *testing.T) {
 	if f.callCount("eth_getLogs") != 1 {
 		t.Fatal("the protected pass did not scan the chain")
 	}
+}
+
+func TestDepositNetworkStatusScannerUsesOnlyLockedPeriodicScan(t *testing.T) {
+	t.Run("manual and periodic", func(t *testing.T) {
+		pg := &scannerMockPG{}
+		w, f := scannerLockFixture(t, pg)
+		var snapshots []DepositScanObservation
+		w.SetDepositScanObserver(func(o DepositScanObservation) {
+			holder, depth, events, _ := pg.snapshot()
+			if holder <= 0 || depth != 1 || events[len(events)-1].step != "save cursor" {
+				t.Fatalf("observation was outside the lock or preceded the commit: %+v", events)
+			}
+			snapshots = append(snapshots, o)
+		})
+		if err := w.RunOnce(t.Context()); err != nil || len(snapshots) != 0 {
+			t.Fatalf("manual scan published a user status: snapshots=%+v err=%v", snapshots, err)
+		}
+		w.scanAll(t.Context())
+		if len(snapshots) != 1 || !snapshots[0].CanMeasure || snapshots[0].Failed ||
+			snapshots[0].CursorBefore != 100 || snapshots[0].Cursor <= 100 || snapshots[0].Cursor != snapshots[0].ConfirmedHead {
+			t.Fatalf("periodic observation lacked committed per-chain evidence: %+v", snapshots)
+		}
+		if f.callCount("eth_getLogs") != 2 {
+			t.Fatal("status observation introduced another log scan")
+		}
+	})
+	t.Run("contender", func(t *testing.T) {
+		pg := &scannerMockPG{holder: -1, depth: 1}
+		w, _ := scannerLockFixture(t, pg)
+		w.SetDepositScanObserver(func(DepositScanObservation) { t.Fatal("lock contender published a status") })
+		w.scanAll(t.Context())
+		scannerAssertSteps(t, pg, "acquire")
+	})
 }
 
 func TestScannerScanAllSkipsWhenAcquireFalse(t *testing.T) {

@@ -1,239 +1,532 @@
 <template>
-  <div :class="flat ? 'p-4 sm:p-6' : 'card p-6'">
-    <!-- Toolbar: left filters (multi-line) + right actions -->
-    <div class="flex flex-wrap items-end justify-between gap-4">
-      <!-- Left: filters (allowed to wrap to multiple rows) -->
-      <div class="flex flex-1 flex-wrap items-end gap-4">
-        <div class="w-full sm:w-auto" data-testid="usage-date-range-filter">
-          <label class="input-label">{{ t('admin.dashboard.timeRange') }}</label>
+  <div
+    class="usage-filters"
+    :class="flat ? (compact ? '' : 'px-4 py-4 sm:px-6 sm:py-5') : 'card p-4 sm:p-5'"
+    data-testid="usage-filters"
+  >
+    <!-- overflow-visible：卡片本身没有可见边框，不需要裁切；留着 overflow-hidden 会把搜索下拉裁掉（高级区收起时卡片很矮，只剩一行半） -->
+    <UCard
+      :ui="{ root: 'ring-0 bg-transparent overflow-visible', body: 'p-0 sm:p-0' }"
+      data-testid="usage-filters-card"
+    >
+      <!-- 标题栏：标题 + 已生效筛选数 + 高级筛选开关（Nuxt UI 折叠） -->
+      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div class="flex min-w-0 items-center gap-2">
+          <h3 class="text-sm font-semibold text-highlighted">{{ t('admin.usage.filters.title') }}</h3>
+          <UBadge
+            v-if="activeFilterCount > 0"
+            :label="t('admin.usage.filters.activeCount', { count: activeFilterCount })"
+            color="primary"
+            variant="soft"
+            size="sm"
+            data-testid="usage-filters-active-count"
+          />
+        </div>
+        <div class="flex items-center gap-1">
+          <slot name="header-actions" />
+          <UButton
+            color="neutral"
+            variant="ghost"
+            size="sm"
+            trailing-icon="i-lucide-chevron-down"
+            :aria-expanded="advancedOpen"
+            class="usage-filters-press"
+            data-testid="usage-filters-advanced-toggle"
+            @click="toggleAdvanced"
+          >
+            <!-- 有默认插槽时 UButton 不再渲染 label，所以文字要和徽标一起写在插槽里（改前有高级条件时按钮只剩一个数字） -->
+            {{ t('admin.usage.filters.advanced') }}
+            <UBadge
+              v-if="advancedFilterCount > 0"
+              :label="String(advancedFilterCount)"
+              color="neutral"
+              variant="subtle"
+              size="sm"
+              data-testid="usage-filters-advanced-count"
+            />
+            <template #trailing>
+              <UIcon
+                name="i-lucide-chevron-down"
+                :class="['size-4', ICON_TRANSITION, advancedOpen ? 'rotate-180' : '']"
+              />
+            </template>
+          </UButton>
+        </div>
+      </div>
+
+      <!-- 常用筛选：时间范围 / 用户 / API 密钥 / 模型（默认桌面 4 列、平板 2 列、手机 1 列；compact 模式用于弹窗 2 列） -->
+      <div
+        :class="['mt-3 grid items-end gap-x-4 gap-y-3 sm:grid-cols-2', compact ? '' : 'xl:grid-cols-4']"
+        data-testid="usage-filters-common"
+      >
+        <UFormField
+          v-bind="{ 'data-testid': 'usage-filters-field', 'data-field': 'date' }"
+          :label="t('admin.dashboard.timeRange')"
+          :class="['min-w-0', compact ? 'sm:col-span-2' : '']"
+        >
           <DateRangePicker
             ref="dateRangeRef"
+            class="w-full min-w-0"
             include-time
             :start-date="startDate"
             :end-date="endDate"
             @change="onDateRangeChange"
           />
-        </div>
-        <div v-if="!observer" class="w-full sm:w-auto sm:min-w-[220px]">
-          <label class="input-label">{{ t('admin.usage.requestId') }}</label>
-          <input
-            v-model="filters.request_id"
-            type="text"
-            class="input"
-            :placeholder="t('usage.requestIdPlaceholder')"
-            @change="emitChange"
-            @keyup.enter="emitChange"
-          />
-        </div>
+        </UFormField>
+
+        <!-- 观察者只能按匿名 ID 过滤，不加载用户/密钥名单 -->
         <template v-if="observer">
-          <div v-for="filter in observerIdFilters" :key="filter.key" class="w-full sm:w-36">
-            <label :for="`observer-${filter.key}`" class="input-label">{{ t(filter.label) }} ID</label>
-            <input :id="`observer-${filter.key}`" v-model.number="filters[filter.key]" type="number" min="1" step="1" class="input" @change="emitChange" />
-          </div>
+          <UFormField
+            v-bind="{ 'data-testid': FIELD_TESTID }"
+            v-for="filter in observerIdFilters"
+            :key="filter.key"
+            :label="t(filter.label)"
+            class="min-w-0"
+          >
+            <UInput
+              :id="`observer-${filter.key}`"
+              v-model.number="filters[filter.key]"
+              type="number"
+              min="1"
+              step="1"
+              @keyup.enter="emitQuery"
+              class="w-full"
+              :placeholder="t('admin.usage.filters.anonymousIdPlaceholder')"
+            />
+          </UFormField>
         </template>
-        <!-- User Search -->
-        <div v-if="!observer" ref="userSearchRef" class="usage-filter-dropdown relative w-full sm:w-auto sm:min-w-[240px]">
-          <label class="input-label">{{ t('admin.usage.userFilter') }}</label>
-          <input
-            v-model="userKeyword"
-            type="text"
-            class="input pr-8"
-            :placeholder="t('admin.usage.searchUserPlaceholder')"
-            @input="debounceUserSearch"
-            @focus="showUserDropdown = true"
-          />
-          <button
-            v-if="filters.user_id"
-            type="button"
-            @click="clearUser"
-            class="absolute right-2 top-9 text-gray-400"
-            aria-label="Clear user filter"
+        <template v-else>
+          <!-- 用户：远程搜索 + 清除 -->
+          <UFormField
+            v-bind="{ 'data-testid': FIELD_TESTID, 'data-usage-dropdown': 'user' }"
+            :label="t('admin.usage.userFilter')"
+            class="min-w-0"
+            :ui="{ container: 'relative' }"
           >
-            ✕
-          </button>
-          <div
-            v-if="showUserDropdown && (userResults.length > 0 || userKeyword)"
-            class="absolute z-50 mt-1 max-h-60 w-full overflow-auto rounded-lg border bg-white shadow-lg dark:bg-dark-800"
-          >
-            <button
-              v-for="u in userResults"
-              :key="u.id"
-              type="button"
-              @click="selectUser(u)"
-              class="w-full px-4 py-2 text-left hover:bg-gray-100 dark:hover:bg-dark-700"
+            <UInput
+              v-model="userKeyword"
+              type="search"
+              name="usage-filter-user"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-form-type="other"
+              icon="i-lucide-user"
+              :loading="userSearching"
+              :placeholder="t('admin.usage.searchUserPlaceholder')"
+              class="w-full"
+              :aria-label="t('admin.usage.userFilter')"
+              @update:model-value="debounceUserSearch"
+              @focus="showUserDropdown = true"
+              @keydown.esc="showUserDropdown = false"
             >
-              <span>{{ u.email }}<span v-if="u.deleted" class="ml-1 text-xs text-gray-400">（{{ t('admin.usage.userDeletedBadge') }}）</span></span>
-              <span class="ml-2 text-xs text-gray-400">#{{ u.id }}</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- API Key Search -->
-        <div v-if="!observer" ref="apiKeySearchRef" class="usage-filter-dropdown relative w-full sm:w-auto sm:min-w-[240px]">
-          <label class="input-label">{{ t('usage.apiKeyFilter') }}</label>
-          <input
-            v-model="apiKeyKeyword"
-            type="text"
-            class="input pr-8"
-            :placeholder="t('admin.usage.searchApiKeyPlaceholder')"
-            @input="debounceApiKeySearch"
-            @focus="onApiKeyFocus"
-          />
-          <button
-            v-if="filters.api_key_id"
-            type="button"
-            @click="onClearApiKey"
-            class="absolute right-2 top-9 text-gray-400"
-            aria-label="Clear API key filter"
-          >
-            ✕
-          </button>
-          <div
-            v-if="showApiKeyDropdown && apiKeyResults.length > 0"
-            class="absolute z-50 mt-1 max-h-60 w-full overflow-auto rounded-lg border bg-white shadow-lg dark:bg-dark-800"
-          >
-            <button
-              v-for="k in apiKeyResults"
-              :key="k.id"
-              type="button"
-              @click="selectApiKey(k)"
-              class="w-full px-4 py-2 text-left hover:bg-gray-100 dark:hover:bg-dark-700"
+              <template v-if="filters.user_id" #trailing>
+                <UButton
+                  icon="i-lucide-x"
+                  color="neutral"
+                  variant="link"
+                  size="xs"
+                  :padded="false"
+                  :aria-label="t('admin.usage.filters.clearUser')"
+                  data-testid="usage-filter-clear-user"
+                  @click="clearUser"
+                />
+              </template>
+            </UInput>
+            <div
+              v-if="showUserDropdown && (userResults.length > 0 || userNoMatch)"
+              class="absolute inset-x-0 top-full z-50 mt-1 max-h-60 overflow-auto rounded-md border border-default bg-default py-1 shadow-lg"
+              data-testid="usage-filter-user-options"
             >
-              <span class="truncate">{{ k.name || `#${k.id}` }}</span>
-              <span class="ml-2 text-xs text-gray-400">#{{ k.id }}</span>
-            </button>
-          </div>
-        </div>
+              <button
+                v-for="u in userResults"
+                :key="u.id"
+                type="button"
+                class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-default hover:bg-elevated"
+                @click="selectUser(u)"
+              >
+                <span class="min-w-0 truncate" :title="u.email">{{ u.email }}</span>
+                <UBadge
+                  v-if="u.deleted"
+                  :label="t('admin.usage.userDeletedBadge')"
+                  color="neutral"
+                  variant="subtle"
+                  size="sm"
+                />
+                <span class="ml-auto text-xs text-dimmed">#{{ u.id }}</span>
+              </button>
+              <p v-if="userResults.length === 0" class="px-3 py-2 text-sm text-muted" data-testid="usage-filter-user-empty">
+                {{ t('admin.usage.filters.noUser') }}
+              </p>
+            </div>
+          </UFormField>
 
-        <!-- Model Filter -->
-        <div class="w-full sm:w-auto sm:min-w-[220px]">
-          <label class="input-label">{{ t('usage.model') }}</label>
-          <Select v-model="filters.model" :options="modelOptions" searchable @change="emitChange" />
-        </div>
-
-        <!-- Account Filter -->
-        <div v-if="!observer" ref="accountSearchRef" class="usage-filter-dropdown relative w-full sm:w-auto sm:min-w-[220px]">
-          <label class="input-label">{{ t('admin.usage.account') }}</label>
-          <input
-            v-model="accountKeyword"
-            type="text"
-            class="input pr-8"
-            :placeholder="t('admin.usage.searchAccountPlaceholder')"
-            @input="debounceAccountSearch"
-            @focus="showAccountDropdown = true"
-          />
-          <button
-            v-if="filters.account_id"
-            type="button"
-            @click="clearAccount"
-            class="absolute right-2 top-9 text-gray-400"
-            aria-label="Clear account filter"
+          <!-- API 密钥：选中用户后只列出该用户的密钥 -->
+          <UFormField
+            v-bind="{ 'data-testid': FIELD_TESTID, 'data-usage-dropdown': 'apiKey' }"
+            :label="t('usage.apiKeyFilter')"
+            class="min-w-0"
+            :ui="{ container: 'relative' }"
           >
-            ✕
-          </button>
-          <div
-            v-if="showAccountDropdown && (accountResults.length > 0 || accountKeyword)"
-            class="absolute z-50 mt-1 max-h-60 w-full overflow-auto rounded-lg border bg-white shadow-lg dark:bg-dark-800"
-          >
-            <button
-              v-for="a in accountResults"
-              :key="a.id"
-              type="button"
-              @click="selectAccount(a)"
-              class="w-full px-4 py-2 text-left hover:bg-gray-100 dark:hover:bg-dark-700"
+            <UInput
+              v-model="apiKeyKeyword"
+              type="search"
+              name="usage-filter-apikey"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-form-type="other"
+              icon="i-lucide-key-round"
+              :loading="apiKeySearching"
+              :placeholder="t('admin.usage.searchApiKeyPlaceholder')"
+              class="w-full"
+              :aria-label="t('usage.apiKeyFilter')"
+              @update:model-value="debounceApiKeySearch"
+              @focus="onApiKeyFocus"
+              @keydown.esc="showApiKeyDropdown = false"
             >
-              <span class="truncate">{{ a.name }}</span>
-              <span class="ml-2 text-xs text-gray-400">#{{ a.id }}</span>
-            </button>
-          </div>
-        </div>
+              <template v-if="filters.api_key_id" #trailing>
+                <UButton
+                  icon="i-lucide-x"
+                  color="neutral"
+                  variant="link"
+                  size="xs"
+                  :padded="false"
+                  :aria-label="t('admin.usage.filters.clearApiKey')"
+                  data-testid="usage-filter-clear-api-key"
+                  @click="onClearApiKey"
+                />
+              </template>
+            </UInput>
+            <div
+              v-if="showApiKeyDropdown && (apiKeyResults.length > 0 || apiKeyNoMatch)"
+              class="absolute inset-x-0 top-full z-50 mt-1 max-h-60 overflow-auto rounded-md border border-default bg-default py-1 shadow-lg"
+              data-testid="usage-filter-api-key-options"
+            >
+              <button
+                v-for="k in apiKeyResults"
+                :key="k.id"
+                type="button"
+                class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-default hover:bg-elevated"
+                @click="selectApiKey(k)"
+              >
+                <span class="min-w-0 truncate" :title="k.name || `#${k.id}`">{{ k.name || `#${k.id}` }}</span>
+                <span class="ml-auto text-xs text-dimmed">#{{ k.id }}</span>
+              </button>
+              <p v-if="apiKeyResults.length === 0" class="px-3 py-2 text-sm text-muted" data-testid="usage-filter-api-key-empty">
+                {{ t('admin.usage.filters.noApiKey') }}
+              </p>
+            </div>
+          </UFormField>
+        </template>
 
-        <!-- Request Type Filter (usage only) -->
-        <div v-if="mode !== 'errors'" class="w-full sm:w-auto sm:min-w-[180px]">
-          <label class="input-label">{{ t('usage.type') }}</label>
-          <Select v-model="filters.request_type" :options="requestTypeOptions" @change="emitChange" />
-        </div>
-
-        <!-- Native compaction is independent of the transport request type. -->
-        <div v-if="mode !== 'errors'" class="w-full sm:w-auto sm:min-w-[180px]">
-          <label class="input-label">{{ t('usage.compactionFilter') }}</label>
-          <Select v-model="filters.native_compaction_v2" :options="compactionOptions" @change="emitChange" />
-        </div>
-
-        <!-- Billing Type Filter (usage only) -->
-        <div v-if="mode !== 'errors'" class="w-full sm:w-auto sm:min-w-[200px]">
-          <label class="input-label">{{ t('admin.usage.billingType') }}</label>
-          <Select v-model="filters.billing_type" :options="billingTypeOptions" @change="emitChange" />
-        </div>
-
-        <!-- Billing Mode Filter (usage only；用户排行的 user-breakdown 接口不支持该维度) -->
-        <div v-if="mode === 'usage'" class="w-full sm:w-auto sm:min-w-[200px]">
-          <label class="input-label">{{ t('admin.usage.billingMode') }}</label>
-          <Select v-model="filters.billing_mode" :options="billingModeOptions" @change="emitChange" />
-        </div>
-
-        <div v-if="mode === 'usage'" class="w-full sm:w-auto sm:min-w-[220px]">
-          <label class="input-label">{{ t('admin.usage.upstreamModelAudit') }}</label>
-          <Select v-model="filters.upstream_model_mismatch" :options="upstreamModelMismatchOptions" @change="emitChange" />
-        </div>
-
-        <!-- Error Phase Filter (errors only) -->
-        <div v-if="mode === 'errors'" class="w-full sm:w-auto sm:min-w-[180px]">
-          <label class="input-label">{{ t('admin.ops.errorLog.type') }}</label>
-          <Select v-model="filters.error_phase" :options="errorPhaseOptions" @change="emitChange" />
-        </div>
-
-        <!-- Error Category Filter (errors only) -->
-        <div v-if="mode === 'errors'" class="w-full sm:w-auto sm:min-w-[180px]">
-          <label class="input-label">{{ t('usage.errors.category') }}</label>
-          <Select v-model="filters.error_category" :options="errorCategoryOptions" @change="emitChange" />
-        </div>
-
-        <!-- Status Code Filter (errors only) -->
-        <div v-if="mode === 'errors'" class="w-full sm:w-auto sm:min-w-[180px]">
-          <label class="input-label">{{ t('admin.ops.errorLog.status') }}</label>
-          <Select v-model="filters.status_code" :options="statusCodeOptions" @change="emitChange" />
-        </div>
-
-        <!-- Group Filter -->
-        <div v-if="!observer" class="w-full sm:w-auto sm:min-w-[200px]">
-          <label class="input-label">{{ t('admin.usage.group') }}</label>
-          <Select v-model="filters.group_id" :options="groupOptions" searchable @change="emitChange" />
-        </div>
-
+        <!-- 模型 -->
+        <UFormField
+          v-bind="{ 'data-testid': FIELD_TESTID, 'data-field': 'model' }"
+          :label="t('usage.model')"
+          :class="['min-w-0', compact && !observer ? 'sm:col-span-2' : '']"
+        >
+          <Select v-bind="field('model')" :options="modelOptions" :placeholder="allLabel(modelOptions)" searchable @change="emitQuery" />
+        </UFormField>
       </div>
 
-      <!-- Right: actions -->
-      <div v-if="showActions" class="flex w-full flex-wrap items-center justify-end gap-3 sm:w-auto">
-        <button type="button" @click="$emit('refresh')" class="btn btn-secondary">
-          {{ t('common.refresh') }}
-        </button>
-        <button type="button" @click="$emit('reset')" class="btn btn-secondary">
-          {{ t('common.reset') }}
-        </button>
+      <!--
+        高级筛选：和常用项同一套网格（平板 2 列、桌面 4 列），不再分组、不加小标题——
+        字段名本身就是标签。展开只淡入，收起立即消失（系统响应要快）。
+      -->
+      <Transition name="usage-adv">
+        <div v-show="advancedOpen" class="mt-3" data-testid="usage-filters-advanced-collapsible">
+          <div
+            :class="['grid items-end gap-x-4 gap-y-3 sm:grid-cols-2', compact ? '' : 'xl:grid-cols-4']"
+            data-testid="usage-filters-advanced"
+          >
+            <UFormField
+              v-if="!observer"
+              v-bind="{ 'data-testid': FIELD_TESTID }"
+              :label="t('admin.usage.requestId')"
+              :hint="t('admin.usage.filters.requestIdHint')"
+              :ui="{ labelWrapper: 'gap-2 min-w-0', label: 'shrink-0 whitespace-nowrap', hint: 'min-w-0 truncate text-xs text-dimmed' }"
+              class="min-w-0"
+            >
+              <UInput
+                v-model="filters.request_id"
+                name="usage-filter-request-id"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-form-type="other"
+                icon="i-lucide-hash"
+                class="w-full"
+                :placeholder="t('admin.usage.filters.requestIdPlaceholder')"
+                @keyup.enter="emitQuery"
+              />
+            </UFormField>
+
+            <UFormField
+              v-if="mode !== 'errors'"
+              v-bind="{ 'data-testid': FIELD_TESTID }"
+              :label="t('usage.type')"
+              class="min-w-0"
+            >
+              <Select v-bind="field('request_type')" :options="requestTypeOptions" :placeholder="allLabel(requestTypeOptions)" @change="emitQuery" />
+            </UFormField>
+
+            <UFormField
+              v-if="mode !== 'errors'"
+              v-bind="{ 'data-testid': FIELD_TESTID }"
+              :label="t('usage.compactionFilter')"
+              class="min-w-0"
+            >
+              <Select v-bind="field('native_compaction_v2')" :options="compactionOptions" :placeholder="allLabel(compactionOptions)" @change="emitQuery" />
+            </UFormField>
+
+            <template v-if="mode === 'errors'">
+              <UFormField
+                v-bind="{ 'data-testid': FIELD_TESTID }"
+                :label="t('admin.ops.errorLog.type')"
+                class="min-w-0"
+              >
+                <Select v-bind="field('error_phase')" :options="errorPhaseOptions" :placeholder="allLabel(errorPhaseOptions)" @change="emitQuery" />
+              </UFormField>
+              <UFormField
+                v-bind="{ 'data-testid': FIELD_TESTID }"
+                :label="t('usage.errors.category')"
+                class="min-w-0"
+              >
+                <Select v-bind="field('error_category')" :options="errorCategoryOptions" :placeholder="allLabel(errorCategoryOptions)" @change="emitQuery" />
+              </UFormField>
+              <UFormField
+                v-bind="{ 'data-testid': FIELD_TESTID }"
+                :label="t('admin.ops.errorLog.status')"
+                class="min-w-0"
+              >
+                <Select v-bind="field('status_code')" :options="statusCodeOptions" :placeholder="allLabel(statusCodeOptions)" @change="emitQuery" />
+              </UFormField>
+            </template>
+
+            <template v-if="mode !== 'errors'">
+              <UFormField
+                v-bind="{ 'data-testid': FIELD_TESTID }"
+                :label="t('admin.usage.billingType')"
+                class="min-w-0"
+              >
+                <Select v-bind="field('billing_type')" :options="billingTypeOptions" :placeholder="allLabel(billingTypeOptions)" @change="emitQuery" />
+              </UFormField>
+
+              <!-- 用户排行的 user-breakdown 接口不支持计费模式维度 -->
+              <UFormField
+                v-if="mode === 'usage'"
+                v-bind="{ 'data-testid': FIELD_TESTID }"
+                :label="t('admin.usage.billingMode')"
+                class="min-w-0"
+              >
+                <Select v-bind="field('billing_mode')" :options="billingModeOptions" :placeholder="allLabel(billingModeOptions)" @change="emitQuery" />
+              </UFormField>
+
+              <UFormField
+                v-if="mode === 'usage'"
+                v-bind="{ 'data-testid': FIELD_TESTID }"
+                :label="t('admin.usage.upstreamModelAudit')"
+                :hint="t('admin.usage.filters.upstreamModelAuditHint')"
+                :ui="{ labelWrapper: 'gap-2 min-w-0', label: 'shrink-0 whitespace-nowrap', hint: 'min-w-0 truncate text-xs text-dimmed' }"
+                class="min-w-0"
+              >
+                <Select v-bind="field('upstream_model_mismatch')" :options="upstreamModelMismatchOptions" :placeholder="allLabel(upstreamModelMismatchOptions)" @change="emitQuery" />
+              </UFormField>
+            </template>
+
+            <UFormField
+              v-if="!observer"
+              v-bind="{ 'data-testid': FIELD_TESTID, 'data-usage-dropdown': 'account' }"
+              :label="t('admin.usage.account')"
+              class="min-w-0"
+              :ui="{ container: 'relative' }"
+            >
+              <UInput
+                v-model="accountKeyword"
+                type="search"
+                name="usage-filter-account"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-form-type="other"
+                icon="i-lucide-server"
+                :loading="accountSearching"
+                :placeholder="t('admin.usage.searchAccountPlaceholder')"
+                class="w-full"
+                :aria-label="t('admin.usage.account')"
+                @update:model-value="debounceAccountSearch"
+                @focus="showAccountDropdown = true"
+                @keydown.esc="showAccountDropdown = false"
+              >
+                <template v-if="filters.account_id" #trailing>
+                  <UButton
+                    icon="i-lucide-x"
+                    color="neutral"
+                    variant="link"
+                    size="xs"
+                    :padded="false"
+                    :aria-label="t('admin.usage.filters.clearAccount')"
+                    data-testid="usage-filter-clear-account"
+                    @click="clearAccount"
+                  />
+                </template>
+              </UInput>
+              <div
+                v-if="showAccountDropdown && (accountResults.length > 0 || accountNoMatch)"
+                class="absolute inset-x-0 top-full z-50 mt-1 max-h-60 overflow-auto rounded-md border border-default bg-default py-1 shadow-lg"
+                data-testid="usage-filter-account-options"
+              >
+                <button
+                  v-for="a in accountResults"
+                  :key="a.id"
+                  type="button"
+                  class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-default hover:bg-elevated"
+                  @click="selectAccount(a)"
+                >
+                  <span class="min-w-0 truncate" :title="a.name">{{ a.name }}</span>
+                  <span class="ml-auto text-xs text-dimmed">#{{ a.id }}</span>
+                </button>
+                <p v-if="accountResults.length === 0" class="px-3 py-2 text-sm text-muted" data-testid="usage-filter-account-empty">
+                  {{ t('admin.usage.filters.noAccount') }}
+                </p>
+              </div>
+            </UFormField>
+
+            <UFormField
+              v-if="!observer"
+              v-bind="{ 'data-testid': FIELD_TESTID }"
+              :label="t('admin.usage.group')"
+              class="min-w-0"
+            >
+              <!-- 分组菜单复用 GroupOptionItem（平台徽章 + 描述），和其它页面的分组选择器一致 -->
+              <Select v-bind="field('group_id')" :options="groupOptions" :placeholder="allLabel(groupOptions)" searchable @change="emitQuery">
+                <template v-if="groupOptionMeta.size" #option="{ option, selected }">
+                  <GroupOptionItem
+                    v-if="groupMetaOf(option)"
+                    :name="String(option?.label ?? '')"
+                    :platform="groupMetaOf(option)!.platform"
+                    :subscription-type="groupMetaOf(option)!.subscriptionType ?? 'standard'"
+                    :description="groupMetaOf(option)!.description ?? null"
+                    :selected="selected"
+                  />
+                  <span v-else class="truncate text-sm">{{ option?.label }}</span>
+                </template>
+              </Select>
+            </UFormField>
+          </div>
+          <slot name="after-advanced" />
+        </div>
+      </Transition>
+
+      <!-- 操作条：主操作 查询；次 重置/刷新；更多（列设置/导出）；危险 清理 独立右侧 -->
+      <div
+        v-if="showActions"
+        class="usage-filters-actions usage-filters-press mt-4 flex flex-wrap items-center gap-2 border-t border-default pt-3"
+        data-testid="usage-filters-actions"
+      >
+        <UButton
+          icon="i-lucide-search"
+          :label="t('admin.usage.filters.search')"
+          data-testid="usage-filters-search"
+          @click="emitQuery"
+        />
+        <UButton
+          color="neutral"
+          variant="outline"
+          icon="i-lucide-rotate-ccw"
+          :label="t('common.reset')"
+          data-testid="usage-filters-reset"
+          @click="$emit('reset')"
+        />
+        <UButton
+          color="neutral"
+          variant="outline"
+          icon="i-lucide-refresh-cw"
+          :label="t('common.refresh')"
+          data-testid="usage-filters-refresh"
+          @click="$emit('refresh')"
+        />
         <slot name="after-reset" />
-        <template v-if="mode === 'usage' && !observer">
-          <button type="button" @click="$emit('cleanup')" class="btn btn-danger">
-            {{ t('admin.usage.cleanup.button') }}
-          </button>
-          <button type="button" @click="$emit('export')" :disabled="exporting" class="btn btn-primary">
-            {{ t('usage.exportExcel') }}
-          </button>
-        </template>
+        <span data-testid="usage-filters-more">
+        <UDropdownMenu :items="moreMenuItems" :content="{ align: 'start' }">
+          <UButton
+            color="neutral"
+            variant="outline"
+            icon="i-lucide-ellipsis"
+            :label="t('common.more')"
+          />
+        </UDropdownMenu>
+        </span>
+
+        <div v-if="mode === 'usage' && !observer" class="ml-auto flex items-center gap-2">
+          <UButton
+            color="error"
+            variant="subtle"
+            icon="i-lucide-trash-2"
+            :label="t('admin.usage.cleanup.button')"
+            data-testid="usage-filters-cleanup"
+            @click="confirmCleanupOpen = true"
+          />
+        </div>
       </div>
-    </div>
+    </UCard>
+
+    <!-- 清理二次确认：确认后才打开原有的清理对话框，行为与改前一致 -->
+    <UModal
+      v-model:open="confirmCleanupOpen"
+      :title="t('admin.usage.cleanup.confirmTitle')"
+      :description="t('admin.usage.cleanup.warning')"
+      :ui="{ footer: 'justify-end gap-2' }"
+      data-testid="usage-filters-cleanup-confirm"
+    >
+      <template #body>
+        <p class="text-sm text-muted">{{ t('admin.usage.cleanup.confirmMessage') }}</p>
+      </template>
+      <template #footer>
+        <UButton
+          color="neutral"
+          variant="outline"
+          :label="t('common.cancel')"
+          data-testid="usage-filters-cleanup-cancel"
+          @click="confirmCleanupOpen = false"
+        />
+        <UButton
+          color="error"
+          icon="i-lucide-trash-2"
+          :label="t('admin.usage.cleanup.confirmSubmit')"
+          data-testid="usage-filters-cleanup-confirm-button"
+          @click="onConfirmCleanup"
+        />
+      </template>
+    </UModal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, toRef, watch, computed } from 'vue'
+import { ref, computed, onMounted, onUnmounted, toRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import type { DropdownMenuItem } from '@nuxt/ui'
 import { adminAPI } from '@/api/admin'
 import { fetchPaginatedItems } from '@/utils/paginatedItems'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
+import GroupOptionItem from '@/components/common/GroupOptionItem.vue'
 import { COMMON_ERROR_STATUS_CODES } from '@/utils/errorBadges'
 import type { SimpleApiKey, SimpleUser } from '@/api/admin/usage'
+import type { GroupPlatform, SubscriptionType } from '@/types'
 
 type ModelValue = Record<string, any>
 
@@ -245,20 +538,26 @@ interface Props {
   showActions?: boolean
   modelOptions?: string[]
   /**
-   * errors 模式:隐藏用量专属字段/按钮,显示错误类型+状态码(错误请求 tab 用)
-   * ranking 模式:同 usage 但隐藏计费模式筛选与清理/导出按钮(用户排行 tab 用)
+   * errors 模式：隐藏用量专属字段/按钮，显示错误类型+状态码（错误请求 tab 用）
+   * ranking 模式：同 usage 但隐藏计费模式筛选与清理/导出按钮（用户排行 tab 用）
    */
   mode?: 'usage' | 'errors' | 'ranking'
   /** 嵌入统一卡片内使用：去掉自身卡片外观 */
   flat?: boolean
+  /** 紧凑 2 列布局（用于清理弹窗等窄容器，避免 4 列挤压导致时间范围和标签提示折行错位） */
+  compact?: boolean
   observer?: boolean
+  /** 列设置菜单项（由页面注入，本组件只负责放到「更多」菜单里） */
+  columnMenuItems?: DropdownMenuItem[]
 }
 
 const props = withDefaults(defineProps<Props>(), {
   showActions: true,
   mode: 'usage',
   flat: false,
-  observer: false
+  compact: false,
+  observer: false,
+  columnMenuItems: () => []
 })
 const emit = defineEmits([
   'update:modelValue',
@@ -266,11 +565,20 @@ const emit = defineEmits([
   'update:endDate',
   'date-range-change',
   'change',
+  'query',
   'refresh',
   'reset',
   'export',
-  'cleanup'
+  'export-csv',
+  'cleanup',
+  'groups-loaded',
+  'entity-label'
 ])
+
+// 展开箭头：200ms，强 ease-out（内置 ease 起步偏软，点下去不像「立刻有反应」）
+const ICON_TRANSITION = 'transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]'
+// 每个筛选项都是一个 UFormField，字段标记用 v-bind 透传到它的根节点（测试与样式都靠它找字段）。
+const FIELD_TESTID = 'usage-filters-field'
 
 const observerIdFilters = [
   { key: 'user_id', label: 'admin.usage.user' },
@@ -281,28 +589,97 @@ const observerIdFilters = [
 
 const { t } = useI18n()
 const filters = toRef(props, 'modelValue')
+/**
+ * 筛选条件只在手动提交时生效：点「查询」或输入框回车都走这里。
+ * 下拉框改值不再自动查询（改前每改一个条件就立刻打一轮接口）。
+ */
+const emitQuery = () => emit('query')
 const onDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }) => {
   emit('update:startDate', range.startDate)
   emit('update:endDate', range.endDate)
   emit('date-range-change', range)
 }
 
-const userSearchRef = ref<HTMLElement | null>(null)
-const apiKeySearchRef = ref<HTMLElement | null>(null)
-const accountSearchRef = ref<HTMLElement | null>(null)
+/**
+ * 高级筛选默认收起；窄屏（手机）下同样收起，且不随窗口变宽自动展开——
+ * 只有用户自己点过才会展开。这样 12 个筛选器不会在小屏一进页面就铺满。
+ */
+const MIN_ADVANCED_WIDTH = 768
+const initialAdvancedOpen = () => {
+  if (props.compact) {
+    return advancedFilterCount.value > 0
+  }
+  return typeof window === 'undefined' ? false : window.innerWidth >= MIN_ADVANCED_WIDTH
+}
+// --- 已生效筛选计数（只统计有值的项，用于标题栏提示） ---
+const activeFilterCount = computed(() => {
+  const f = filters.value || {}
+  let count = 0
+  if (!props.observer) {
+    if (f.request_id?.trim?.()) count += 1
+    if (f.user_id != null && f.user_id !== '') count += 1
+    if (f.api_key_id != null && f.api_key_id !== '') count += 1
+    if (f.account_id != null && f.account_id !== '') count += 1
+    if (f.group_id != null && f.group_id !== '') count += 1
+  } else {
+    for (const filter of observerIdFilters) {
+      if (f[filter.key] != null && f[filter.key] !== '') count += 1
+    }
+  }
+  if (f.model != null && f.model !== '') count += 1
+  if (f.request_type != null && f.request_type !== '') count += 1
+  if (f.native_compaction_v2 != null) count += 1
+  if (f.billing_type != null) count += 1
+  if (f.billing_mode != null && f.billing_mode !== '') count += 1
+  if (f.upstream_model_mismatch != null) count += 1
+  if (f.error_phase) count += 1
+  if (f.error_category) count += 1
+  if (f.status_code != null) count += 1
+  return count
+})
+
+/** 高级区里生效的项（常用 4 项之外），显示在「高级筛选」按钮上。 */
+const advancedFilterCount = computed(() => {
+  const f = filters.value || {}
+  let count = 0
+  if (!props.observer && f.request_id?.trim?.()) count += 1
+  if (!props.observer && f.account_id != null && f.account_id !== '') count += 1
+  if (!props.observer && f.group_id != null && f.group_id !== '') count += 1
+  if (f.request_type != null && f.request_type !== '') count += 1
+  if (f.native_compaction_v2 != null) count += 1
+  if (f.billing_type != null) count += 1
+  if (f.billing_mode != null && f.billing_mode !== '') count += 1
+  if (f.upstream_model_mismatch != null) count += 1
+  if (f.error_phase) count += 1
+  if (f.error_category) count += 1
+  if (f.status_code != null) count += 1
+  return count
+})
+
+// 初值直接按视口宽算（不等 onMounted）：桌面/平板展开、手机收起，首帧就不会闪一下。
+const advancedOpen = ref(initialAdvancedOpen())
+const toggleAdvanced = () => {
+  advancedOpen.value = !advancedOpen.value
+}
+
 const dateRangeRef = ref<InstanceType<typeof DateRangePicker> | null>(null)
 
+// --- 用户搜索 ---
 const userKeyword = ref('')
 const userResults = ref<SimpleUser[]>([])
 const showUserDropdown = ref(false)
+const userSearching = ref(false)
 let userSearchTimeout: ReturnType<typeof setTimeout> | null = null
 let userSearchSequence = 0
 
+// --- API 密钥搜索 ---
 const apiKeyKeyword = ref('')
 const apiKeyResults = ref<SimpleApiKey[]>([])
 const showApiKeyDropdown = ref(false)
+const apiKeySearching = ref(false)
 let apiKeySearchTimeout: ReturnType<typeof setTimeout> | null = null
 
+// --- 账户搜索 ---
 interface SimpleAccount {
   id: number
   name: string
@@ -310,13 +687,68 @@ interface SimpleAccount {
 const accountKeyword = ref('')
 const accountResults = ref<SimpleAccount[]>([])
 const showAccountDropdown = ref(false)
+const accountSearching = ref(false)
 let accountSearchTimeout: ReturnType<typeof setTimeout> | null = null
+
+// --- 清理二次确认 ---
+const confirmCleanupOpen = ref(false)
+const onConfirmCleanup = () => {
+  confirmCleanupOpen.value = false
+  emit('cleanup')
+}
+
+// --- 「更多」菜单：列设置 / 导出 Excel / 导出 CSV ---
+const moreMenuItems = computed<DropdownMenuItem[][]>(() => {
+  const groups: DropdownMenuItem[][] = []
+  if (props.columnMenuItems.length > 0) {
+    groups.push(props.columnMenuItems)
+  }
+  if (props.mode === 'usage' && !props.observer) {
+    groups.push([
+      {
+        label: t('usage.exportExcel'),
+        icon: 'i-lucide-file-spreadsheet',
+        disabled: props.exporting,
+        onSelect: () => emit('export')
+      },
+      {
+        label: t('usage.exportCsv'),
+        icon: 'i-lucide-file-down',
+        disabled: props.exporting,
+        onSelect: () => emit('export-csv')
+      }
+    ])
+  }
+  return groups
+})
+
+// 这些筛选的默认值是 undefined（不是 null），下拉框按严格相等找选中项，找不到就显示「请选择」，
+// 读起来像必填。用各自第一项（value 为 null 的「全部…」）当占位，空值就读作「不限」。
+const allLabel = (options: SelectOption[]): string => String(options[0]?.label ?? '')
+
+// 「不限」在界面上统一读作淡色的「全部…」占位：值是 null（选过「全部」）或 undefined（还没动过）都一样，
+// 只有真有筛选值时才是亮色。写回时仍原样存下拉给的值，传给页面的查询参数不变。
+const field = (key: string) => ({
+  modelValue: filters.value[key] ?? undefined,
+  'onUpdate:modelValue': (value: unknown) => {
+    filters.value[key] = value
+  }
+})
 
 const modelOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('admin.usage.allModels') },
   ...(props.modelOptions ?? []).map((m) => ({ value: m, label: m })),
 ])
 const groupOptions = ref<SelectOption[]>([{ value: null, label: t('admin.usage.allGroups') }])
+// 分组菜单里复用 GroupOptionItem（平台徽章 + 描述），只在拿到分组元数据时渲染
+interface GroupOptionMeta {
+  platform: GroupPlatform
+  subscriptionType: SubscriptionType | null
+  description: string | null
+}
+const groupOptionMeta = ref(new Map<number, GroupOptionMeta>())
+const groupMetaOf = (option: SelectOption | null | undefined): GroupOptionMeta | null =>
+  typeof option?.value === 'number' ? groupOptionMeta.value.get(option.value) ?? null : null
 
 const requestTypeOptions = ref<SelectOption[]>([
   { value: null, label: t('admin.usage.allTypes') },
@@ -324,7 +756,8 @@ const requestTypeOptions = ref<SelectOption[]>([
   { value: 'live', label: t('usage.live') },
   { value: 'stream', label: t('usage.stream') },
   { value: 'sync', label: t('usage.sync') },
-  { value: 'cyber', label: t('usage.cyber') }
+  { value: 'cyber', label: t('usage.cyber') },
+  { value: 'claude_refusal', label: t('usage.claudeRefusal') }
 ])
 
 const compactionOptions = ref<SelectOption[]>([
@@ -338,7 +771,7 @@ const billingTypeOptions = ref<SelectOption[]>([
   { value: 1, label: t('admin.usage.billingTypeSubscription') }
 ])
 
-// 错误类型对应后端 phase 参数(与错误表"类型"徽章同语义)
+// 错误类型对应后端 phase 参数（与错误表「类型」徽章同语义）
 const errorPhaseOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('admin.usage.allTypes') },
   { value: 'upstream', label: t('admin.ops.errorLog.typeUpstream') },
@@ -349,7 +782,7 @@ const errorPhaseOptions = computed<SelectOption[]>(() => [
   { value: 'internal', label: t('admin.ops.errorLog.typeInternal') },
 ])
 
-// 分类码同用户端 /usage 错误筛选;"other" 无法反查为过滤条件,刻意不列
+// 分类码同用户端 /usage 错误筛选；"other" 无法反查为过滤条件，刻意不列
 const errorCategoryCodes = ['auth', 'rate_limit', 'quota', 'invalid_request', 'model_not_found', 'service_unavailable', 'upstream', 'internal', 'cyber']
 
 const errorCategoryOptions = computed<SelectOption[]>(() => [
@@ -376,8 +809,6 @@ const upstreamModelMismatchOptions = ref<SelectOption[]>([
   { value: false, label: t('admin.usage.upstreamModelMatchedOnly') }
 ])
 
-const emitChange = () => emit('change')
-
 const clearPendingUserSearch = () => {
   if (userSearchTimeout) {
     clearTimeout(userSearchTimeout)
@@ -386,16 +817,19 @@ const clearPendingUserSearch = () => {
   userSearchSequence += 1
 }
 
-const debounceUserSearch = () => {
+// 绑在 update:model-value 上、直接用传进来的新值：不依赖 v-model 与本处理器谁先执行（先读 userKeyword 会慢一拍）。
+const debounceUserSearch = (value?: string | number | null) => {
   if (props.observer) return
   clearPendingUserSearch()
-  const query = userKeyword.value.trim()
+  const query = String(value ?? userKeyword.value).trim()
   if (!query) {
     userResults.value = []
+    userSearching.value = false
     return
   }
 
   const sequence = userSearchSequence
+  userSearching.value = true
   userSearchTimeout = setTimeout(async () => {
     userSearchTimeout = null
     try {
@@ -407,6 +841,8 @@ const debounceUserSearch = () => {
       if (sequence === userSearchSequence) {
         userResults.value = []
       }
+    } finally {
+      if (sequence === userSearchSequence) userSearching.value = false
     }
   }, 300)
 }
@@ -414,6 +850,7 @@ const debounceUserSearch = () => {
 const debounceApiKeySearch = () => {
   if (props.observer) return
   if (apiKeySearchTimeout) clearTimeout(apiKeySearchTimeout)
+  apiKeySearching.value = true
   apiKeySearchTimeout = setTimeout(async () => {
     try {
       apiKeyResults.value = await adminAPI.usage.searchApiKeys(
@@ -422,6 +859,8 @@ const debounceApiKeySearch = () => {
       )
     } catch {
       apiKeyResults.value = []
+    } finally {
+      apiKeySearching.value = false
     }
   }, 300)
 }
@@ -431,16 +870,16 @@ const selectUser = async (u: SimpleUser) => {
   userKeyword.value = u.email
   showUserDropdown.value = false
   filters.value.user_id = u.id
+  emit('entity-label', { kind: 'user', id: u.id, label: u.email })
   clearApiKey()
 
-  // Auto-load API keys for this user
+  // 选定用户后自动带出该用户的 API 密钥候选
   try {
     apiKeyResults.value = await adminAPI.usage.searchApiKeys(u.id, '')
   } catch {
     apiKeyResults.value = []
   }
 
-  emitChange()
 }
 
 const clearUser = () => {
@@ -450,14 +889,13 @@ const clearUser = () => {
   showUserDropdown.value = false
   filters.value.user_id = undefined
   clearApiKey()
-  emitChange()
 }
 
 const selectApiKey = (k: SimpleApiKey) => {
   apiKeyKeyword.value = k.name || String(k.id)
   showApiKeyDropdown.value = false
   filters.value.api_key_id = k.id
-  emitChange()
+  emit('entity-label', { kind: 'apiKey', id: k.id, label: k.name || `#${k.id}` })
 }
 
 const clearApiKey = () => {
@@ -469,15 +907,16 @@ const clearApiKey = () => {
 
 const onClearApiKey = () => {
   clearApiKey()
-  emitChange()
 }
 
 const debounceAccountSearch = () => {
   if (props.observer) return
   if (accountSearchTimeout) clearTimeout(accountSearchTimeout)
+  accountSearching.value = true
   accountSearchTimeout = setTimeout(async () => {
     if (!accountKeyword.value) {
       accountResults.value = []
+      accountSearching.value = false
       return
     }
     try {
@@ -485,6 +924,8 @@ const debounceAccountSearch = () => {
       accountResults.value = res.items.map((a) => ({ id: a.id, name: a.name }))
     } catch {
       accountResults.value = []
+    } finally {
+      accountSearching.value = false
     }
   }, 300)
 }
@@ -493,7 +934,7 @@ const selectAccount = (a: SimpleAccount) => {
   accountKeyword.value = a.name
   showAccountDropdown.value = false
   filters.value.account_id = a.id
-  emitChange()
+  emit('entity-label', { kind: 'account', id: a.id, label: a.name })
 }
 
 const clearAccount = () => {
@@ -501,29 +942,71 @@ const clearAccount = () => {
   accountResults.value = []
   showAccountDropdown.value = false
   filters.value.account_id = undefined
-  emitChange()
 }
 
 const onApiKeyFocus = () => {
   showApiKeyDropdown.value = true
-  // Trigger search if no results yet
+  // 还没有候选时先按当前关键字拉一次
   if (apiKeyResults.value.length === 0) {
     debounceApiKeySearch()
   }
 }
 
-const onDocumentClick = (e: MouseEvent) => {
-  const target = e.target as Node | null
-  if (!target) return
+// 搜索跑完、有关键字、却一条都没有：下拉里给一句「无匹配」，别让它直接消失（看起来像没反应）。
+// 已选中某一项时关键字是选中项的名字，不算一次落空的搜索。
+const userNoMatch = computed(
+  () => !!userKeyword.value.trim() && !userSearching.value && !filters.value.user_id && userResults.value.length === 0
+)
+const apiKeyNoMatch = computed(
+  () => !!apiKeyKeyword.value.trim() && !apiKeySearching.value && !filters.value.api_key_id && apiKeyResults.value.length === 0
+)
+const accountNoMatch = computed(
+  () => !!accountKeyword.value.trim() && !accountSearching.value && !filters.value.account_id && accountResults.value.length === 0
+)
 
-  const clickedInsideUser = userSearchRef.value?.contains(target) ?? false
-  const clickedInsideApiKey = apiKeySearchRef.value?.contains(target) ?? false
-  const clickedInsideAccount = accountSearchRef.value?.contains(target) ?? false
-
-  if (!clickedInsideUser) showUserDropdown.value = false
-  if (!clickedInsideApiKey) showApiKeyDropdown.value = false
-  if (!clickedInsideAccount) showAccountDropdown.value = false
+// 三个搜索下拉（用户 / API 密钥 / 账户）：点到各自字段之外就收起；Esc 在输入框上收起。
+// 改前只能选中一项才会关，点别处、按 Esc 都不行，列表会一直悬在表单上。
+const searchDropdowns = {
+  user: showUserDropdown,
+  apiKey: showApiKeyDropdown,
+  account: showAccountDropdown
 }
+const closeSearchDropdownsOutside = (event: PointerEvent) => {
+  const target = event.target as Element | null
+  for (const [key, open] of Object.entries(searchDropdowns)) {
+    if (open.value && !target?.closest?.(`[data-usage-dropdown="${key}"]`)) open.value = false
+  }
+}
+onMounted(() => document.addEventListener('pointerdown', closeSearchDropdownsOutside))
+onUnmounted(() => document.removeEventListener('pointerdown', closeSearchDropdownsOutside))
+
+onMounted(async () => {
+  if (props.observer) return
+  try {
+    const groups = await fetchPaginatedItems(
+      (page, size) => adminAPI.groups.list(page, size), 1000, 1000
+    )
+    groupOptions.value.push(...groups.map((g) => ({ value: g.id, label: g.name })))
+    emit('groups-loaded', groups.map((g) => ({ id: g.id, name: g.name })))
+    const meta = new Map<number, GroupOptionMeta>()
+    for (const group of groups) {
+      meta.set(group.id, {
+        platform: (group as { platform?: GroupPlatform }).platform ?? 'anthropic',
+        subscriptionType: (group as { subscription_type?: SubscriptionType }).subscription_type ?? null,
+        description: (group as { description?: string | null }).description ?? null,
+      })
+    }
+    groupOptionMeta.value = meta
+  } catch {
+    // 分组选项加载失败不影响页面继续使用
+  }
+})
+
+onUnmounted(() => {
+  clearPendingUserSearch()
+  if (apiKeySearchTimeout) clearTimeout(apiKeySearchTimeout)
+  if (accountSearchTimeout) clearTimeout(accountSearchTimeout)
+})
 
 watch(
   () => props.startDate,
@@ -572,25 +1055,7 @@ watch(
   }
 )
 
-onMounted(async () => {
-  document.addEventListener('click', onDocumentClick)
-  if (props.observer) return
-  try {
-    const groups = await fetchPaginatedItems(
-      (page, size) => adminAPI.groups.list(page, size), 1000, 1000
-    )
-    groupOptions.value.push(...groups.map((g) => ({ value: g.id, label: g.name })))
-  } catch {
-    // Ignore filter option loading errors (page still usable)
-  }
-})
-
-onUnmounted(() => {
-  clearPendingUserSearch()
-  document.removeEventListener('click', onDocumentClick)
-})
-
-// 供外部(如用户排行下钻)在程序化设置 user_id 后回显选中的用户邮箱
+// 供外部（如用户排行下钻、清理弹窗回显）在程序化设置 ID 后回显选中项文本
 const setUserKeyword = (email: string) => {
   clearPendingUserSearch()
   userKeyword.value = email
@@ -598,13 +1063,81 @@ const setUserKeyword = (email: string) => {
   showUserDropdown.value = false
 }
 
+const setApiKeyKeyword = (name: string) => {
+  if (apiKeySearchTimeout) clearTimeout(apiKeySearchTimeout)
+  apiKeyKeyword.value = name
+  apiKeyResults.value = []
+  showApiKeyDropdown.value = false
+}
+
+const setAccountKeyword = (name: string) => {
+  if (accountSearchTimeout) clearTimeout(accountSearchTimeout)
+  accountKeyword.value = name
+  accountResults.value = []
+  showAccountDropdown.value = false
+}
+
+const setAdvancedOpen = (open: boolean) => {
+  advancedOpen.value = open
+}
+
 const getUserSearchRevision = () => userSearchSequence
 
 // refreshActivePreset re-applies the active quick time-range preset (近24小时
-// etc.) so the refresh button slides a relative window to "now". Returns null
+// 等) so the refresh button slides a relative window to "now". Returns null
 // for a custom range — custom windows stay put.
 const refreshActivePreset = (): { startDate: string; endDate: string } | null =>
   dateRangeRef.value?.refreshActivePreset?.() ?? null
 
-defineExpose({ getUserSearchRevision, setUserKeyword, refreshActivePreset })
+defineExpose({
+  getUserSearchRevision,
+  setUserKeyword,
+  setApiKeyKeyword,
+  setAccountKeyword,
+  setAdvancedOpen,
+  refreshActivePreset,
+  advancedOpen
+})
 </script>
+
+<style scoped>
+.usage-filters {
+  --usage-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* 高级区展开：只动 opacity + transform，160ms 强 ease-out；收起不做过渡。 */
+.usage-adv-enter-active {
+  transition:
+    opacity 160ms var(--usage-ease-out),
+    transform 160ms var(--usage-ease-out);
+}
+.usage-adv-enter-from {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+/* 按下反馈：scale(0.97)。只给操作条里的按钮和「高级筛选」开关，不碰字段触发器。 */
+.usage-filters-press:is(button),
+.usage-filters-press :deep(button) {
+  transition-property: color, background-color, border-color, transform;
+  transition-duration: 160ms;
+  transition-timing-function: var(--usage-ease-out);
+}
+.usage-filters-press:is(button):not(:disabled):active,
+.usage-filters-press :deep(button:not(:disabled):active) {
+  transform: scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .usage-adv-enter-active {
+    transition: opacity 120ms linear;
+  }
+  .usage-adv-enter-from {
+    transform: none;
+  }
+  .usage-filters-press:is(button):not(:disabled):active,
+  .usage-filters-press :deep(button:not(:disabled):active) {
+    transform: none;
+  }
+}
+</style>

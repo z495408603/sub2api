@@ -10,7 +10,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// RegisterAdminRoutes 注册管理员路由
+// RegisterAdminRoutes 注册管理员路由。
+//
+// adminAuthProbes 为可选的 401/403 探测监视器（variadic 保持既有测试/调用方
+// 签名不变）：传入时挂到 adminAuth 之前做轻量计数，不传时行为与之前完全一致。
 func RegisterAdminRoutes(
 	v1 *gin.RouterGroup,
 	h *handler.Handlers,
@@ -19,11 +22,21 @@ func RegisterAdminRoutes(
 	stepUpAuth middleware.StepUpAuthMiddleware,
 	settingService *service.SettingService,
 	panelRateLimiter *middleware.PanelRateLimiter,
+	adminAuthProbes ...*service.AdminAuthProbeMonitor,
 ) {
 	// 插件 UI 使用短时能力 URL，仅提供经过安装校验的静态资源。
 	v1.GET("/plugin-ui/:token/*path", h.Admin.Plugin.ServeUIAsset)
 
 	admin := v1.Group("/admin")
+	var adminAuthProbe *service.AdminAuthProbeMonitor
+	if len(adminAuthProbes) > 0 {
+		adminAuthProbe = adminAuthProbes[0]
+	}
+	// 401/403 探测计数必须挂在 adminAuth 之前：先 c.Next() 才能拿到 Abort 后的状态码。
+	// 它只做 Redis 计数，阈值命中后复用 ops_alert 写事件，不改变鉴权结果。
+	if adminAuthProbe != nil {
+		admin.Use(middleware.AdminAuthProbeMonitor(adminAuthProbe))
+	}
 	admin.Use(gin.HandlerFunc(adminAuth))
 	// 面板全局按用户限流（默认管理员豁免，可在系统设置中关闭豁免）
 	admin.Use(panelRateLimiter.Global())
@@ -31,6 +44,10 @@ func RegisterAdminRoutes(
 	// 审计中间件挂在认证之后：所有管理面变更类操作 + 敏感读取入审计日志
 	admin.Use(gin.HandlerFunc(auditLog))
 	admin.Use(middleware.AdminComplianceGuard(settingService))
+	// 集中注册表驱动的 step-up 门控：敏感资源（含 GET）统一要求真人 2FA。
+	// 机器凭据已在 adminAuth 里默认拒绝，这里只约束真人会话；未归类路由
+	// fail-closed 同样要求 step-up。禁止在路由文件里散落分类常量。
+	admin.Use(adminStepUpRouteGuard(stepUpAuth))
 	if h.ModelPlaza != nil {
 		admin.GET("/model-plaza", h.ModelPlaza.AdminGet)
 	}
@@ -61,6 +78,12 @@ func RegisterAdminRoutes(
 		capture := admin.Group("/request-captures")
 		capture.GET("/config", h.Admin.RequestCapture.GetConfig)
 		capture.PUT("/config", h.Admin.RequestCapture.UpdateConfig)
+		capture.PUT("/small/config", h.Admin.RequestCapture.SmallUpdateConfig)
+		small := capture.Group("/small", h.Admin.RequestCapture.SmallGate)
+		small.GET("/stats", h.Admin.RequestCapture.SmallStats)
+		small.GET("", h.Admin.RequestCapture.SmallList)
+		small.GET("/:record", h.Admin.RequestCapture.SmallDetail)
+		small.DELETE("", h.Admin.RequestCapture.SmallClear)
 		capture.Use(h.Admin.RequestCapture.Gate)
 		capture.GET("/sensitive-access", h.Admin.RequestCapture.AuthorizeSensitiveRead)
 		capture.GET("", h.Admin.RequestCapture.List)
@@ -93,27 +116,33 @@ func RegisterAdminRoutes(
 	if h.Admin.UpstreamChannel != nil {
 		channel := admin.Group("/upstream-monitor")
 		channel.GET("/channels", h.Admin.UpstreamChannel.List)
-		channel.POST("/channels", h.Admin.UpstreamChannel.Create)
+		// 渠道凭证/中转站点配置：创建与改写等于写入或替换上游访问凭据，
+		// 与"账号导出/API Key 明文回读"同级，要求 step-up 2FA（机器凭据一律 403）。
+		channel.POST("/channels", gin.HandlerFunc(stepUpAuth), h.Admin.UpstreamChannel.Create)
 		channel.GET("/channels/:id", h.Admin.UpstreamChannel.Get)
-		channel.PUT("/channels/:id", h.Admin.UpstreamChannel.Update)
-		channel.DELETE("/channels/:id", h.Admin.UpstreamChannel.Delete)
+		channel.PUT("/channels/:id", gin.HandlerFunc(stepUpAuth), h.Admin.UpstreamChannel.Update)
+		channel.DELETE("/channels/:id", gin.HandlerFunc(stepUpAuth), h.Admin.UpstreamChannel.Delete)
 		channel.POST("/channels/:id/login", h.Admin.UpstreamChannel.Login)
 		channel.GET("/channels/:id/balance", h.Admin.UpstreamChannel.Balance)
 		channel.GET("/announcements", h.Admin.UpstreamChannel.Announcements)
 		channel.POST("/channels/:id/announcements/sync", h.Admin.UpstreamChannel.SyncAnnouncements)
 		channel.GET("/channels/:id/api-keys", h.Admin.UpstreamChannel.APIKeys)
 		channel.GET("/channels/:id/api-key-groups", h.Admin.UpstreamChannel.APIKeyGroups)
-		channel.POST("/channels/:id/api-keys", h.Admin.UpstreamChannel.CreateAPIKey)
-		channel.PUT("/channels/:id/api-keys/:key_id", h.Admin.UpstreamChannel.UpdateAPIKey)
-		channel.DELETE("/channels/:id/api-keys/:key_id", h.Admin.UpstreamChannel.DeleteAPIKey)
+		// 上游子密钥的创建/修改/删除可直接产出可用的上游调用凭据：要求 step-up 2FA。
+		channel.POST("/channels/:id/api-keys", gin.HandlerFunc(stepUpAuth), h.Admin.UpstreamChannel.CreateAPIKey)
+		channel.PUT("/channels/:id/api-keys/:key_id", gin.HandlerFunc(stepUpAuth), h.Admin.UpstreamChannel.UpdateAPIKey)
+		channel.DELETE("/channels/:id/api-keys/:key_id", gin.HandlerFunc(stepUpAuth), h.Admin.UpstreamChannel.DeleteAPIKey)
 		channel.POST("/channels/:id/api-keys/:key_id/reveal", gin.HandlerFunc(stepUpAuth), h.Admin.UpstreamChannel.RevealAPIKey)
 		channel.GET("/channels/:id/recharge", h.Admin.UpstreamChannel.RechargeInfo)
-		channel.POST("/channels/:id/recharge", h.Admin.UpstreamChannel.CreateRecharge)
-		channel.POST("/channels/:id/redeem", h.Admin.UpstreamChannel.Redeem)
+		// 上游账户充值/兑换码/订阅采购会直接消耗或新增上游额度（资金操作）：要求 step-up 2FA。
+		channel.POST("/channels/:id/recharge", gin.HandlerFunc(stepUpAuth), h.Admin.UpstreamChannel.CreateRecharge)
+		channel.POST("/channels/:id/redeem", gin.HandlerFunc(stepUpAuth), h.Admin.UpstreamChannel.Redeem)
 		channel.GET("/channels/:id/subscriptions", h.Admin.UpstreamChannel.SubscriptionInfo)
 		channel.GET("/channels/:id/subscriptions/usage", h.Admin.UpstreamChannel.SubscriptionUsage)
-		channel.POST("/channels/:id/subscriptions", h.Admin.UpstreamChannel.CreateSubscription)
+		channel.POST("/channels/:id/subscriptions", gin.HandlerFunc(stepUpAuth), h.Admin.UpstreamChannel.CreateSubscription)
 	}
+	// 受限密钥的账户操作走独立资源校验，普通管理员保持原处理器。
+	admin.Use(h.Admin.Account.ScopedAdminKeyAccounts)
 	{
 		// 部署与运营合规确认
 		registerAdminComplianceRoutes(admin, h)
@@ -122,10 +151,10 @@ func RegisterAdminRoutes(
 		registerDashboardRoutes(admin, h)
 
 		// 用户管理
-		registerUserManagementRoutes(admin, h)
+		registerUserManagementRoutes(admin, h, stepUpAuth, panelRateLimiter)
 
 		// 分组管理
-		registerGroupRoutes(admin, h)
+		registerGroupRoutes(admin, h, stepUpAuth)
 
 		// 账号管理
 		registerAccountRoutes(admin, h, stepUpAuth)
@@ -152,13 +181,13 @@ func RegisterAdminRoutes(
 		registerProxyRoutes(admin, h, stepUpAuth)
 
 		// 卡密管理
-		registerRedeemCodeRoutes(admin, h)
+		registerRedeemCodeRoutes(admin, h, stepUpAuth)
 
 		// 优惠码管理
-		registerPromoCodeRoutes(admin, h)
+		registerPromoCodeRoutes(admin, h, stepUpAuth)
 
 		// 系统设置
-		registerSettingsRoutes(admin, h)
+		registerSettingsRoutes(admin, h, stepUpAuth)
 
 		// 数据管理
 		registerDataManagementRoutes(admin, h, stepUpAuth)
@@ -170,10 +199,10 @@ func RegisterAdminRoutes(
 		registerOpsRoutes(admin, h)
 
 		// 系统管理
-		registerSystemRoutes(admin, h)
+		registerSystemRoutes(admin, h, stepUpAuth)
 
 		// 订阅管理
-		registerSubscriptionRoutes(admin, h)
+		registerSubscriptionRoutes(admin, h, stepUpAuth)
 
 		// 使用记录管理
 		registerUsageRoutes(admin, h)
@@ -207,13 +236,16 @@ func RegisterAdminRoutes(
 		registerChannelMonitorV2Routes(admin, h, settingService)
 
 		// 风控中心
-		registerContentModerationRoutes(admin, h)
+		registerContentModerationRoutes(admin, h, stepUpAuth)
 
 		// 独立提示词输入审计
 		registerPromptAuditRoutes(admin, h)
 
 		// 邀请返利（专属用户管理）
 		registerAffiliateRoutes(admin, h)
+
+		// 分站管理（Super-Admin）
+		registerAdminSubsiteRoutes(admin, h)
 
 		// 链上直充（内置渠道：配置 / 地址 / 归集）
 		RegisterCryptoAdminRoutes(admin, h.Crypto)
@@ -251,7 +283,7 @@ func registerAuditLogRoutes(admin *gin.RouterGroup, h *handler.Handlers, _ middl
 		// 倍率配置变更的真实修改时间（来自审计日志，不要用 usage_logs 推断）
 		auditLogs.GET("/group-rate-changes", h.Admin.AuditLog.GroupRateChanges)
 		auditLogs.GET("/:id", h.Admin.AuditLog.Get)
-		// 清空需现场 TOTP 校验（在 handler 内强制），不复用 step-up sudo 窗口
+		// 后台已禁止清理审计日志：固定 403，只能由 DBA 在数据库层清理
 		auditLogs.POST("/clear", h.Admin.AuditLog.Clear)
 	}
 }
@@ -264,12 +296,14 @@ func registerAdminComplianceRoutes(admin *gin.RouterGroup, h *handler.Handlers) 
 	}
 }
 
-func registerContentModerationRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerContentModerationRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	risk := admin.Group("/risk-control")
 	{
 		risk.GET("/config", h.Admin.ContentModeration.GetConfig)
 		risk.PUT("/config", h.Admin.ContentModeration.UpdateConfig)
-		risk.POST("/api-keys/test", h.Admin.ContentModeration.TestAPIKeys)
+		// 测试入口会用服务端身份向任意 base_url 发请求：本身就是一个出站探测
+		// 原语，和改配置同级，必须 step-up（机器凭据一律 403）。
+		risk.POST("/api-keys/test", gin.HandlerFunc(stepUpAuth), h.Admin.ContentModeration.TestAPIKeys)
 		risk.GET("/status", h.Admin.ContentModeration.GetStatus)
 		risk.GET("/logs", h.Admin.ContentModeration.ListLogs)
 		risk.POST("/users/:user_id/unban", h.Admin.ContentModeration.UnbanUser)
@@ -396,27 +430,49 @@ func registerDashboardRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerUserManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerUserManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware, panelRateLimiter *middleware.PanelRateLimiter) {
 	users := admin.Group("/users")
 	{
 		users.GET("", h.Admin.User.List)
 		users.GET("/:id", h.Admin.User.GetByID)
 		users.GET("/:id/load", h.Admin.User.GetLoad)
-		users.POST("/:id/auth-identities", h.Admin.User.BindAuthIdentity)
+		// 绑定第三方登录身份等于给目标账号增加一条登录路径（对管理员账号是持久化后门），
+		// 与改密码/改角色同级：要求 step-up 2FA，机器凭据一律拒绝。
+		users.POST("/:id/auth-identities", gin.HandlerFunc(stepUpAuth), h.Admin.User.BindAuthIdentity)
+		// 建号可携带初始余额与授权分组：由集中注册表 adminroutepolicy 的
+		// step_up_required 规则统一门控（fail-closed），handler 内再按请求体
+		// 是否含非零余额/授权分组做一层条件校验。不要在路由文件里另加分类常量。
 		users.POST("", h.Admin.User.Create)
 		users.PUT("/:id", h.Admin.User.Update)
-		users.DELETE("/:id", h.Admin.User.Delete)
-		users.POST("/:id/balance", h.Admin.User.UpdateBalance)
-		users.GET("/:id/api-keys", h.Admin.User.GetUserAPIKeys)
+		// 删除用户属不可逆敏感操作：要求 step-up 二次验证（机器凭据返回 403）。
+		users.DELETE("/:id", gin.HandlerFunc(stepUpAuth), h.Admin.User.Delete)
+		// 增减余额属资金操作：要求 step-up 二次验证（机器凭据返回 403）。
+		users.POST("/:id/balance", gin.HandlerFunc(stepUpAuth), h.Admin.User.UpdateBalance)
+		// 查看用户 API Key 列表会暴露 key 前缀/掩码与绑定关系：要求 step-up 二次验证
+		// （机器凭据返回 403），且不属于日常维护，每次打开都重新过门控。
+		users.GET("/:id/api-keys", gin.HandlerFunc(stepUpAuth), h.Admin.User.GetUserAPIKeys)
 		users.GET("/:id/usage", h.Admin.User.GetUserUsage)
 		users.GET("/:id/balance-history", h.Admin.User.GetBalanceHistory)
-		users.POST("/:id/replace-group", h.Admin.User.ReplaceGroup)
+		// 改用户所属分组等于改其可用分组权限（含专属/受限分组）：要求 step-up。
+		users.POST("/:id/replace-group", gin.HandlerFunc(stepUpAuth), h.Admin.User.ReplaceGroup)
 		users.GET("/:id/rpm-status", h.Admin.User.GetUserRPMStatus)
-		users.POST("/batch-concurrency", h.Admin.User.BatchUpdateConcurrency)
-		users.POST("/batch-limits", h.Admin.User.BatchUpdateLimits)
+		// 批量改并发/额度、批量停用账号属批量权限变更：漏挂会让一条机器凭据
+		// 一次影响成批用户，与单个用户编辑同级要求 step-up 2FA。
+		users.POST("/batch-concurrency", gin.HandlerFunc(stepUpAuth), h.Admin.User.BatchUpdateConcurrency)
+		users.POST("/batch-limits", gin.HandlerFunc(stepUpAuth), h.Admin.User.BatchUpdateLimits)
+		users.POST("/batch-disable", gin.HandlerFunc(stepUpAuth), h.Admin.User.BatchDisable)
+		users.POST("/blacklist-matches", h.Admin.User.FindBlacklistedEmailUsers)
 		users.GET("/:id/platform-quotas", h.Admin.User.GetUserPlatformQuotas)
-		users.PUT("/:id/platform-quotas", h.Admin.User.UpdateUserPlatformQuotas)
-		users.POST("/:id/platform-quotas/reset", h.Admin.User.ResetUserPlatformQuotaWindow)
+		// 平台配额直接决定用户可用额度：改配额/重置配额窗口要求 step-up。
+		users.PUT("/:id/platform-quotas", gin.HandlerFunc(stepUpAuth), h.Admin.User.UpdateUserPlatformQuotas)
+		users.POST("/:id/platform-quotas/reset", gin.HandlerFunc(stepUpAuth), h.Admin.User.ResetUserPlatformQuotaWindow)
+		// 破玻璃重置 2FA：清空目标用户的 TOTP 并撤销其全部会话与因子的 step-up 授权，
+		// 是「能降低他人账号安全强度」的高风险动作。必须真人 step-up（机器凭据
+		// 一律 403），原因必填并写审计，同时邮件通知目标用户。Passkey 保留。
+		// 处理器内另外拒绝「重置自己」并要求 60 秒内刚完成的新鲜验证（不吃共享的 5 分钟
+		// 窗口）。限流挂在 step-up 之后、处理器之前：每个管理员每分钟 3 次、每小时 20 次
+		// （被自重置/新鲜度检查拒绝的请求也计数，那也是一次对这个高危接口的尝试）。
+		users.POST("/:id/reset-2fa", gin.HandlerFunc(stepUpAuth), panelRateLimiter.Admin2FAReset(), h.Admin.User.ResetUser2FA)
 
 		// User attribute values
 		users.GET("/:id/attributes", h.Admin.UserAttribute.GetUserAttributes)
@@ -424,8 +480,9 @@ func registerUserManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	groups := admin.Group("/groups")
+	groups.Use(h.Admin.Group.ScopedAdminKeyGroupModels)
 	{
 		groups.GET("", h.Admin.Group.List)
 		groups.GET("/all", h.Admin.Group.GetAll)
@@ -446,11 +503,13 @@ func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		groups.DELETE("/:id", h.Admin.Group.Delete)
 		groups.GET("/:id/stats", h.Admin.Group.GetStats)
 		groups.GET("/:id/rate-multipliers", h.Admin.Group.GetGroupRateMultipliers)
-		groups.PUT("/:id/rate-multipliers", h.Admin.Group.BatchSetGroupRateMultipliers)
-		groups.DELETE("/:id/rate-multipliers", h.Admin.Group.ClearGroupRateMultipliers)
+		// 分组专属倍率 = 用户实付价格：批量改价/清空会直接改钱，要求 step-up 2FA。
+		// （分组默认倍率与各模态单价走 PUT /groups/:id，由 handler 按实际改动判定。）
+		groups.PUT("/:id/rate-multipliers", gin.HandlerFunc(stepUpAuth), h.Admin.Group.BatchSetGroupRateMultipliers)
+		groups.DELETE("/:id/rate-multipliers", gin.HandlerFunc(stepUpAuth), h.Admin.Group.ClearGroupRateMultipliers)
 		groups.PUT("/:id/rpm-overrides", h.Admin.Group.BatchSetGroupRPMOverrides)
 		groups.DELETE("/:id/rpm-overrides", h.Admin.Group.ClearGroupRPMOverrides)
-		groups.GET("/:id/api-keys", h.Admin.Group.GetGroupAPIKeys)
+		groups.GET("/:id/api-keys", gin.HandlerFunc(stepUpAuth), h.Admin.Group.GetGroupAPIKeys)
 	}
 }
 
@@ -499,6 +558,15 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.PUT("/:id/grok-media-eligibility", h.Admin.Account.UpdateGrokMediaEligibility)
 		accounts.PUT("/:id/upstream-billing-probe", h.Admin.Account.SetUpstreamBillingProbeEnabled)
 		accounts.POST("/:id/upstream-billing-probe", h.Admin.Account.ProbeUpstreamBilling)
+
+		// 上游失败现场：SUB2API_DEBUG_DUMP_DIR 打开时落盘的 txt，可直接下载。
+		// dump 内含客户端请求体与上游响应体（用户提示词、工具结果），与
+		// request-capture 的正文读取同级：列目录保留元数据，读取正文要求 step-up 2FA。
+		debugDumps := admin.Group("/debug-dumps")
+		{
+			debugDumps.GET("", h.Admin.DebugDump.List)
+			debugDumps.GET("/:name", gin.HandlerFunc(stepUpAuth), h.Admin.DebugDump.Download)
+		}
 		accounts.GET("/:id/ollama-cloud-usage", h.Admin.Account.GetOllamaCloudUsage)
 		accounts.PUT("/:id/ollama-cloud-usage/session", h.Admin.Account.SaveOllamaCloudUsageSession)
 		accounts.DELETE("/:id/ollama-cloud-usage/session", h.Admin.Account.DeleteOllamaCloudUsageSession)
@@ -651,39 +719,57 @@ func registerProxyRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth
 	}
 }
 
-func registerRedeemCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+// registerRedeemCodeRoutes 注册卡密（兑换码）管理路由。
+//
+// 卡密本身就是可兑现的价值载体：生成、批量改值、作废、删除都会新增/改变可兑价值，
+// 批量导出还会一次性带走最多 1 万条仍可使用的卡密。这些写操作与"改余额"同口径，
+// 要求 step-up 2FA（机器凭据一律 403）。
+//
+// 只读的列表 / 详情 / 统计现在只返回掩码（明文只在生成回执里出现一次），但仍不允许
+// 机器凭据访问：旧版全权 x-api-key 可以逐页把全量卡密元数据读走，等于绕过导出接口的
+// step-up（#489 审计 B-2）。人只会话可直接读，不需要再输 TOTP。
+func registerRedeemCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	codes := admin.Group("/redeem-codes")
 	{
-		codes.GET("", h.Admin.Redeem.List)
-		codes.GET("/stats", h.Admin.Redeem.GetStats)
-		codes.GET("/export", h.Admin.Redeem.Export)
-		codes.GET("/:id", h.Admin.Redeem.GetByID)
-		codes.POST("/create-and-redeem", h.Admin.Redeem.CreateAndRedeem)
-		codes.POST("/generate", h.Admin.Redeem.Generate)
-		codes.DELETE("/:id", h.Admin.Redeem.Delete)
-		codes.POST("/batch-delete", h.Admin.Redeem.BatchDelete)
-		codes.POST("/batch-update", h.Admin.Redeem.BatchUpdate)
-		codes.POST("/:id/expire", h.Admin.Redeem.Expire)
+		codes.GET("", middleware.ForbidMachineCredentials(), h.Admin.Redeem.List)
+		codes.GET("/stats", middleware.ForbidMachineCredentials(), h.Admin.Redeem.GetStats)
+		// 导出会落地卡片元数据 CSV：要求 step-up 2FA
+		codes.GET("/export", gin.HandlerFunc(stepUpAuth), h.Admin.Redeem.Export)
+		codes.GET("/:id", middleware.ForbidMachineCredentials(), h.Admin.Redeem.GetByID)
+		// 固定卡密 + 直接发放给目标用户（一步产出可兑价值）：要求 step-up 2FA
+		codes.POST("/create-and-redeem", gin.HandlerFunc(stepUpAuth), h.Admin.Redeem.CreateAndRedeem)
+		// 生成卡密即产出可兑价值（且响应里带一次性明文）：要求 step-up 2FA
+		codes.POST("/generate", gin.HandlerFunc(stepUpAuth), h.Admin.Redeem.Generate)
+		codes.DELETE("/:id", gin.HandlerFunc(stepUpAuth), h.Admin.Redeem.Delete)
+		codes.POST("/batch-delete", gin.HandlerFunc(stepUpAuth), h.Admin.Redeem.BatchDelete)
+		// 批量改值/改状态/改过期时间会直接改变可兑价值：要求 step-up 2FA
+		codes.POST("/batch-update", gin.HandlerFunc(stepUpAuth), h.Admin.Redeem.BatchUpdate)
+		codes.POST("/:id/expire", gin.HandlerFunc(stepUpAuth), h.Admin.Redeem.Expire)
 	}
 }
 
-func registerPromoCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+// registerPromoCodeRoutes 注册优惠码管理路由。
+// 优惠码携带赠送余额（bonus_amount），创建/改值/删除都直接改变资金权益，要求 step-up 2FA；
+// 列表与使用记录是只读查询，不额外打断。
+func registerPromoCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	promoCodes := admin.Group("/promo-codes")
 	{
 		promoCodes.GET("", h.Admin.Promo.List)
 		promoCodes.GET("/:id", h.Admin.Promo.GetByID)
-		promoCodes.POST("", h.Admin.Promo.Create)
-		promoCodes.PUT("/:id", h.Admin.Promo.Update)
-		promoCodes.DELETE("/:id", h.Admin.Promo.Delete)
+		promoCodes.POST("", gin.HandlerFunc(stepUpAuth), h.Admin.Promo.Create)
+		promoCodes.PUT("/:id", gin.HandlerFunc(stepUpAuth), h.Admin.Promo.Update)
+		promoCodes.DELETE("/:id", gin.HandlerFunc(stepUpAuth), h.Admin.Promo.Delete)
 		promoCodes.GET("/:id/usages", h.Admin.Promo.GetUsages)
 	}
 }
 
-func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	adminSettings := admin.Group("/settings")
+	registerScopedAdminKeyRoutes(adminSettings, h, stepUpAuth)
 	{
 		adminSettings.GET("", h.Admin.Setting.GetSettings)
-		adminSettings.PUT("", h.Admin.Setting.UpdateSettings)
+		// 系统设置包含支付/邮件/注册等敏感配置：整表单保存要求 step-up 二次验证。
+		adminSettings.PUT("", gin.HandlerFunc(stepUpAuth), h.Admin.Setting.UpdateSettings)
 		adminSettings.POST("/test-smtp", h.Admin.Setting.TestSMTPConnection)
 		adminSettings.POST("/send-test-email", h.Admin.Setting.SendTestEmail)
 		adminSettings.GET("/email-templates", h.Admin.Setting.ListEmailTemplates)
@@ -693,8 +779,9 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		adminSettings.POST("/email-templates/:event/:locale/restore-official", h.Admin.Setting.RestoreOfficialEmailTemplate)
 		// Admin API Key 管理
 		adminSettings.GET("/admin-api-key", h.Admin.Setting.GetAdminAPIKey)
+		// 旧版全权密钥已退役：路由保留用于返回迁移提示，不再生成新密钥。
 		adminSettings.POST("/admin-api-key/regenerate", h.Admin.Setting.RegenerateAdminAPIKey)
-		adminSettings.DELETE("/admin-api-key", h.Admin.Setting.DeleteAdminAPIKey)
+		adminSettings.DELETE("/admin-api-key", gin.HandlerFunc(stepUpAuth), h.Admin.Setting.DeleteAdminAPIKey)
 		// 529过载冷却配置
 		adminSettings.GET("/overload-cooldown", h.Admin.Setting.GetOverloadCooldownSettings)
 		adminSettings.PUT("/overload-cooldown", h.Admin.Setting.UpdateOverloadCooldownSettings)
@@ -704,11 +791,20 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		// OpenAI OAuth image-tool unavailable cooldown configuration
 		adminSettings.GET("/openai-images-oauth-unavailable-cooldown", h.Admin.Setting.GetOpenAIImagesOAuthUnavailableCooldownSettings)
 		adminSettings.PUT("/openai-images-oauth-unavailable-cooldown", h.Admin.Setting.UpdateOpenAIImagesOAuthUnavailableCooldownSettings)
+		// 注册邮箱精确黑名单
+		adminSettings.GET("/registration-email-blacklist", h.Admin.Setting.GetRegistrationEmailBlacklist)
+		adminSettings.PUT("/registration-email-blacklist", h.Admin.Setting.UpdateRegistrationEmailBlacklist)
 		// 面板 API 限流配置
 		adminSettings.GET("/panel-rate-limit", h.Admin.Setting.GetPanelRateLimitSettings)
 		adminSettings.PUT("/panel-rate-limit", h.Admin.Setting.UpdatePanelRateLimitSettings)
+		// 管理端 401/403 探测告警配置（阈值/窗口/开关）
+		adminSettings.GET("/admin-auth-probe", h.Admin.Setting.GetAdminAuthProbeSettings)
+		adminSettings.PUT("/admin-auth-probe", h.Admin.Setting.UpdateAdminAuthProbeSettings)
 		adminSettings.GET("/gateway-ip-notice", h.Admin.Setting.GetGatewayIPNotice)
 		adminSettings.PUT("/gateway-ip-notice", h.Admin.Setting.UpdateGatewayIPNotice)
+		// 密钥轮换门禁的风险确认跳过（开关 + 有效期），用户侧充值/兑换页的次级按钮依赖它。
+		adminSettings.GET("/key-rotation-risk-ack", h.Admin.Setting.GetKeyRotationRiskAckSettings)
+		adminSettings.PUT("/key-rotation-risk-ack", h.Admin.Setting.UpdateKeyRotationRiskAckSettings)
 		// 站点主题（主色/中性色/圆角/字体/默认明暗）
 		adminSettings.GET("/theme", h.Admin.Setting.GetSiteTheme)
 		adminSettings.PUT("/theme", h.Admin.Setting.UpdateSiteTheme)
@@ -760,13 +856,16 @@ func registerBackupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAut
 		backup.GET("/s3-config", h.Admin.Backup.GetS3Config)
 		// 修改 S3 目标可将数据库备份外泄——要求 step-up 2FA
 		backup.PUT("/s3-config", gin.HandlerFunc(stepUpAuth), h.Admin.Backup.UpdateS3Config)
-		backup.POST("/s3-config/test", h.Admin.Backup.TestS3Connection)
+		// 测试连接会以服务端身份向管理员填写的 endpoint 发请求（S3 探测原语），
+		// 与改配置同级：要求 step-up 2FA。
+		backup.POST("/s3-config/test", gin.HandlerFunc(stepUpAuth), h.Admin.Backup.TestS3Connection)
 
 		// 异步生图对象存储配置（与备份共用 S3 客户端，可直接复用备份凭证）
 		backup.GET("/image-storage", h.Admin.Backup.GetImageStorageConfig)
 		// 同 S3 配置：改写对象存储目标可将生成内容导向外部账号——要求 step-up 2FA
 		backup.PUT("/image-storage", gin.HandlerFunc(stepUpAuth), h.Admin.Backup.UpdateImageStorageConfig)
-		backup.POST("/image-storage/test", h.Admin.Backup.TestImageStorageConnection)
+		// 同上：图床"测试连接"也是任意出站目标探测入口。
+		backup.POST("/image-storage/test", gin.HandlerFunc(stepUpAuth), h.Admin.Backup.TestImageStorageConnection)
 
 		// 定时备份配置
 		backup.GET("/schedule", h.Admin.Backup.GetSchedule)
@@ -785,31 +884,36 @@ func registerBackupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAut
 	}
 }
 
-func registerSystemRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerSystemRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	system := admin.Group("/system")
 	{
 		system.GET("/version", h.Admin.System.GetVersion)
 		system.GET("/check-updates", h.Admin.System.CheckUpdates)
 		system.GET("/rollback-versions", h.Admin.System.GetRollbackVersions)
-		system.POST("/update", h.Admin.System.PerformUpdate)
-		system.POST("/rollback", h.Admin.System.Rollback)
-		system.POST("/restart", h.Admin.System.RestartService)
+		// 部署/回滚/重启是主机生命周期动作（会中断全部在途请求并更换二进制）：
+		// 此前没有任何 2FA 门控，属真实缺口；要求 step-up，机器凭据一律 403。
+		system.POST("/update", gin.HandlerFunc(stepUpAuth), h.Admin.System.PerformUpdate)
+		system.POST("/rollback", gin.HandlerFunc(stepUpAuth), h.Admin.System.Rollback)
+		system.POST("/restart", gin.HandlerFunc(stepUpAuth), h.Admin.System.RestartService)
 	}
 }
 
-func registerSubscriptionRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+// registerSubscriptionRoutes 注册订阅管理路由。
+// 分配/批量分配/延期/重置额度/撤销/恢复都直接改变用户的可用订阅权益（等同资金操作），
+// 要求 step-up 2FA；订阅列表与进度查询是只读，不额外打断。
+func registerSubscriptionRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	subscriptions := admin.Group("/subscriptions")
 	{
 		subscriptions.GET("", h.Admin.Subscription.List)
 		subscriptions.GET("/:id", h.Admin.Subscription.GetByID)
 		subscriptions.GET("/:id/progress", h.Admin.Subscription.GetProgress)
-		subscriptions.POST("/assign", h.Admin.Subscription.Assign)
-		subscriptions.POST("/bulk-assign", h.Admin.Subscription.BulkAssign)
-		subscriptions.POST("/:id/extend", h.Admin.Subscription.Extend)
-		subscriptions.POST("/:id/reset-quota", h.Admin.Subscription.ResetQuota)
-		subscriptions.POST("/:id/revoke", h.Admin.Subscription.Revoke)
-		subscriptions.POST("/:id/restore", h.Admin.Subscription.Restore)
-		subscriptions.DELETE("/:id", h.Admin.Subscription.Revoke)
+		subscriptions.POST("/assign", gin.HandlerFunc(stepUpAuth), h.Admin.Subscription.Assign)
+		subscriptions.POST("/bulk-assign", gin.HandlerFunc(stepUpAuth), h.Admin.Subscription.BulkAssign)
+		subscriptions.POST("/:id/extend", gin.HandlerFunc(stepUpAuth), h.Admin.Subscription.Extend)
+		subscriptions.POST("/:id/reset-quota", gin.HandlerFunc(stepUpAuth), h.Admin.Subscription.ResetQuota)
+		subscriptions.POST("/:id/revoke", gin.HandlerFunc(stepUpAuth), h.Admin.Subscription.Revoke)
+		subscriptions.POST("/:id/restore", gin.HandlerFunc(stepUpAuth), h.Admin.Subscription.Restore)
+		subscriptions.DELETE("/:id", gin.HandlerFunc(stepUpAuth), h.Admin.Subscription.Revoke)
 	}
 
 	// 分组下的订阅列表
@@ -833,6 +937,7 @@ func registerUsageRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		usage.GET("/search-users", h.Admin.Usage.SearchUsers)
 		usage.GET("/search-api-keys", h.Admin.Usage.SearchAPIKeys)
 		usage.GET("/cleanup-tasks", h.Admin.Usage.ListCleanupTasks)
+		usage.POST("/cleanup-tasks/preview", h.Admin.Usage.PreviewCleanupTask)
 		usage.POST("/cleanup-tasks", h.Admin.Usage.CreateCleanupTask)
 		usage.POST("/cleanup-tasks/:id/cancel", h.Admin.Usage.CancelCleanupTask)
 	}
@@ -973,6 +1078,35 @@ func registerAffiliateRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 			users.POST("/:user_id/codes", h.Admin.Affiliate.CreateUserAffiliateCode)
 			users.DELETE("/:user_id/codes", h.Admin.Affiliate.DeleteUserAffiliateCode)
 		}
+	}
+}
+
+// registerAdminSubsiteRoutes 注册超管分站管理路由（/api/v1/admin/subsites*）。
+// 写操作统一由 adminStepUpRouteGuard（adminroutepolicy mutating:subsites）执行 Step-Up 2FA 门控。
+func registerAdminSubsiteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	if h == nil || h.Admin == nil || h.Admin.Subsite == nil {
+		return
+	}
+	subsites := admin.Group("/subsites")
+	{
+		subsites.GET("", h.Admin.Subsite.List)
+		subsites.POST("", h.Admin.Subsite.Create)
+		subsites.GET("/config", h.Admin.Subsite.GetConfig)
+		subsites.PUT("/config", h.Admin.Subsite.UpdateConfig)
+		subsites.GET("/distributable-groups", h.Admin.Subsite.ListDistributableGroups)
+		subsites.PUT("/distributable-groups/batch", h.Admin.Subsite.BatchUpdateDistributableGroups)
+		subsites.PUT("/distributable-groups/:group_id", h.Admin.Subsite.UpdateDistributableGroup)
+		subsites.GET("/ledger", h.Admin.Subsite.ListLedger)
+		subsites.GET("/audit-logs", h.Admin.Subsite.ListAuditLogs)
+		subsites.GET("/:id", h.Admin.Subsite.Get)
+		subsites.POST("/:id/approve", h.Admin.Subsite.Approve)
+		subsites.POST("/:id/suspend", h.Admin.Subsite.Suspend)
+		subsites.POST("/:id/resume", h.Admin.Subsite.Resume)
+		subsites.POST("/:id/close", h.Admin.Subsite.Close)
+		subsites.PUT("/:id/policy", h.Admin.Subsite.UpdatePolicy)
+		subsites.POST("/:id/domains/:domain_id/activate", h.Admin.Subsite.ActivateDomain)
+		subsites.POST("/:id/domains/:domain_id/disable", h.Admin.Subsite.DisableDomain)
+		subsites.DELETE("/:id/domains/:domain_id", h.Admin.Subsite.DeleteDomain)
 	}
 }
 

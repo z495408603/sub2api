@@ -43,23 +43,45 @@ func estimateIncompleteStreamOutputTokens(acc *apicompat.BufferedResponseAccumul
 	return total
 }
 
-// fillIncompleteStreamUsage applies the estimates field by field and returns what
-// it filled in (0 when untouched). Output is filled only when the upstream reported
-// no output tokens at all. Input is filled from the request only when the upstream
+// fillIncompleteStreamUsage applies the estimates field by field for a stream that
+// ended without authoritative final usage and returns what it filled in (0 when
+// untouched). Output is raised to the observed estimate when the incomplete stream
+// delivered more output than any provisional count reported so far (larger reported
+// counts are preserved). Input is filled from the request only when the upstream
 // reported no input side at all; InputTokens stays the total (as OpenAI reports it)
 // and CacheReadInputTokens carries the cache-priced share of it.
 func fillIncompleteStreamUsage(usage *OpenAIUsage, outputEstimate int, requestBody []byte) (filledOutput, filledInput int) {
+	return fillIncompleteStreamUsageWithFinal(usage, outputEstimate, requestBody, false)
+}
+
+// fillIncompleteStreamUsageWithFinal behaves like fillIncompleteStreamUsage except
+// that when hasFinalOutput is true, a positive reported OutputTokens figure is
+// treated as authoritative final usage and preserved verbatim.
+func fillIncompleteStreamUsageWithFinal(usage *OpenAIUsage, outputEstimate int, requestBody []byte, hasFinalOutput bool) (filledOutput, filledInput int) {
+	return fillIncompleteStreamUsageWithEstimate(usage, outputEstimate, requestBody, 0, false, hasFinalOutput)
+}
+
+func fillIncompleteStreamUsageWithEstimate(usage *OpenAIUsage, outputEstimate int, requestBody []byte, precomputedInputTokens int, hasPrecomputed bool, hasFinalOutput bool) (filledOutput, filledInput int) {
 	if usage == nil {
 		return 0, 0
 	}
-	if outputEstimate > 0 && usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
+	if outputEstimate > 0 && usage.ImageOutputTokens == 0 &&
+		(usage.OutputTokens == 0 || (!hasFinalOutput && outputEstimate > usage.OutputTokens)) {
 		usage.OutputTokens = outputEstimate
 		filledOutput = outputEstimate
 	}
 	if usage.InputTokens == 0 && usage.CacheReadInputTokens == 0 &&
 		usage.CacheCreationInputTokens == 0 && usage.ImageInputTokens == 0 {
-		if inputTokens, err := estimateIncompleteResponsesInput(requestBody); err == nil && inputTokens > 0 {
-			split := splitIncompleteInput(inputTokens)
+		inputTokens := precomputedInputTokens
+		if !hasPrecomputed {
+			var err error
+			inputTokens, err = estimateIncompleteResponsesInput(requestBody)
+			if err != nil {
+				inputTokens = 0
+			}
+		}
+		if inputTokens > 0 {
+			split := splitOpenAIIncompleteInput(inputTokens)
 			usage.InputTokens = split.Total
 			usage.CacheReadInputTokens = split.CacheRead
 			usage.CacheReadEstimated = true
@@ -69,25 +91,34 @@ func fillIncompleteStreamUsage(usage *OpenAIUsage, outputEstimate int, requestBo
 	return filledOutput, filledInput
 }
 
-// applyIncompleteOpenAIStreamUsage fills the stream result's usage from the
-// estimates when the stream ended without a terminal frame.
+// applyIncompleteOpenAIStreamUsageWithEstimate fills the stream result's usage from
+// the estimates when the stream ended without a terminal frame.
 //
-// Input is billed once the upstream had accepted the request and the client then
-// left, or whenever output was produced. An upstream break that produced nothing
-// stays free. Replayable failover errors are skipped: those attempts are dropped by
-// preserveOpenAIStreamingResultOnError and the retry is billed on its own.
-func applyIncompleteOpenAIStreamUsage(account *Account, result *openaiStreamingResult, requestBody []byte, model string, streamErr error) {
+// Input is billed once the upstream accepted the request, even when no output was
+// produced: an abnormal end does not refund the prompt (new-api bills the merged
+// prompt at the plain input price), so treating it as free would leave the operator
+// absorbing the cost. Output is billed only for what was really produced.
+// Replayable failover errors are skipped, except the ones marked
+// StreamEndedWithoutTerminal: there the upstream accepted the request and then
+// closed the stream without a terminal frame, so it may already have billed it, and
+// the handler bills the estimate only if no retry succeeds (issue #456).
+func applyIncompleteOpenAIStreamUsageWithEstimate(account *Account, result *openaiStreamingResult, requestBody []byte, precomputedInputTokens int, hasPrecomputed bool, model string, streamErr error) {
 	if streamErr == nil || result == nil || result.usage == nil || !result.incompleteStream {
 		return
 	}
 	var failoverErr *UpstreamFailoverError
-	if errors.As(streamErr, &failoverErr) {
+	isFailover := errors.As(streamErr, &failoverErr)
+	streamEndedWithoutTerminal := isFailover && failoverErr.StreamEndedWithoutTerminal
+	if isFailover && !streamEndedWithoutTerminal {
 		return
 	}
-	if !result.clientDisconnect && result.incompleteOutputTokens <= 0 {
-		return
-	}
-	outputTokens, inputTokens := fillIncompleteStreamUsage(result.usage, result.incompleteOutputTokens, requestBody)
+	// Every other call here ended without a usage report after the upstream accepted
+	// the request. The input that was sent is billed from the request shape even when
+	// no output was produced: an abnormal upstream end does not refund the prompt
+	// (new-api bills the merged prompt at the plain input price), so treating it as
+	// free would leave the operator absorbing the cost (issue #456). Output is billed
+	// only for what was really produced.
+	outputTokens, inputTokens := fillIncompleteStreamUsageWithEstimate(result.usage, result.incompleteOutputTokens, requestBody, precomputedInputTokens, hasPrecomputed, result.hasFinalOutput)
 	if outputTokens == 0 && inputTokens == 0 {
 		return
 	}
@@ -101,9 +132,10 @@ func applyIncompleteOpenAIStreamUsage(account *Account, result *openaiStreamingR
 		zap.String("model", strings.TrimSpace(model)),
 		zap.String("response_id", result.responseID),
 		zap.Bool("client_disconnect", result.clientDisconnect),
+		zap.Bool("stream_ended_without_terminal", streamEndedWithoutTerminal),
 		zap.Int("estimated_output_tokens", outputTokens),
 		zap.Int("estimated_input_tokens", inputTokens),
-		zap.Int("estimated_cache_read_tokens", incompleteCacheReadTokens(inputTokens)),
+		zap.Int("estimated_cache_read_tokens", openAIIncompleteCacheReadTokens(inputTokens)),
 		zap.Error(streamErr),
 	).Warn("openai_usage.incomplete_stream_estimated")
 }

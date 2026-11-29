@@ -122,7 +122,9 @@ func TestUpstreamKindProbeRecognisesSub2APIWithoutBillingEndpoint(t *testing.T) 
 	snapshot := runUpstreamKindProbe(t, newUpstreamBalanceProbeTestAccount(72, nil), upstream)
 
 	require.Equal(t, UpstreamKindSub2API, snapshot.UpstreamKind)
-	require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status, "there is still no rate to read")
+	// No rate endpoint, but the balance endpoint answered: the upstream does
+	// support balance queries, so the snapshot must not report "unsupported".
+	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
 	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Balance.Status)
 	// A readable balance keeps the normal interval, not the stretched one.
 	requireNormalProbeInterval(t, snapshot)
@@ -151,7 +153,10 @@ func TestUpstreamKindProbeRecognisesNewAPI(t *testing.T) {
 	snapshot := runUpstreamKindProbe(t, newUpstreamBalanceProbeTestAccount(73, nil), upstream)
 
 	require.Equal(t, UpstreamKindNewAPI, snapshot.UpstreamKind)
-	require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status, "new-api serves no rate this probe reads")
+	// /v1/sub2api/billing answers 404 on every new-api site, so Status cannot be
+	// left "unsupported" once /api/usage/token/ has been parsed: the account page
+	// gates the balance on it and used to hide a balance it had just read.
+	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
 	require.Nil(t, snapshot.SyncedRateMultiplier)
 	require.NotNil(t, snapshot.Balance)
 	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Balance.Status)
@@ -167,7 +172,7 @@ func TestUpstreamKindProbeRecognisesNewAPI(t *testing.T) {
 	require.Equal(t, "my-key", data["plan_name"])
 	require.NotContains(t, data, "expires_at", "expires_at 0 means the token never expires")
 	requireNormalProbeInterval(t, snapshot)
-	require.Equal(t, []string{upstreamKindTestBillingPath, upstreamKindTestUsagePath, upstreamNewAPIUsagePath}, upstream.requested())
+	require.Equal(t, []string{upstreamKindTestBillingPath, upstreamKindTestUsagePath, upstreamNewAPIUsagePath, upstreamNewAPIStatusPath}, upstream.requested())
 }
 
 // The account stores the model endpoint (…/v1); new-api's usage endpoint lives
@@ -319,7 +324,7 @@ func TestUpstreamKindProbeKnownNewAPIAsksOnlyItsOwnEndpoint(t *testing.T) {
 
 	require.Equal(t, UpstreamKindNewAPI, snapshot.UpstreamKind)
 	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Balance.Status)
-	require.Equal(t, []string{upstreamKindTestBillingPath, upstreamNewAPIUsagePath}, upstream.requested())
+	require.Equal(t, []string{upstreamNewAPIUsagePath, upstreamNewAPIStatusPath}, upstream.requested())
 }
 
 // A timeout says nothing about which software the upstream runs.
@@ -340,9 +345,8 @@ func TestUpstreamKindProbeKeepsKindAcrossATransientFailure(t *testing.T) {
 	snapshot := runUpstreamKindProbe(t, newUpstreamBalanceProbeTestAccount(79, extra), upstream)
 
 	require.Equal(t, UpstreamKindNewAPI, snapshot.UpstreamKind)
-	// A recognised upstream never reports a failed read any more: the last good
-	// balance stays on screen while the retry rounds continue.
-	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Balance.Status)
+	// Keep the last sample but make the latest failure visible to rules and UI.
+	require.Equal(t, UpstreamBillingProbeStatusFailed, snapshot.Balance.Status)
 	require.Equal(t, 1, snapshot.Balance.RetryCount)
 	require.Equal(t, 7.6, snapshot.Balance.Data["remaining"], "the last good balance stays readable")
 }
@@ -883,4 +887,70 @@ func TestUpstreamNewAPIHeaderEvidence(t *testing.T) {
 	require.False(t, ok)
 	_, ok = upstreamNewAPIHeaderEvidence(nil)
 	require.False(t, ok)
+}
+
+// new-api forces unlimited_quota on the default token it creates for a user. The
+// token has no cap of its own, but the account does, and that is the balance the
+// operator is looking at. Reporting "unlimited" hid the money on most relays.
+func TestParseUpstreamNewAPIUsagePrefersAccountQuotaOverUnlimitedToken(t *testing.T) {
+	body := []byte(`{"code":true,"message":"ok","data":{"object":"token_usage","name":"默认令牌","total_granted":0,"total_used":0,"total_available":0,"unlimited_quota":true,"expires_at":0,"user_quota":{"total_available":104941429.0,"total_used":52161124.0}}}`)
+
+	data, err := parseUpstreamNewAPIUsageResponse(body)
+	require.NoError(t, err)
+
+	require.Equal(t, true, data["unlimited"])
+	require.Equal(t, "unlimited", data["wallet_status"])
+	require.NotContains(t, data, "remaining")
+	require.NotContains(t, data, "quota_limit")
+	require.InDelta(t, 0.0, data["quota_used"], 1e-6)
+	require.NotContains(t, data, "wallet_balance")
+}
+
+// The account quota is unknown when the token predates allow_user_quota_query or
+// the site turned it off. new-api's legacy billing pair does not depend on that
+// switch, so it supplies the account balance instead of leaving the cell blank.
+func TestParseUpstreamNewAPILegacyAccountBalance(t *testing.T) {
+	subscription := []byte(`{"object":"billing_subscription","hard_limit_usd":300.5,"soft_limit_usd":300.5,"system_hard_limit_usd":300.5,"access_until":0}`)
+	usage := []byte(`{"object":"list","total_usage":12500}`)
+
+	data, err := parseUpstreamNewAPILegacyAccountBalance(subscription, usage)
+	require.NoError(t, err)
+
+	require.InDelta(t, 300.5, data["quota_limit"], 1e-9)
+	require.InDelta(t, 125.0, data["quota_used"], 1e-9)
+	require.InDelta(t, 175.5, data["remaining"], 1e-9)
+	require.Equal(t, "USD", data["unit"])
+
+	// Without the spend the limit is still the granted total: remaining is not
+	// invented from a figure that includes money already spent.
+	data, err = parseUpstreamNewAPILegacyAccountBalance(subscription, nil)
+	require.NoError(t, err)
+	require.InDelta(t, 300.5, data["remaining"], 1e-9)
+
+	// The 1e8 sentinel marks an unlimited token, not a 100-million-dollar
+	// account, so it is never turned into a balance.
+	_, err = parseUpstreamNewAPILegacyAccountBalance([]byte(upstreamKindTestUnlimitedBilling), usage)
+	require.Error(t, err)
+}
+
+// End to end: an unlimited token with no account quota in the usage answer keeps
+// the balance readable by asking the legacy billing endpoints.
+func TestUpstreamKindProbeReadsNewAPIAccountBalanceFromLegacyBilling(t *testing.T) {
+	unlimitedToken := `{"code":true,"message":"ok","data":{"object":"token_usage","name":"默认令牌","total_granted":0,"total_used":0,"total_available":0,"unlimited_quota":true,"expires_at":0}}`
+	upstream := &upstreamKindRouteStub{routes: map[string]upstreamKindRoute{
+		upstreamNewAPIUsagePath:        {http.StatusOK, unlimitedToken},
+		upstreamLegacySubscriptionPath: {http.StatusOK, `{"object":"billing_subscription","hard_limit_usd":300.5,"soft_limit_usd":300.5,"system_hard_limit_usd":300.5,"access_until":0}`},
+		upstreamLegacyUsagePath:        {http.StatusOK, `{"object":"list","total_usage":12500}`},
+	}}
+
+	snapshot := runUpstreamKindProbe(t, newUpstreamBalanceProbeTestAccount(78, nil), upstream)
+
+	require.Equal(t, UpstreamKindNewAPI, snapshot.UpstreamKind)
+	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
+	require.NotNil(t, snapshot.Balance)
+	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Balance.Status)
+	require.Equal(t, true, snapshot.Balance.Data["unlimited"])
+	require.Equal(t, "unlimited", snapshot.Balance.Data["wallet_status"])
+	require.NotContains(t, snapshot.Balance.Data, "remaining")
+	require.NotContains(t, upstream.requested(), upstreamLegacySubscriptionPath)
 }

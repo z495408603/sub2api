@@ -35,6 +35,13 @@ const (
 	NotificationEmailEventOpsScheduledReport          = "ops.scheduled_report"
 	NotificationEmailEventTicketReply                 = "ticket.reply"
 	NotificationEmailEventTicketAdminNotify           = "ticket.admin_notify"
+	// NotificationEmailEventAdminSecurityTwoFactorReset 是管理员「破玻璃重置
+	// 2FA」后发给目标用户的必发通知（不可退订）：用户的双因素认证被管理员
+	// 清空，必须被告知重置原因、操作时间与仍需自己做的事。
+	NotificationEmailEventAdminSecurityTwoFactorReset = "admin.security.two_factor_reset"
+	NotificationEmailEventGroupWatchPriceChanged      = "group.watch_price_changed"
+	NotificationEmailEventGroupWatchStatusBlack       = "group.watch_status_black"
+	NotificationEmailEventGroupWatchStatusGreen       = "group.watch_status_green"
 
 	notificationEmailTemplateKeyPrefix    = "notification_email_template:"
 	notificationEmailPreferenceKeyPrefix  = "notification_email_preference:"
@@ -96,8 +103,16 @@ var (
 )
 
 type NotificationEmailService struct {
-	settingRepo  SettingRepository
-	emailService *EmailService
+	settingRepo    SettingRepository
+	emailService   *EmailService
+	subsiteService *SubsiteService
+}
+
+func (s *NotificationEmailService) SetSubsiteService(subsiteService *SubsiteService) {
+	if s == nil {
+		return
+	}
+	s.subsiteService = subsiteService
 }
 
 type NotificationEmailEventInfo struct {
@@ -562,6 +577,32 @@ func (s *NotificationEmailService) runtimeVariables(ctx context.Context, event, 
 		}
 		variables["ticket_link_display"] = "none"
 	}
+	if event == NotificationEmailEventAdminSecurityTwoFactorReset {
+		// 真实邮件里绝不能出现预览样例值：调用方漏传的字段一律清成占位，
+		// 宁可邮件里写 "-"，也不能让用户看到 example.com 或假原因。
+		for _, key := range adminEmailSecurityResetPlaceholders() {
+			switch key {
+			case "site_name", "recipient_name", "recipient_email":
+				continue
+			}
+			variables[key] = "-"
+		}
+		variables["rebind_link_display"] = ""
+		variables["remaining_factors"] = ""
+		variables["passkey_retained"] = "no"
+		variables["target_is_admin"] = "no"
+	}
+	if event == NotificationEmailEventGroupWatchPriceChanged ||
+		event == NotificationEmailEventGroupWatchStatusBlack ||
+		event == NotificationEmailEventGroupWatchStatusGreen {
+		for _, key := range []string{
+			"group_name", "platform", "price_change_summary", "status_reason",
+			"cache_rate", "availability_rate", "changed_at", "channel_status_url",
+		} {
+			variables[key] = "-"
+		}
+	}
+
 	for key, value := range input.Variables {
 		variables[key] = value
 	}
@@ -593,17 +634,62 @@ func (s *NotificationEmailService) runtimeVariables(ctx context.Context, event, 
 			}
 		}
 	}
-	variables["site_name"] = s.siteName(ctx)
+	subsiteName, subsiteOrigin := s.resolveSubsiteEmailBrand(ctx, input.UserID)
+	siteName := s.siteName(ctx)
+	if subsiteName != "" {
+		siteName = subsiteName
+	}
+	variables["site_name"] = siteName
 	variables["recipient_email"] = input.RecipientEmail
 	if strings.TrimSpace(input.RecipientName) != "" {
 		variables["recipient_name"] = input.RecipientName
 	}
+	if subsiteOrigin != "" {
+		mainBaseURL := s.baseURL(ctx)
+		for _, urlKey := range []string{"recharge_url", "ticket_url", "channel_status_url", "rebind_url", "reset_url"} {
+			if rawLink := strings.TrimSpace(variables[urlKey]); rawLink != "" {
+				variables[urlKey] = rewriteURLOriginForSubsite(rawLink, mainBaseURL, subsiteOrigin)
+			}
+		}
+	}
 	if notificationEmailEventDefinitions[event].Optional {
-		if unsubscribeURL, err := s.buildUnsubscribeURL(ctx, input.RecipientEmail, event); err == nil {
+		if unsubscribeURL, err := s.buildUnsubscribeURLWithBase(ctx, input.RecipientEmail, event, subsiteOrigin); err == nil {
 			variables["unsubscribe_url"] = unsubscribeURL
 		}
 	}
 	return variables
+}
+
+func (s *NotificationEmailService) resolveSubsiteEmailBrand(ctx context.Context, userID int64) (siteName string, origin string) {
+	if s != nil && s.subsiteService != nil && userID > 0 {
+		if name, orig, ok := s.subsiteService.ResolveActiveBrandByUserID(ctx, userID); ok {
+			return name, orig
+		}
+	}
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		orig := ""
+		if strings.TrimSpace(tenant.Domain) != "" {
+			orig = "https://" + tenant.Domain
+		}
+		return strings.TrimSpace(tenant.SiteName), orig
+	}
+	return "", ""
+}
+
+func rewriteURLOriginForSubsite(rawLink, mainBaseURL, subsiteOrigin string) string {
+	subsiteOrigin = strings.TrimRight(strings.TrimSpace(subsiteOrigin), "/")
+	if subsiteOrigin == "" || rawLink == "" {
+		return rawLink
+	}
+	if strings.HasPrefix(rawLink, "/") && !strings.HasPrefix(rawLink, "//") {
+		return subsiteOrigin + rawLink
+	}
+	if mainOrigin := extractOriginFromURL(mainBaseURL); mainOrigin != "" {
+		if linkOrigin := extractOriginFromURL(rawLink); linkOrigin != "" && strings.EqualFold(linkOrigin, mainOrigin) {
+			return subsiteOrigin + rawLink[len(linkOrigin):]
+		}
+	}
+	return rawLink
 }
 
 func (s *NotificationEmailService) siteName(ctx context.Context) string {
@@ -630,13 +716,16 @@ func (s *NotificationEmailService) baseURL(ctx context.Context) string {
 	return ""
 }
 
-func (s *NotificationEmailService) buildUnsubscribeURL(ctx context.Context, email, event string) (string, error) {
+func (s *NotificationEmailService) buildUnsubscribeURLWithBase(ctx context.Context, email, event, overrideOrigin string) (string, error) {
 	token, err := s.createUnsubscribeToken(ctx, email, event)
 	if err != nil {
 		return "", err
 	}
 	path := "/api/v1/settings/email-unsubscribe?token=" + url.QueryEscape(token)
-	baseURL := s.baseURL(ctx)
+	baseURL := strings.TrimRight(strings.TrimSpace(overrideOrigin), "/")
+	if baseURL == "" {
+		baseURL = s.baseURL(ctx)
+	}
 	if baseURL == "" {
 		return path, nil
 	}
@@ -981,6 +1070,8 @@ func notificationEmailSampleVariables(locale string) map[string]string {
 			"report_end_time":     "2026-07-19T01:00:26Z",
 			"report_html":         "<h2>日报</h2><p>请求量：2,374</p>",
 		}
+		addNotificationEmailAdminSecurityResetSampleVariables(variables, notificationEmailLocaleChinese)
+		addNotificationEmailGroupWatchSampleVariables(variables, notificationEmailLocaleChinese)
 		addNotificationEmailOpsSummarySampleVariables(variables)
 		return variables
 	}
@@ -1030,8 +1121,63 @@ func notificationEmailSampleVariables(locale string) map[string]string {
 		"report_end_time":     "2026-07-19T01:00:26Z",
 		"report_html":         "<h2>Daily summary</h2><p>Requests: 2,374</p>",
 	}
+	addNotificationEmailAdminSecurityResetSampleVariables(variables, notificationEmailDefaultLocale)
+	addNotificationEmailGroupWatchSampleVariables(variables, notificationEmailDefaultLocale)
 	addNotificationEmailOpsSummarySampleVariables(variables)
 	return variables
+}
+
+// adminEmailSecurityResetPlaceholders 是「管理员重置 2FA」通知的占位符清单。
+//
+// 单独成函数（而不是内联 append）是为了让事件定义、样例变量与模板渲染使用同一份
+// 清单：漏一个占位符，模板校验会在后台模板页直接报错。
+//
+// operator_name 只为兼容：官方模板和真实发信都不再带操作管理员（邮件发给目标用户，
+// 不该把管理员的邮箱泄给它），但管理员可能已经保存过引用该占位符的自定义模板，
+// 从清单里删掉会让这些模板在后台和发信时直接校验失败。发信时它不会被赋值，渲染为 "-"。
+func adminEmailSecurityResetPlaceholders() []string {
+	return append(append([]string{}, notificationEmailCommonPlaceholders...),
+		"reset_reason", "reset_at", "operator_name", "passkey_retained",
+		"remaining_factors", "rebind_url", "rebind_link_display")
+}
+
+// addNotificationEmailAdminSecurityResetSampleVariables 给后台模板预览填样例值。
+// 预览里不能出现真实用户数据，这里全部用固定示例。
+func addNotificationEmailAdminSecurityResetSampleVariables(variables map[string]string, locale string) {
+	if normalizeNotificationLocale(locale) == notificationEmailLocaleChinese {
+		variables["reset_reason"] = "用户忘记动态口令，经工单核实身份后由管理员重置"
+		variables["reset_at"] = "2026-11-25 09:30:00 UTC"
+		variables["operator_name"] = "admin@example.com"
+		variables["passkey_retained"] = "yes"
+		variables["remaining_factors"] = "passkey"
+		variables["rebind_url"] = "https://example.com/profile"
+		variables["rebind_link_display"] = "https://example.com/profile"
+		return
+	}
+	variables["reset_reason"] = "The user lost their authenticator; identity verified via support ticket."
+	variables["reset_at"] = "2026-11-25 09:30:00 UTC"
+	variables["operator_name"] = "admin@example.com"
+	variables["passkey_retained"] = "yes"
+	variables["remaining_factors"] = "passkey"
+	variables["rebind_url"] = "https://example.com/profile"
+	variables["rebind_link_display"] = "https://example.com/profile"
+}
+
+func addNotificationEmailGroupWatchSampleVariables(variables map[string]string, locale string) {
+	variables["group_name"] = "Claude 混合号池"
+	variables["platform"] = "Anthropic"
+	variables["channel_status_url"] = "https://example.com/monitor"
+	variables["changed_at"] = "2026-11-28 17:00:00"
+	variables["cache_rate"] = "36.0%"
+	variables["availability_rate"] = "96.5%"
+	if normalizeNotificationLocale(locale) == notificationEmailLocaleChinese {
+		variables["price_change_summary"] = "基础倍率 0.80x → 0.90x（上涨 +0.10x）"
+		variables["status_reason"] = "最近 5 分钟缓存率低于 30% 或可用率低于 30%"
+		return
+	}
+	variables["group_name"] = "Claude Mixed Pool"
+	variables["price_change_summary"] = "Base rate 0.80x -> 0.90x (+0.10x)"
+	variables["status_reason"] = "Cache rate dropped below 30% or availability dropped below 30% in the latest 5m window"
 }
 
 func addNotificationEmailOpsSummarySampleVariables(variables map[string]string) {
@@ -1065,11 +1211,17 @@ var notificationEmailEventOrder = []string{
 	NotificationEmailEventTicketAdminNotify,
 	NotificationEmailEventAuthVerifyCode,
 	NotificationEmailEventAuthPasswordReset,
+	// 破玻璃重置 2FA 紧跟认证类：它是账号安全事件，排在验证码/密码重置之后，
+	// 方便管理员在邮件模板页按「认证安全」分组立刻找到。
+	NotificationEmailEventAdminSecurityTwoFactorReset,
 	NotificationEmailEventNotificationEmailVerifyCode,
 	NotificationEmailEventSubscriptionPurchaseSuccess,
 	NotificationEmailEventSubscriptionExpiryReminder,
 	NotificationEmailEventBalanceLow,
 	NotificationEmailEventBalanceRechargeSuccess,
+	NotificationEmailEventGroupWatchPriceChanged,
+	NotificationEmailEventGroupWatchStatusBlack,
+	NotificationEmailEventGroupWatchStatusGreen,
 	NotificationEmailEventAccountQuotaAlert,
 	NotificationEmailEventContentModerationViolation,
 	NotificationEmailEventContentModerationDisabled,
@@ -1111,6 +1263,14 @@ var notificationEmailEventDefinitions = map[string]NotificationEmailEventInfo{
 		Optional:     false,
 		Placeholders: append(append([]string{}, notificationEmailCommonPlaceholders...), "reset_url", "expires_in_minutes"),
 	},
+	NotificationEmailEventAdminSecurityTwoFactorReset: {
+		Event:        NotificationEmailEventAdminSecurityTwoFactorReset,
+		Label:        "管理员重置双因素认证",
+		Description:  "管理员「破玻璃」重置用户 TOTP 后必发通知：包含重置原因、操作时间、是否保留 Passkey 与重新绑定入口（不带操作管理员信息）。不可退订。",
+		Category:     "auth",
+		Optional:     false,
+		Placeholders: adminEmailSecurityResetPlaceholders(),
+	},
 	NotificationEmailEventNotificationEmailVerifyCode: {
 		Event:        NotificationEmailEventNotificationEmailVerifyCode,
 		Label:        "Notification email verification code",
@@ -1150,6 +1310,30 @@ var notificationEmailEventDefinitions = map[string]NotificationEmailEventInfo{
 		Category:     "billing",
 		Optional:     false,
 		Placeholders: append(append([]string{}, notificationEmailCommonPlaceholders...), "recharge_amount", "current_balance", "order_id"),
+	},
+	NotificationEmailEventGroupWatchPriceChanged: {
+		Event:        NotificationEmailEventGroupWatchPriceChanged,
+		Label:        "订阅分组改价通知",
+		Description:  "用户订阅的渠道分组发生倍率或计费价格变动时发送。",
+		Category:     "subscription",
+		Optional:     true,
+		Placeholders: append(append([]string{}, notificationEmailCommonPlaceholders...), "group_name", "platform", "price_change_summary", "changed_at", "channel_status_url", "unsubscribe_url"),
+	},
+	NotificationEmailEventGroupWatchStatusBlack: {
+		Event:        NotificationEmailEventGroupWatchStatusBlack,
+		Label:        "订阅分组不可用告警",
+		Description:  "用户订阅的渠道分组状态变为黑色不可用（缓存率 < 30% 或可用率 < 30%）时发送。",
+		Category:     "subscription",
+		Optional:     true,
+		Placeholders: append(append([]string{}, notificationEmailCommonPlaceholders...), "group_name", "platform", "cache_rate", "availability_rate", "status_reason", "changed_at", "channel_status_url", "unsubscribe_url"),
+	},
+	NotificationEmailEventGroupWatchStatusGreen: {
+		Event:        NotificationEmailEventGroupWatchStatusGreen,
+		Label:        "订阅分组恢复可用通知",
+		Description:  "用户订阅的渠道分组从黑色不可用状态恢复为绿色可用（缓存率 >= 30% 且可用率 >= 80%）时发送。",
+		Category:     "subscription",
+		Optional:     true,
+		Placeholders: append(append([]string{}, notificationEmailCommonPlaceholders...), "group_name", "platform", "cache_rate", "availability_rate", "changed_at", "channel_status_url", "unsubscribe_url"),
 	},
 	NotificationEmailEventAccountQuotaAlert: {
 		Event:       NotificationEmailEventAccountQuotaAlert,
@@ -1263,6 +1447,36 @@ var notificationEmailOfficialTemplates = map[string]map[string]notificationEmail
 <p>如果不是您本人操作，请忽略此邮件。</p>`),
 		},
 	},
+	NotificationEmailEventAdminSecurityTwoFactorReset: {
+		notificationEmailDefaultLocale: {
+			Subject: "[{{site_name}}] Your two-factor authentication was reset by an administrator",
+			HTML: notificationEmailCard("#dc2626", "Two-factor authentication reset", `
+<p>Hello {{recipient_name}},</p>
+<p>An administrator reset the two-factor authentication (TOTP) on your account. The authenticator you had bound <strong>no longer works</strong>, and a new one must be bound before it protects your account again.</p>
+<p><strong>Reason for the reset:</strong> {{reset_reason}}<br>
+<strong>Reset time:</strong> {{reset_at}}</p>
+<p>Passkey credentials are kept: {{passkey_retained}} (yes = your passkey login still works, no = you currently have no passkey bound).</p>
+<p>Two-factor factors you still need to verify after this reset: {{remaining_factors}}</p>
+<p>Please bind a new authenticator as soon as possible in Security settings.</p>
+<p><a class="button" href="{{rebind_url}}">Go to security settings</a></p>
+<p class="muted">If the button does not work, copy this link into your browser:<br>{{rebind_link_display}}</p>
+<p class="muted">If you did not ask anyone to reset your two-factor authentication, contact support immediately.</p>`),
+		},
+		notificationEmailLocaleChinese: {
+			Subject: "[{{site_name}}] 您的双因素认证已被管理员重置",
+			HTML: notificationEmailCard("#dc2626", "双因素认证已被重置", `
+<p>{{recipient_name}}，您好：</p>
+<p>管理员重置了您账号上的双因素认证（TOTP）。<strong>您原来绑定的动态口令已失效</strong>，需要重新绑定后双因素认证才会重新生效。</p>
+<p><strong>重置原因：</strong>{{reset_reason}}<br>
+<strong>操作时间：</strong>{{reset_at}}</p>
+<p>Passkey 凭据是否保留：{{passkey_retained}}（yes = 您的 Passkey 登录仍然有效，no = 您当前没有绑定 Passkey）。</p>
+<p>重置后您仍需验证的因子：{{remaining_factors}}</p>
+<p>请尽快在安全设置中重新绑定新的动态口令。</p>
+<p><a class="button" href="{{rebind_url}}">前往安全设置</a></p>
+<p class="muted">如果按钮无法点击，请复制以下链接到浏览器中打开：<br>{{rebind_link_display}}</p>
+<p class="muted">如果不是您本人申请重置，请立刻联系客服。</p>`),
+		},
+	},
 	NotificationEmailEventNotificationEmailVerifyCode: {
 		notificationEmailDefaultLocale: {
 			Subject: "[{{site_name}}] Notification email verification code",
@@ -1356,6 +1570,86 @@ var notificationEmailOfficialTemplates = map[string]map[string]notificationEmail
 <p>您的余额充值 <strong>${{recharge_amount}}</strong> 已完成。</p>
 <p>当前余额：<strong>${{current_balance}}</strong></p>
 			<p>订单号：{{order_id}}</p>`),
+		},
+	},
+	NotificationEmailEventGroupWatchPriceChanged: {
+		notificationEmailDefaultLocale: {
+			Subject: "[{{site_name}}] Pricing updated for {{group_name}}",
+			HTML: notificationEmailCard("#d97706", "Group pricing updated", `
+<p>Hello {{recipient_name}},</p>
+<p>Pricing for your subscribed group <strong>{{group_name}}</strong> ({{platform}}) has changed:</p>
+<p><strong>{{price_change_summary}}</strong></p>
+<p>Time: {{changed_at}}</p>
+<p><a class="button" href="{{channel_status_url}}">View channel status</a></p>
+<p class="muted"><a href="{{unsubscribe_url}}">Unsubscribe from group price alerts</a></p>`),
+		},
+		notificationEmailLocaleChinese: {
+			Subject: "[{{site_name}}] 分组调价通知 - {{group_name}}",
+			HTML: notificationEmailCard("#d97706", "分组价格变动通知", `
+<p>{{recipient_name}}，您好：</p>
+<p>您订阅的分组 <strong>{{group_name}}</strong>（{{platform}}）发生价格调整：</p>
+<p><strong>{{price_change_summary}}</strong></p>
+<p>变更时间：{{changed_at}}</p>
+<p><a class="button" href="{{channel_status_url}}">查看渠道状态</a></p>
+<p class="muted"><a href="{{unsubscribe_url}}">退订分组改价邮件通知</a></p>`),
+		},
+	},
+	NotificationEmailEventGroupWatchStatusBlack: {
+		notificationEmailDefaultLocale: {
+			Subject: "[{{site_name}}] Group unavailable - {{group_name}}",
+			HTML: notificationEmailCard("#18181b", "Group unavailable", `
+<p>Hello {{recipient_name}},</p>
+<p>Your subscribed group <strong>{{group_name}}</strong> ({{platform}}) has turned <strong>unavailable (black)</strong>.</p>
+<table style="width:100%;border-collapse:collapse;">
+  <tr><td>Availability</td><td>{{availability_rate}}</td></tr>
+  <tr><td>Cache rate</td><td>{{cache_rate}}</td></tr>
+  <tr><td>Reason</td><td>{{status_reason}}</td></tr>
+  <tr><td>Time</td><td>{{changed_at}}</td></tr>
+</table>
+<p><a class="button" href="{{channel_status_url}}">View channel status</a></p>
+<p class="muted"><a href="{{unsubscribe_url}}">Unsubscribe from group outage alerts</a></p>`),
+		},
+		notificationEmailLocaleChinese: {
+			Subject: "[{{site_name}}] 分组不可用告警 - {{group_name}}",
+			HTML: notificationEmailCard("#18181b", "分组不可用告警", `
+<p>{{recipient_name}}，您好：</p>
+<p>您订阅的分组 <strong>{{group_name}}</strong>（{{platform}}）状态已变为<strong>黑色不可用</strong>。</p>
+<table style="width:100%;border-collapse:collapse;">
+  <tr><td>可用率</td><td>{{availability_rate}}</td></tr>
+  <tr><td>缓存率</td><td>{{cache_rate}}</td></tr>
+  <tr><td>触发原因</td><td>{{status_reason}}</td></tr>
+  <tr><td>检测时间</td><td>{{changed_at}}</td></tr>
+</table>
+<p><a class="button" href="{{channel_status_url}}">查看渠道状态</a></p>
+<p class="muted"><a href="{{unsubscribe_url}}">退订分组不可用邮件通知</a></p>`),
+		},
+	},
+	NotificationEmailEventGroupWatchStatusGreen: {
+		notificationEmailDefaultLocale: {
+			Subject: "[{{site_name}}] Group recovered - {{group_name}}",
+			HTML: notificationEmailCard("#16a34a", "Group recovered", `
+<p>Hello {{recipient_name}},</p>
+<p>Your subscribed group <strong>{{group_name}}</strong> ({{platform}}) has recovered to <strong>available (green)</strong>.</p>
+<table style="width:100%;border-collapse:collapse;">
+  <tr><td>Availability</td><td>{{availability_rate}}</td></tr>
+  <tr><td>Cache rate</td><td>{{cache_rate}}</td></tr>
+  <tr><td>Time</td><td>{{changed_at}}</td></tr>
+</table>
+<p><a class="button" href="{{channel_status_url}}">View channel status</a></p>
+<p class="muted"><a href="{{unsubscribe_url}}">Unsubscribe from group recovery alerts</a></p>`),
+		},
+		notificationEmailLocaleChinese: {
+			Subject: "[{{site_name}}] 分组已恢复可用 - {{group_name}}",
+			HTML: notificationEmailCard("#16a34a", "分组恢复可用通知", `
+<p>{{recipient_name}}，您好：</p>
+<p>您订阅的分组 <strong>{{group_name}}</strong>（{{platform}}）状态已恢复为<strong>绿色可用</strong>。</p>
+<table style="width:100%;border-collapse:collapse;">
+  <tr><td>可用率</td><td>{{availability_rate}}</td></tr>
+  <tr><td>缓存率</td><td>{{cache_rate}}</td></tr>
+  <tr><td>恢复时间</td><td>{{changed_at}}</td></tr>
+</table>
+<p><a class="button" href="{{channel_status_url}}">查看渠道状态</a></p>
+<p class="muted"><a href="{{unsubscribe_url}}">退订分组恢复邮件通知</a></p>`),
 		},
 	},
 	NotificationEmailEventAccountQuotaAlert: {

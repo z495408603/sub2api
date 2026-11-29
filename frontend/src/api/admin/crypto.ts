@@ -1,5 +1,6 @@
 import { apiClient } from '@/api/client'
 import type { CryptoGrant } from '@/composables/cryptoGrant'
+import type { SignerShardStatus } from '@/api/admin/cryptoSigner'
 
 // Crypto deposit channel admin API. The channel is additive and gated by
 // the server-side config; the UI simply reflects what the API returns.
@@ -18,6 +19,7 @@ export interface CryptoConfig {
   sweep_auto: boolean
   confirmations: Record<string, number>
   scan_range: Record<string, number>
+  scan_concurrency: Record<string, number>
   credit_min_amount: number
   credit_max_amount: number
   credit_multiplier: number
@@ -76,6 +78,15 @@ export interface DepositRecord {
   native_price_usd?: string
   native_price_at?: string
   native_price_source?: string
+  // Instant-credit reconciliation state. provisional = balance was credited at
+  // 0 confirmations and is still inside the risk window; revoked_at non-empty =
+  // the credit was clawed back and revoke_reason says why. Older backends omit
+  // these fields, so the table must degrade to the plain status.
+  provisional?: boolean
+  provisional_amount?: number
+  credited_at?: string
+  revoked_at?: string
+  revoke_reason?: string
 }
 
 export interface SweepPlan {
@@ -120,11 +131,27 @@ export async function getCryptoConfigPrivate(verification: CryptoVerification): 
   return data.data
 }
 
+export interface CryptoConfigSaveResult {
+  saved: true
+  // false: the config is stored, but the running service has not picked it up yet
+  // (typically a sweep or scan is in progress); it applies by itself when that ends.
+  // Older backends never send the field, which means nothing is pending.
+  applied: boolean
+}
+
 // The backend applies a pointer patch: omitted keys keep their stored value.
 // Sending only the changed fields is what prevents a full-object write from
 // silently rewriting maps the console never rendered.
-export async function updateCryptoConfig(cfg: CryptoConfigPatch, verification?: CryptoVerification): Promise<void> {
-  await apiClient.put('/admin/crypto/config', cfg, cryptoRequestOptions(verification))
+export async function updateCryptoConfig(cfg: CryptoConfigPatch, verification?: CryptoVerification): Promise<CryptoConfigSaveResult> {
+  const { data } = await apiClient.put('/admin/crypto/config', cfg, cryptoRequestOptions(verification))
+  return { saved: true, applied: data?.data?.applied !== false }
+}
+
+// The shared client reports a request that never got an answer (dropped
+// connection, gateway timeout, browser gave up) as status 0. For a write that
+// says nothing about whether the server stored it.
+export function isCryptoNoResponseError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { status?: unknown }).status === 0
 }
 
 export async function listDepositAddresses(userId: number): Promise<DepositAddress[]> {
@@ -196,10 +223,11 @@ export interface CryptoPrivateKeyExport {
 export async function exportAddressPrivateKey(
   id: number,
   verification: CryptoVerification,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  share?: string
 ): Promise<CryptoPrivateKeyExport> {
   const request = cryptoRequestOptions(verification)
-  const { data } = await apiClient.post<CryptoPrivateKeyExport>(`/admin/crypto/addresses/${id}/export-private-key`, {}, {
+  const { data } = await apiClient.post<CryptoPrivateKeyExport>(`/admin/crypto/addresses/${id}/export-private-key`, share ? { share } : {}, {
     ...request,
     signal,
     headers: { ...request.headers, 'Cache-Control': 'no-store', Pragma: 'no-cache' }
@@ -212,10 +240,52 @@ export async function getSweepPlan(): Promise<SweepPlan> {
   return data.data
 }
 
+/**
+ * Stable reason codes for a blocked real sweep. The backend owns the verdict
+ * (one function, one order); the console only maps these to copy.
+ */
+export type SweepGateReason =
+  | ''
+  | 'wallet_unavailable'
+  | 'destination_missing'
+  | 'destination_mismatch'
+  | 'destination_invalid'
+  | 'channel_disabled'
+  | 'security_locked'
+  | 'signer_locked'
+  | 'wallet_not_ready'
+
+/**
+ * GET /admin/crypto/sweep/readiness — the single backend judgement of whether
+ * 执行归集 may run. `ready` is false when a prerequisite is missing and
+ * `reason` names the one the operator should fix first.
+ */
+export interface SweepGate {
+  ready: boolean
+  reason: SweepGateReason
+  channel_enabled: boolean
+  wallet_ok: boolean
+  wallet_ready: boolean
+  signer_locked: boolean
+  security_locked: boolean
+  destination_configured: boolean
+  destination_locked: boolean
+  /** RFC3339 end of the 15-minute resident data-key window; empty when locked. */
+  signer_unlocked_until?: string
+}
+
+export async function getSweepReadiness(): Promise<SweepGate> {
+  const { data } = await apiClient.get('/admin/crypto/sweep/readiness', {
+    headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' }
+  })
+  return data.data
+}
+
 // runSweep executes the sweep. dryRun defaults to true server-side; the
-// caller must pass dryRun=false to move funds.
-export async function runSweep(dryRun: boolean, verification?: CryptoVerification): Promise<SweepSummary> {
-  const { data } = await apiClient.post('/admin/crypto/sweep/run', null, {
+// caller must pass dryRun=false to move funds. A vault sealed with a browser
+// data key (v3) requires a recovery share in the body.
+export async function runSweep(dryRun: boolean, verification?: CryptoVerification, share?: string): Promise<SweepSummary> {
+  const { data } = await apiClient.post('/admin/crypto/sweep/run', share ? { share } : null, {
     ...cryptoRequestOptions(verification),
     // The server waits up to 90s for this operation's gas/token receipts.
     timeout: dryRun ? 30000 : 180000,
@@ -237,11 +307,11 @@ export interface SweepRun {
 // A 202 response means the run was accepted, not that the transfer finished.
 // `chains` reuses the existing repeated ?chain= scope of the run endpoint; an
 // empty list keeps the historical "every configured chain" behaviour.
-export async function startSweep(dryRun: boolean, verification?: CryptoVerification, chains?: string[]): Promise<SweepRun> {
+export async function startSweep(dryRun: boolean, verification?: CryptoVerification, chains?: string[], share?: string): Promise<SweepRun> {
   const scope = (chains ?? []).filter(Boolean)
     .map(chain => `chain=${encodeURIComponent(chain)}`)
     .join('&')
-  const { data } = await apiClient.post(`/admin/crypto/sweep/run${scope ? `?${scope}` : ''}`, null, {
+  const { data } = await apiClient.post(`/admin/crypto/sweep/run${scope ? `?${scope}` : ''}`, share ? { share } : null, {
     ...cryptoRequestOptions(verification),
     timeout: 30000,
     params: { dry_run: dryRun ? '1' : '0', async: '1' }
@@ -297,6 +367,7 @@ export interface ScanRun {
   started_at: string
   finished_at?: string
   from_block: number
+  chain_scope?: string[] // Empty means all enabled chains; absent on older servers.
   rounds: number
   busy_retries: number
   stalled_rounds: number
@@ -309,11 +380,11 @@ export interface ScanRun {
 // cursor reaches its confirmed head. A server that predates async scanning
 // ignores the flag and answers after one synchronous pass; that comes back as
 // null: the scan already ran, there is nothing to follow.
-export async function startCryptoScan(fromBlock = 0, verification?: CryptoVerification): Promise<ScanRun | null> {
+export async function startCryptoScan(fromBlock = 0, verification?: CryptoVerification, chains?: string[]): Promise<ScanRun | null> {
   const { data } = await apiClient.post('/admin/crypto/scan/run', { from_block: fromBlock }, {
     ...cryptoRequestOptions(verification),
     timeout: 30000,
-    params: { async: '1' }
+    params: { async: '1', ...(chains?.length ? { chain: chains.join(',') } : {}) }
   })
   const run = data?.data
   return run && typeof run.id === 'string' ? run : null
@@ -439,6 +510,10 @@ export interface DepositSummary {
   pending: number
   ignored: number
   amount: number
+  // Instant-credit counters. provisional = credits still inside the risk
+  // window; revoked = credits that were clawed back (a subset of reverted).
+  provisional?: number
+  revoked?: number
 }
 
 // listDepositsPaged returns one page of the deposit ledger plus whole-set
@@ -454,7 +529,7 @@ export async function listDepositsPaged(
   })
   return {
     items: data.data?.items ?? [],
-    summary: data.data?.summary ?? { total: 0, credited: 0, pending: 0, ignored: 0, amount: 0 }
+    summary: data.data?.summary ?? { total: 0, credited: 0, pending: 0, ignored: 0, amount: 0, provisional: 0, revoked: 0 }
   }
 }
 
@@ -513,6 +588,9 @@ export interface WalletStatus {
   ready: boolean
   enabled: boolean
   security?: WalletSecurityStatus
+  /** v3 vault is sealed and no recovery share was combined in this process. */
+  signer_locked?: boolean
+  shards?: SignerShardStatus
 }
 
 export interface WalletSecurityStatus {
@@ -760,18 +838,20 @@ export interface CryptoMnemonicExport {
 }
 
 // Plaintext is returned only for this verified request, without browser caching.
-export async function exportWalletMnemonics(verification: CryptoVerification): Promise<CryptoMnemonicExport> {
+// A v3 (browser data key) vault additionally needs one operator-held share.
+export async function exportWalletMnemonics(verification: CryptoVerification, share?: string): Promise<CryptoMnemonicExport> {
   const request = cryptoRequestOptions(verification)
-  const { data } = await apiClient.post<CryptoMnemonicExport>('/admin/crypto/wallet/export-mnemonics', {}, {
+  const { data } = await apiClient.post<CryptoMnemonicExport>('/admin/crypto/wallet/export-mnemonics', share ? { share } : {}, {
     ...request,
     headers: { ...request.headers, 'Cache-Control': 'no-store', Pragma: 'no-cache' }
   })
   return data
 }
 
-export async function importHotMnemonic(hotMnemonic: string, verification?: CryptoVerification): Promise<{ saved: true }> {
+export async function importHotMnemonic(hotMnemonic: string, verification?: CryptoVerification, share?: string): Promise<{ saved: true }> {
   const { data } = await apiClient.post<{ saved: true }>('/admin/crypto/wallet/hot-mnemonic', {
-    hot_mnemonic: hotMnemonic
+    hot_mnemonic: hotMnemonic,
+    ...(share ? { share } : {})
   }, cryptoRequestOptions(verification))
   return data
 }
@@ -836,8 +916,8 @@ export interface ChainStatusReport {
 
 // The server probes every node (cached 5 s, shared by all viewers), so allow a little
 // more than the slowest probe before the poller gives up on one request.
-export async function getChainStatus(): Promise<ChainStatusReport> {
-  const { data } = await apiClient.get('/admin/crypto/chains/status', { timeout: 12_000 })
+export async function getChainStatus(signal?: AbortSignal): Promise<ChainStatusReport> {
+  const { data } = await apiClient.get('/admin/crypto/chains/status', { timeout: 12_000, signal })
   const report = data?.data
   return {
     generated_at: typeof report?.generated_at === 'string' ? report.generated_at : '',

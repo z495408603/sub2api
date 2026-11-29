@@ -33,6 +33,7 @@ export default {
     update: 'Update',
     confirm: 'Confirm',
     reset: 'Reset',
+    query: 'Query',
     search: 'Search',
     filter: 'Filter',
     export: 'Export',
@@ -192,6 +193,8 @@ export default {
     affiliateInviteRecords: 'Invite Records',
     affiliateRebateRecords: 'Rebate Records',
     affiliateTransferRecords: 'Transfer Records',
+    subsiteAdmin: 'Subsite Console',
+    subsiteManagement: 'Subsites',
     profile: 'Profile',
     users: 'Users',
     groups: 'Groups',
@@ -205,7 +208,7 @@ export default {
     redeemCodes: 'Redeem Codes',
     cryptoDeposits: 'Crypto Deposits',
     cryptoDeposit: 'USDT Deposit',
-    ops: 'Ops',
+    ops: 'Live operations',
     promoCodes: 'Promo Codes',
     settings: 'Settings',
     myAccount: 'My Account',
@@ -226,8 +229,8 @@ export default {
     paymentPlans: 'Plans',
     channelManagement: 'Channels',
     channelPricing: 'Channel Pricing',
-    channelMonitor: 'Channel Monitor',
-    upstreamMonitor: 'Upstream Monitor',
+    channelMonitor: 'Monitor settings',
+    upstreamMonitor: 'Upstream assets & sites',
     channelStatus: 'Channel Status',
     riskControl: 'Risk Control',
     securityAudit: 'Security Audit',
@@ -246,6 +249,11 @@ export default {
     passkeySigningIn: 'Waiting for passkey...',
     passkeyCancelled: 'Passkey sign-in was cancelled.',
     passkeyFailed: 'Passkey sign-in failed. Please try again.',
+    passkeyLoginTitle: 'Verify passkey',
+    passkeyLoginHint: 'This account has a passkey bound. Complete the device verification to continue signing in.',
+    passkeyVerify: 'Verify passkey',
+    passkeyVerifying: 'Waiting for passkey verification...',
+    passkeyUnsupported: 'This browser or device does not support passkeys. Use a WebAuthn-capable browser or contact the administrator to complete two-factor sign-in.',
     createAccount: 'Create Account',
     signUpToStart: 'Sign up to start using {siteName}',
     signUp: 'Sign up',
@@ -268,9 +276,12 @@ export default {
     passwordRequired: 'Password is required',
     passwordMinLength: 'Password must be at least 6 characters',
     loginFailed: 'Login failed. Please check your credentials and try again.',
+    loginChallengeBackHint: 'No authenticator set up? Tap here to go back and check your email and password.',
     errors: {
+      INVALID_CREDENTIALS: 'Invalid email or password. Please try again.',
       USER_NOT_ACTIVE: 'Account has been disabled.',
       EMAIL_FORMAT_INVALID: 'Invalid email address: check the length or special characters.',
+      EMAIL_BLOCKED: 'This email address is not allowed. Please use a different one.',
     },
     registrationFailed: 'Registration failed. Please try again.',
     emailDomainRegistrationLimit:
@@ -300,6 +311,7 @@ export default {
     sendCode: 'Send code',
     clickToResend: 'Click to resend code',
     resendCode: 'Resend verification code',
+    didntReceiveCode: "Didn't get it?",
     sendCodeDesc: "We'll send a verification code to",
     codeSentSuccess: 'Verification code sent! Please check your inbox.',
     verifying: 'Verifying...',
@@ -469,16 +481,61 @@ export default {
     invalidResetLink: 'Invalid Reset Link',
     invalidResetLinkHint: 'This password reset link is invalid or has expired. Please request a new one.',
     requestNewResetLink: 'Request New Reset Link',
-    invalidOrExpiredToken: 'The password reset link is invalid or has expired. Please request a new one.'
+    invalidOrExpiredToken: 'The password reset link is invalid or has expired. Please request a new one.',
+    subsiteCallback: {
+      pageTitle: 'Subsite Sign-In',
+      processingTitle: 'Signing in...',
+      processingHint: 'Verifying your sign-in session.',
+      errorTitle: 'Sign-In Failed',
+      invalidTicketHint: 'Sign-in ticket expired. Please sign in again.',
+      missingTicket: 'Missing sign-in ticket. Please sign in again.',
+      missingSession: 'No valid session returned. Please try again.',
+      exchangeFailed: 'Sign-in ticket is invalid or expired.'
+    }
   },
 
   // Step-up (sudo) 2FA prompt
   stepUp: {
     title: 'Two-Factor Verification Required',
     hint: 'Enter the 6-digit code from your authenticator app to continue this sensitive operation.',
+    verify: 'Verify',
     verifyFailed: 'Verification failed, please try again',
-    notEnabled: 'This operation requires two-factor authentication. Please enable TOTP in your profile first.',
-    adminApiKeyForbidden: 'Admin API keys cannot perform this operation. Use a two-factor verified admin session.'
+    rateLimited: 'Too many attempts, please try again in {seconds}s',
+    attemptsRemaining: 'Incorrect code. {count} attempt(s) remaining',
+    notEnabled: 'This operation requires two-factor authentication. Please enable TOTP or register a passkey in your profile first.',
+    required: 'This operation requires two-factor verification. Enter your code and try again.',
+    unavailable: 'Two-factor verification is temporarily unavailable; the operation was not executed. Please try again later.',
+    adminApiKeyForbidden: 'This endpoint forbids machine credentials. Use a TOTP step-up verified admin session.',
+    cancelled: 'Two-factor verification cancelled; the operation was not executed.',
+    silentReadBlocked: 'This data requires two-factor verification.',
+    skipNotice: '2FA check skipped · {time} of grace window left',
+    passkeyHint: 'This account has a passkey bound. Complete the device verification to continue this sensitive operation.',
+    passkeyVerify: 'Verify passkey',
+    passkeyVerifying: 'Waiting for passkey verification...',
+    passkeyUnsupported: 'This browser or device does not support passkeys, so this verification cannot be completed.',
+    passkeyCancelled: 'Passkey verification was cancelled; nothing was executed.',
+    anyOneFactorHint: 'This account has both TOTP and a passkey bound: verifying either one is enough.',
+    usePasskey: 'Verify with passkey',
+    useTotp: 'Verify with TOTP',
+  },
+
+  // Recommended 2FA (dismissible, never enforced here)
+  twoFactorSuggestion: {
+    title: 'Enable two-factor authentication (recommended)',
+    body: 'With 2FA on, sensitive actions such as viewing or rotating keys also require a one-time code, which lowers the risk of key leakage. This is only a suggestion and never blocks you.',
+    enable: 'Enable',
+    dismiss: 'Dismiss'
+  },
+
+  // Stale-page detection: when a tab stays open across a release, prompt and force a refresh
+  // (see composables/useAppUpdate.ts)
+  appUpdate: {
+    available: 'A new version is available. Refresh to keep using the app normally.',
+    refresh: 'Refresh now',
+    dialogTitle: 'This page was updated. Please refresh first',
+    dialogDescription: 'You are on an older version of this page, so actions may fail or miss the latest features. Refreshing takes a second.',
+    dialogHint: 'Still seeing this after refreshing? Hard refresh: Ctrl+F5, or Cmd+Shift+R on Mac.',
+    dialogAction: 'Refresh page'
   },
 
   // Dashboard

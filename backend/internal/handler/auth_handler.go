@@ -2,10 +2,15 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
@@ -28,13 +33,36 @@ type AuthHandler struct {
 	redeemService        *service.RedeemService
 	totpService          *service.TotpService
 	userAttributeService *service.UserAttributeService
+	// passkeys 供密码登录第二步的 Passkey 因子挑战/校验使用。
+	passkeys *service.PasskeyService
+	// twoFactorLimiter 按账号维度限制 2FA 校验尝试（60s 滚动窗口 5 次）。
+	twoFactorLimiter twoFactorRateLimiter
+	// bindLoginLimiter 统一限制 OAuth bind-login 的 IP+邮箱 维度尝试，防止跨 provider 分桶绕过。
+	bindLoginLimiter OAuthBindLoginRateLimitFunc
+	// disguise 为登录首步「凭据无效」挑战提供按邮箱稳定的伪装素材（审计 A-P1-02）。
+	// 没有可用密钥时为 nil；是否启用由 SettingKeyLoginShapeDisguiseEnabled 决定（默认关闭）。
+	disguise *service.LoginDisguise
 
 	dingTalkClientInstance *DingTalkClient
 	dingTalkClientMu       sync.Mutex
+
+	subsiteService     *service.SubsiteService
+	subsiteOAuthBroker *service.SubsiteOAuthBrokerService
+
+	// currentUserCache reuses one /auth/me payload for a few seconds; the route
+	// is the busiest API call in the product.
+	currentUserCache authCurrentUserCache
 }
 
 // NewAuthHandler creates a new AuthHandler
 func NewAuthHandler(cfg *config.Config, authService *service.AuthService, userService *service.UserService, settingService *service.SettingService, promoService *service.PromoService, redeemService *service.RedeemService, totpService *service.TotpService, userAttributeService *service.UserAttributeService) *AuthHandler {
+	var disguise *service.LoginDisguise
+	if cfg != nil {
+		disguise = service.NewLoginDisguise(cfg.JWT.Secret)
+	}
+	if authService != nil && totpService != nil {
+		authService.SetLoginTwoFactorPolicy(totpService)
+	}
 	return &AuthHandler{
 		cfg:                  cfg,
 		authService:          authService,
@@ -44,7 +72,16 @@ func NewAuthHandler(cfg *config.Config, authService *service.AuthService, userSe
 		redeemService:        redeemService,
 		totpService:          totpService,
 		userAttributeService: userAttributeService,
+		disguise:             disguise,
 	}
+}
+
+// PersonalAPIKeyRevoker 返回 AuthService 已装配的个人接口密钥吊销器，供路由层同步给 TotpHandler/TotpService。
+func (h *AuthHandler) PersonalAPIKeyRevoker() service.PersonalAPIKeyRevoker {
+	if h == nil || h.authService == nil {
+		return nil
+	}
+	return h.authService.PersonalAPIKeyRevoker()
 }
 
 // RegisterRequest represents the registration request payload
@@ -93,11 +130,15 @@ func captchaProof(turnstileToken, tencentTicket, tencentRandstr string) service.
 
 // AuthResponse 认证响应格式（匹配前端期望）
 type AuthResponse struct {
-	AccessToken  string    `json:"access_token"`
-	RefreshToken string    `json:"refresh_token,omitempty"` // 新增：Refresh Token
-	ExpiresIn    int       `json:"expires_in,omitempty"`    // 新增：Access Token有效期（秒）
-	TokenType    string    `json:"token_type"`
-	User         *dto.User `json:"user"`
+	AccessToken        string    `json:"access_token"`
+	RefreshToken       string    `json:"refresh_token,omitempty"` // 新增：Refresh Token
+	ExpiresIn          int       `json:"expires_in,omitempty"`    // 新增：Access Token有效期（秒）
+	TokenType          string    `json:"token_type"`
+	User               *dto.User `json:"user"`
+	SubsiteDomain      string    `json:"subsite_domain,omitempty"`
+	SubsiteTicket      string    `json:"subsite_ticket,omitempty"`
+	SubsiteCallbackURL string    `json:"subsite_callback_url,omitempty"`
+	SubsiteHandoffURL  string    `json:"subsite_handoff_url,omitempty"`
 }
 
 func ensureLoginUserActive(user *service.User) error {
@@ -110,41 +151,112 @@ func ensureLoginUserActive(user *service.User) error {
 	return nil
 }
 
-// respondWithTokenPair 生成 Token 对并返回认证响应
-// 如果 Token 对生成失败，回退到只返回 Access Token（向后兼容）
-func (h *AuthHandler) respondWithTokenPair(c *gin.Context, user *service.User) {
-	respondWithTokenPair(c, h.authService, user)
-}
-
-func respondWithTokenPair(c *gin.Context, authService *service.AuthService, user *service.User) {
-	if err := ensureLoginUserActive(user); err != nil {
-		response.ErrorFrom(c, err)
+// SetTwoFactorRateLimiter 注入账号维度 2FA 限速器（由 router 装配）。
+func (h *AuthHandler) SetTwoFactorRateLimiter(limiter twoFactorRateLimiter) {
+	if h == nil {
 		return
 	}
+	h.twoFactorLimiter = limiter
+}
 
-	tokenPair, err := authService.GenerateTokenPair(c.Request.Context(), user, "")
+// SetPasskeyService 注入 Passkey 因子服务（由 wire 在装配后调用）。
+// 保持 NewAuthHandler 签名不变，避免大量既有测试构造点改动。
+func (h *AuthHandler) SetPasskeyService(passkeys *service.PasskeyService) {
+	if h == nil {
+		return
+	}
+	h.passkeys = passkeys
+}
+
+// OAuthBindLoginRateLimitFunc 是 OAuth bind-login 统一限流回调（避免 handler 反向依赖 internal/middleware）。
+type OAuthBindLoginRateLimitFunc func(ctx context.Context, key string, limit int, window time.Duration) (allowed bool, retryAfter time.Duration, err error)
+
+// SetBindLoginRateLimiter 注入 OAuth bind-login 统一限流器（由 routes/auth.go 装配）。
+func (h *AuthHandler) SetBindLoginRateLimiter(limiter OAuthBindLoginRateLimitFunc) {
+	if h == nil {
+		return
+	}
+	h.bindLoginLimiter = limiter
+}
+
+// respondWithTokenPair 生成 Token 对并返回认证响应。
+// Token 对生成失败时先短退避重试一次；仍失败才回退到只返回 Access Token（向后兼容，会计数并留限频 ERROR）。
+func (h *AuthHandler) respondWithTokenPair(c *gin.Context, user *service.User) {
+	h.respondWithTokenPairAndSubsiteHandoff(c, user, nil)
+}
+
+func (h *AuthHandler) respondWithTokenPairAndSubsiteHandoff(c *gin.Context, user *service.User, handoff *service.SubsiteOAuthHandoffSession) {
+	resp, ok := buildTokenPairAuthResponse(c, h.authService, user)
+	if !ok {
+		return
+	}
+	h.populateAuthResponseSubsiteHandoff(c.Request.Context(), user, handoff, &resp)
+	response.Success(c, resp)
+}
+
+// loginTokenPairRetryBackoff 是登录发令牌失败后、重试一次之前的短退避（测试里可调小）。
+var loginTokenPairRetryBackoff = 150 * time.Millisecond
+
+// generateLoginTokenPair 为登录签发 Token 对；失败时短退避后重试一次。
+// Redis 抖动/超时多是瞬时的，一次重试就能避免用户拿到「access token 过期后必须重新登录」的残缺会话。
+// refresh token 存储没配置（配置问题，重试没用）与请求已取消（客户端已经走了）不重试。
+func generateLoginTokenPair(ctx context.Context, authService *service.AuthService, user *service.User) (*service.TokenPair, error) {
+	pair, err := authService.GenerateTokenPair(ctx, user, "")
+	if err == nil || errors.Is(err, service.ErrRefreshTokenCacheNotConfigured) || ctx.Err() != nil {
+		return pair, err
+	}
+	timer := time.NewTimer(loginTokenPairRetryBackoff)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return nil, err
+	}
+	pair, retryErr := authService.GenerateTokenPair(ctx, user, "")
+	authService.NoteLoginTokenPairRetry(retryErr == nil)
+	if retryErr != nil {
+		return nil, retryErr
+	}
+	return pair, nil
+}
+
+func buildTokenPairAuthResponse(c *gin.Context, authService *service.AuthService, user *service.User) (AuthResponse, bool) {
+	if err := ensureLoginUserActive(user); err != nil {
+		response.ErrorFrom(c, err)
+		return AuthResponse{}, false
+	}
+
+	tokenPair, err := generateLoginTokenPair(c.Request.Context(), authService, user)
 	if err != nil {
-		slog.Error("failed to generate token pair", "error", err, "user_id", user.ID)
-		// 回退到只返回Access Token
+		// 重试之后仍然失败：不能让登录因此整体失败，退回只返回 Access Token（向后兼容）。
+		// 这样的会话在 access token 过期后必须重新登录，所以要计数并留一条限频 ERROR。
+		authService.NoteLoginTokenPairFallback(user.ID, err)
 		token, tokenErr := authService.GenerateToken(c.Request.Context(), user)
 		if tokenErr != nil {
 			response.InternalError(c, "Failed to generate token")
-			return
+			return AuthResponse{}, false
 		}
-		response.Success(c, AuthResponse{
+		return AuthResponse{
 			AccessToken: token,
 			TokenType:   "Bearer",
 			User:        dto.UserFromService(user),
-		})
-		return
+		}, true
 	}
-	response.Success(c, AuthResponse{
+	return AuthResponse{
 		AccessToken:  tokenPair.AccessToken,
 		RefreshToken: tokenPair.RefreshToken,
 		ExpiresIn:    tokenPair.ExpiresIn,
 		TokenType:    "Bearer",
 		User:         dto.UserFromService(user),
-	})
+	}, true
+}
+
+func respondWithTokenPair(c *gin.Context, authService *service.AuthService, user *service.User) {
+	resp, ok := buildTokenPairAuthResponse(c, authService, user)
+	if !ok {
+		return
+	}
+	response.Success(c, resp)
 }
 
 func (h *AuthHandler) ensureBackendModeAllowsUser(ctx context.Context, user *service.User) error {
@@ -201,10 +313,12 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		req.AffCode,
 	)
 	if err != nil {
+		markAuthAuditEmail(c, req.Email)
 		response.ErrorFrom(c, err)
 		return
 	}
 
+	markAuthAuditSuccess(c, user.ID, user.Email)
 	h.respondWithTokenPair(c, user)
 }
 
@@ -257,6 +371,8 @@ func (h *AuthHandler) SendVerifyCode(c *gin.Context) {
 // Login handles user login
 // POST /api/v1/auth/login
 func (h *AuthHandler) Login(c *gin.Context) {
+	// 登录响应包含令牌/挑战，任何中间层都不得缓存。
+	c.Header("Cache-Control", "no-store")
 	var req LoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
@@ -271,6 +387,21 @@ func (h *AuthHandler) Login(c *gin.Context) {
 
 	token, user, err := h.authService.Login(c.Request.Context(), req.Email, req.Password)
 	if err != nil {
+		// 审计：失败也登记被尝试账号的邮箱指纹（不含明文），便于反查撞库。
+		markAuthAuditEmail(c, req.Email)
+		markAuthAuditFailureFromError(c, err)
+		// 默认行为（login_shape_disguise_enabled 关闭）：
+		// 「账号不存在」与「密码错误（无论账号是否绑定 2FA）」统一返回 401 INVALID_CREDENTIALS，
+		// 不弹 2FA 验证框；authService.Login 已对不存在的邮箱执行等成本 bcrypt 比对，避免被探测账号是否存在。
+		// 仅当显式开启 login_shape_disguise_enabled 且全站启用 TOTP 登录时，才下发伪装挑战，见 auth_login_disguise.go。
+		if errors.Is(err, service.ErrInvalidCredentials) &&
+			h.loginShapeDisguiseActive(c.Request.Context()) &&
+			h.settingSvc.LoginTOTPEnabled(c.Request.Context()) {
+			// 响应是 200 挑战，但审计必须仍按「凭据错误」记失败，否则撞库/爆破
+			// 在审计里会显示成成功登录。
+			h.respondDisguisedLoginChallenge(c, req.Email, req.Password)
+			return
+		}
 		response.ErrorFrom(c, err)
 		return
 	}
@@ -281,21 +412,54 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	// Check if TOTP 2FA is enabled for this user
-	if h.totpService != nil && h.settingSvc.IsTotpEnabled(c.Request.Context()) && user.TotpEnabled {
-		// Create a temporary login session for 2FA
-		tempToken, err := h.totpService.CreateLoginSession(c.Request.Context(), user.ID, user.Email)
+	// 双因子因子策略（唯一入口：TotpService.LoginRequiredFactors）：
+	//   - 只绑 TOTP    → 密码 + TOTP（现状不变，全局 TOTP 开关语义沿用）；
+	//   - 只绑 Passkey → 密码 + Passkey；
+	//   - 两者都绑     → 密码 + TOTP + Passkey（顺序固定先 TOTP 后 Passkey）。
+	// 策略读取失败一律 fail-closed，不允许静默降级成单因子/无因子。
+	if h.totpService != nil {
+		factors, err := h.totpService.LoginRequiredFactors(c.Request.Context(), user)
 		if err != nil {
-			response.InternalError(c, "Failed to create 2FA session")
+			slog.Error("load login two-factor policy failed", "user_id", user.ID, "error", err)
+			response.ErrorFrom(c, service.ErrTwoFactorPolicyUnavailable)
 			return
 		}
+		if len(factors) > 0 {
+			// 5 分钟因子凭证：同一账号在同一客户端（IP+UA）上刚刚通过过某个
+			// 因子，窗口内该因子免重复验证。凭证过期/绑定不匹配/Redis 不可用时
+			// 一律退回该因子的挑战，不存在 fail-open 分支。
+			satisfied := consumeAllTwoFactorGrants(c, h.totpService, user.ID, factors)
+			missing := service.MissingFactors(factors, satisfied)
+			if len(missing) == 0 {
+				// 审计动作单独命名，便于统计「有多少登录是靠 5 分钟凭证跳过的」。
+				middleware2.SetAuditAction(c, service.AuditActionLogin2FAGrantUsed)
+				markAuthAuditSuccess(c, user.ID, user.Email)
+				h.recordSuccessfulLogin(c, user.ID)
+				h.respondWithTokenPair(c, user)
+				return
+			}
+			// 浏览器确实带了某因子凭证但被拒：动作改为 grant_rejected，
+			// 并保留挑战下发的 requires_2fa 标记。没带凭证属于正常首次挑战。
+			for _, factor := range missing {
+				if readTwoFactorGrantCookie(c, factor) != "" {
+					middleware2.SetAuditAction(c, service.AuditActionLogin2FAGrantRejected)
+					break
+				}
+			}
 
-		response.Success(c, TotpLoginResponse{
-			Requires2FA:     true,
-			TempToken:       tempToken,
-			UserEmailMasked: service.MaskEmail(user.Email),
-		})
-		return
+			// 审计：2FA 挑战下发（此时尚未签发会话，2FA 绕过尝试靠这条反查）。
+			markAuthAuditChallenge(c, user.ID, user.Email)
+			tempToken, err := h.totpService.CreateLoginSessionForFactors(
+				c.Request.Context(), user.ID, req.Email, factors, satisfied)
+			if err != nil {
+				slog.Warn("create login challenge session failed", "error", err)
+				response.InternalError(c, "Failed to create 2FA session")
+				return
+			}
+			// 邮箱掩码用请求里的邮箱计算，避免大小写/别名差异。
+			h.respondLoginFactorChallenge(c, tempToken, user, req.Email, factors, satisfied, missing)
+			return
+		}
 	}
 
 	h.recordSuccessfulLogin(c, user.ID)
@@ -308,17 +472,124 @@ type TotpLoginResponse struct {
 	Requires2FA     bool   `json:"requires_2fa"`
 	TempToken       string `json:"temp_token,omitempty"`
 	UserEmailMasked string `json:"user_email_masked,omitempty"`
+	// RequiredFactors 本次登录必须全部完成的因子（顺序：totp,passkey）。
+	RequiredFactors []string `json:"required_factors,omitempty"`
+	// PassedFactors 已经完成的因子（第一步用 5 分钟凭证跳过，或前一步已通过）。
+	PassedFactors []string `json:"passed_factors,omitempty"`
+	// NextFactor 下一步要验证的因子：totp 或 passkey，前端据此弹对应对话框。
+	NextFactor string `json:"next_factor,omitempty"`
+	// PasskeySessionToken / PasskeyOptions 仅当 NextFactor=passkey 时下发：
+	// 前端用 navigator.credentials.get 完成 assertion 后调用
+	// POST /auth/login/2fa/passkey/finish。
+	PasskeySessionToken string `json:"passkey_session_token,omitempty"`
+	PasskeyOptions      any    `json:"passkey_options,omitempty"`
+}
+
+// respondLoginFactorChallenge 下发「按因子挑战」的第二步响应：
+// 缺失因子里的第一个就是下一步。若下一步是 Passkey，同时生成 assertion
+// 挑战（challenge 存 Redis，5 分钟一次性），前端拿 options 调
+// navigator.credentials.get。
+//
+// 失败一律 fail-closed：Passkey 服务不可用 / 生成挑战失败时不签发任何令牌，
+// 也不会退回「只验 TOTP」。
+func (h *AuthHandler) respondLoginFactorChallenge(
+	c *gin.Context,
+	tempToken string,
+	user *service.User,
+	email string,
+	required, passed, missing []service.Factor,
+) {
+	if len(missing) == 0 {
+		response.InternalError(c, "Missing two-factor challenge")
+		return
+	}
+	next := missing[0]
+	resp := TotpLoginResponse{
+		Requires2FA:     true,
+		TempToken:       tempToken,
+		UserEmailMasked: service.MaskEmail(email),
+		RequiredFactors: service.FactorStrings(required),
+		PassedFactors:   service.FactorStrings(passed),
+		NextFactor:      next.String(),
+	}
+	middleware2.SetAuditExtra(c, map[string]any{
+		"two_factor_required_factors": strings.Join(service.FactorStrings(required), ","),
+		"two_factor_next_factor":      next.String(),
+	})
+	if next == service.FactorPasskey {
+		if user == nil || h.passkeys == nil {
+			response.ErrorFrom(c, service.ErrTwoFactorPasskeyUnavailable)
+			return
+		}
+		assertion, sessionToken, err := h.passkeys.BeginLoginForUser(
+			c.Request.Context(), user.ID, service.PasskeySessionKindLogin2FA)
+		if err != nil {
+			slog.Warn("begin login passkey assertion failed", "user_id", user.ID, "error", err)
+			response.ErrorFrom(c, err)
+			return
+		}
+		resp.PasskeySessionToken = sessionToken
+		resp.PasskeyOptions = assertion
+	}
+	response.Success(c, resp)
+}
+
+// loginChallengeRateLimitKey 为「凭据无效」的统一挑战生成限速键。
+//
+// 这类挑战没有真实用户 ID，但第二步同样允许提交动态码，必须限速，否则
+// 「先猜密码、再提交随机动态码看错误码」就变成密码有效性探测。键取邮箱的
+// 稳定散列并强制放在高位区间（>= 2^40），避免和真实自增用户 ID 撞车——
+// ReserveAccountTOTPAttempt 只接受正数用户 ID。
+func loginChallengeRateLimitKey(email string) int64 {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	key := int64(binary.BigEndian.Uint64(sum[:8]) & 0x3fffffffffffffff)
+	const minDecoyKey = int64(1) << 40
+	if key < minDecoyKey {
+		key |= minDecoyKey
+	}
+	return key
 }
 
 // Login2FARequest represents the 2FA login request
 type Login2FARequest struct {
 	TempToken string `json:"temp_token" binding:"required"`
 	TotpCode  string `json:"totp_code" binding:"required,len=6"`
+	// 统一登录协议：第二步同时回传邮箱+密码，服务端按需重新校验。
+	// 老客户端（OAuth 回调流程）只传 temp_token+totp_code，仍然兼容。
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+// respondLogin2FACredentialOrCodeFailure 统一第二步「凭据错误 / 动态码错误」的
+// 对外响应：一律 INVALID_CREDENTIALS，真实原因只写服务端日志与审计。
+//
+// 真实 2FA 账号「密码正确、动态码错误」若返回 TOTP_INVALID_CODE，而「密码错误」
+// 返回 INVALID_CREDENTIALS，第二步就重新变成密码有效性 oracle；两类失败必须
+// 不可区分。
+func respondLogin2FACredentialOrCodeFailure(c *gin.Context, err error) {
+	if err != nil {
+		slog.Warn("login_2fa_credential_or_code_rejected",
+			"reason", infraerrors.Reason(err),
+			"error", err)
+	}
+	markAuthAuditFailureFromError(c, err)
+	response.ErrorFrom(c, service.ErrInvalidCredentials)
+}
+
+// isLogin2FACredentialOrCodeFailure 判断错误是否属于「第二步凭据/动态码不正确」。
+// 只覆盖码本身无效/已被重放的错误：限速、TOTP 服务不可用等基础设施错误仍按
+// 原错误码返回，不能把 5xx/429 误报成「密码错误」。
+func isLogin2FACredentialOrCodeFailure(err error) bool {
+	return errors.Is(err, service.ErrTotpInvalidCode) ||
+		errors.Is(err, service.ErrTotpCodeReplayed) ||
+		errors.Is(err, service.ErrCryptoTotpReplayed)
 }
 
 // Login2FA completes the login with 2FA verification
 // POST /api/v1/auth/login/2fa
 func (h *AuthHandler) Login2FA(c *gin.Context) {
+	// 二次验证响应会签发令牌 / 下发新的 2FA 凭证 Cookie，禁止任何缓存。
+	c.Header("Cache-Control", "no-store")
 	var req Login2FARequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
@@ -346,15 +617,84 @@ func (h *AuthHandler) Login2FA(c *gin.Context) {
 	slog.Debug("login_2fa_session_found",
 		"user_id", session.UserID,
 		"email", session.Email)
+	// 审计：2FA 验证请求也登记被验证账号的邮箱指纹（不含明文）。
+	markAuthAuditEmail(c, session.Email)
+
+	// 开关打开期间下发的伪装挑战会话：与真实会话同序、同错误码、同限速、会话同样不因失败而销毁，
+	// 永远不会放行，见 auth_login_disguise.go。开关关闭时不会产生这种会话，这里不可达。
+	if session.Decoy {
+		h.respondDecoyLogin2FA(c, session, &req)
+		return
+	}
+
+	// 兼容旧版滚动升级期间尚未过期的无用户 ID 诱饵会话（UserID <= 0）：
+	// 必然失败并统一返回 INVALID_CREDENTIALS，同时限速并清理会话。
+	if session.UserID <= 0 {
+		decoyKey := loginChallengeRateLimitKey(session.Email)
+		if _, ok := checkTwoFactorRateLimit(c, h.twoFactorLimiter, decoyKey); !ok {
+			return
+		}
+		// 等成本校验：不存在账号时也跑一次 bcrypt，响应时间不随账号是否存在变化。
+		h.authService.EqualizePasswordTiming(req.Password)
+		_ = h.totpService.DeleteLoginSession(c.Request.Context(), req.TempToken)
+		response.ErrorFrom(c, service.ErrInvalidCredentials)
+		return
+	}
+
+	// 统一登录协议：新前端在第二步同时回传邮箱+密码，这里重新校验一次凭据，
+	// 让「凭据错误」在第二步统一以 INVALID_CREDENTIALS 返回（老客户端不传密码，
+	// 走第一步已经验证过的会话，保持兼容）。
+	//
+	// 密码复核固定使用 temp_token 会话里的邮箱，请求里的 email 只做一致性校验。
+	// 否则持有自己账号会话的人可以替换 email，拿任意邮箱做密码校验，绕过按邮箱
+	// 维度做的限速与审计。不一致时与「凭据错误」返回完全相同的错误。
+	if req.Password != "" {
+		if reqEmail := strings.TrimSpace(req.Email); reqEmail != "" &&
+			!strings.EqualFold(reqEmail, strings.TrimSpace(session.Email)) {
+			slog.Warn("login_2fa_email_mismatch", "user_id", session.UserID)
+			markAuthAuditFailureFromError(c, service.ErrInvalidCredentials)
+			response.ErrorFrom(c, service.ErrInvalidCredentials)
+			return
+		}
+		if _, _, err := h.authService.Login(c.Request.Context(), strings.TrimSpace(session.Email), req.Password); err != nil {
+			if errors.Is(err, service.ErrInvalidCredentials) {
+				respondLogin2FACredentialOrCodeFailure(c, err)
+				return
+			}
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+
+	// 开关打开（默认关闭）时，真实会话先过与伪装会话共用的「账号 + 客户端 IP」桶，再走下面的账号桶；
+	// 开关关闭时 ipBucket 为 0，这里什么都不做。见 auth_login_disguise.go「限速桶的取舍」。
+	ipBucket := h.realSessionIPBucket(c, session.UserID)
+	if ipBucket != 0 {
+		if _, ok := checkTwoFactorRateLimit(c, h.twoFactorLimiter, ipBucket); !ok {
+			return
+		}
+	}
+
+	// 账号维度限速：同一账号 60 秒滚动窗口内最多 5 次 2FA 校验尝试。
+	// 超限 429 + Retry-After；限流存储故障 fail-closed（只影响 2FA 校验）。
+	attemptCtx, ok := checkTwoFactorRateLimit(c, h.twoFactorLimiter, session.UserID)
+	if !ok {
+		return
+	}
 
 	// Verify without consuming the shared replay marker yet. The login flow
 	// still has account-mode and OAuth binding checks that can fail after code
 	// validation; consuming here would make a valid retry report "already used".
-	counter, err := h.totpService.VerifyLoginCode(c.Request.Context(), session.UserID, req.TotpCode)
+	counter, err := h.totpService.VerifyLoginCode(attemptCtx, session.UserID, req.TotpCode)
 	if err != nil {
 		slog.Debug("login_2fa_verify_failed",
 			"user_id", session.UserID,
 			"error", err)
+		// 动态码错误与密码错误对外必须同码：真实原因只落日志/审计。
+		if isLogin2FACredentialOrCodeFailure(err) {
+			respondLogin2FACredentialOrCodeFailure(c, err)
+			return
+		}
 		response.ErrorFrom(c, err)
 		return
 	}
@@ -375,84 +715,290 @@ func (h *AuthHandler) Login2FA(c *gin.Context) {
 		return
 	}
 
+	// 只读预检 pending OAuth 会话是否仍有效（严禁在此处提前落库绑定或消费会话！
+	// 若账号同时绑定了 TOTP + Passkey，必须等全部因子通过后才执行绑定与消费）。
 	if session.PendingOAuthBind != nil {
-		pendingSvc, err := h.pendingIdentityService()
-		if err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-
-		pendingSession, err := pendingSvc.GetBrowserSession(
-			c.Request.Context(),
-			session.PendingOAuthBind.PendingSessionToken,
-			session.PendingOAuthBind.BrowserSessionKey,
-		)
-		if err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-
-		decision, err := h.ensurePendingOAuthAdoptionDecision(c, pendingSession.ID, oauthAdoptionDecisionRequest{})
-		if err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-		if err := applyPendingOAuthBinding(
-			c.Request.Context(),
-			h.entClient(),
-			h.authService,
-			h.userService,
-			pendingSession,
-			decision,
-			&user.ID,
-			true,
-			true,
-		); err != nil {
-			response.ErrorFrom(c, infraerrors.InternalServer("PENDING_AUTH_BIND_APPLY_FAILED", "failed to bind pending oauth identity").WithCause(err))
-			return
-		}
-		if _, err := pendingSvc.ConsumeBrowserSession(
-			c.Request.Context(),
-			pendingSession.SessionToken,
-			pendingSession.BrowserSessionKey,
-		); err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-
-		secureCookie := isRequestHTTPS(c)
-		clearOAuthPendingSessionCookie(c, secureCookie)
-		clearOAuthPendingBrowserCookie(c, secureCookie)
-		h.recordSuccessfulLogin(c, user.ID)
-
-		user, err = h.userService.GetByID(c.Request.Context(), session.UserID)
-		if err != nil {
-			response.ErrorFrom(c, err)
+		if !h.validatePendingOAuthBindSession(c, session.PendingOAuthBind) {
 			return
 		}
 	}
 
-	// Consume only after every login/binding check has passed.
+	// Consume only after every pre-check has passed.
 	if err := h.totpService.ConsumeLoginCode(c.Request.Context(), session.UserID, counter, req.TotpCode); err != nil {
+		// 重放的动态码同样属于「码不正确」，对外与密码错误同码。
+		if isLogin2FACredentialOrCodeFailure(err) {
+			respondLogin2FACredentialOrCodeFailure(c, err)
+			return
+		}
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	// Delete the login session (only after all checks pass)
-	_ = h.totpService.DeleteLoginSession(c.Request.Context(), req.TempToken)
-
-	if session.PendingOAuthBind == nil {
-		h.recordSuccessfulLogin(c, user.ID)
+	// 成功验证后清空账号维度计数（成功即清）。
+	resetTwoFactorRateLimit(c.Request.Context(), h.twoFactorLimiter, session.UserID)
+	if ipBucket != 0 {
+		resetTwoFactorRateLimit(c.Request.Context(), h.twoFactorLimiter, ipBucket)
 	}
 
-	h.respondWithTokenPair(c, user)
+	// 任一次动态码校验成功都要下发 TOTP 因子的 5 分钟不透明凭证（scope=login）：
+	// 完成 Passkey 期间/之后同客户端的登录与密码校验可免重复 TOTP。
+	issueTwoFactorGrant(c, h.totpService, session.UserID, service.TwoFactorGrantScopeLogin, service.FactorTOTP)
+
+	// 统一因子编排（同时覆盖密码登录与 PendingOAuthBind）：
+	// TOTP 通过后若还缺 Passkey 因子，保持登录会话与 pending OAuth 会话不消费，
+	// 返回 next_factor=passkey 挑战；全部因子满足后才执行 OAuth 绑定、消费会话并签发令牌。
+	if len(session.RequiredFactors) > 0 {
+		updated, err := h.totpService.MarkLoginFactorPassed(
+			c.Request.Context(), req.TempToken, service.FactorTOTP)
+		if err != nil {
+			slog.Warn("mark login factor passed failed", "user_id", session.UserID, "error", err)
+			response.ErrorFrom(c, service.ErrTwoFactorPolicyUnavailable)
+			return
+		}
+		missing := service.LoginSessionMissingFactors(updated)
+		if len(missing) > 0 {
+			// 还缺 Passkey：保持登录会话（不删除、不绑定、不消费 pending OAuth），返回下一因子的挑战。
+			if user, err = h.userService.GetByID(c.Request.Context(), session.UserID); err != nil {
+				response.ErrorFrom(c, err)
+				return
+			}
+			h.respondLoginFactorChallenge(
+				c, req.TempToken, user, session.Email, updated.RequiredFactors, updated.PassedFactors, missing)
+			return
+		}
+	}
+
+	if session.PendingOAuthBind != nil {
+		var finalized bool
+		user, finalized = h.finalizePendingOAuthBindOn2FAComplete(c, req.TempToken, session, user)
+		if !finalized {
+			return
+		}
+	}
+
+	_ = h.totpService.DeleteLoginSession(c.Request.Context(), req.TempToken)
+	h.recordSuccessfulLogin(c, user.ID)
+	h.respondWithTokenPairAndSubsiteHandoff(c, user, session.SubsiteHandoff)
+}
+
+func (h *AuthHandler) validatePendingOAuthBindSession(c *gin.Context, bind *service.PendingOAuthBindLoginSession) bool {
+	if bind == nil {
+		return true
+	}
+	pendingSvc, err := h.pendingIdentityService()
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return false
+	}
+	if _, err := pendingSvc.GetBrowserSession(
+		c.Request.Context(),
+		bind.PendingSessionToken,
+		bind.BrowserSessionKey,
+	); err != nil {
+		response.ErrorFrom(c, err)
+		return false
+	}
+	return true
+}
+
+// finalizePendingOAuthBindOn2FAComplete 仅在全部必需 2FA 因子均已验证通过后调用，
+// 在单个事务内原子消费 pending 浏览器会话并执行待定 OAuth 身份绑定、首次绑定默认配置发放与钉钉同步。
+func (h *AuthHandler) finalizePendingOAuthBindOn2FAComplete(
+	c *gin.Context,
+	tempToken string,
+	session *service.TotpLoginSession,
+	user *service.User,
+) (*service.User, bool) {
+	if session == nil || session.PendingOAuthBind == nil || user == nil {
+		return user, true
+	}
+	cleanupOnTerminalErr := func(err error) {
+		if errors.Is(err, service.ErrPendingAuthSessionConsumed) ||
+			errors.Is(err, service.ErrPendingAuthSessionExpired) ||
+			errors.Is(err, service.ErrPendingAuthSessionNotFound) ||
+			infraerrors.Code(err) == http.StatusConflict {
+			if tempToken != "" && h.totpService != nil {
+				_ = h.totpService.DeleteLoginSession(c.Request.Context(), tempToken)
+			}
+			secureCookie := h.isRequestHTTPS(c)
+			clearOAuthPendingSessionCookie(c, secureCookie)
+			clearOAuthPendingBrowserCookie(c, secureCookie)
+		}
+	}
+	pendingSvc, err := h.pendingIdentityService()
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return nil, false
+	}
+	pendingSession, err := pendingSvc.GetBrowserSession(
+		c.Request.Context(),
+		session.PendingOAuthBind.PendingSessionToken,
+		session.PendingOAuthBind.BrowserSessionKey,
+	)
+	if err != nil {
+		cleanupOnTerminalErr(err)
+		response.ErrorFrom(c, err)
+		return nil, false
+	}
+	decision, err := h.ensurePendingOAuthAdoptionDecision(c, pendingSession.ID, oauthAdoptionDecisionRequest{})
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return nil, false
+	}
+	if err := applyPendingOAuthBindingAndConsumeSession(
+		c.Request.Context(),
+		h.entClient(),
+		h.authService,
+		h.userService,
+		pendingSession,
+		decision,
+		user.ID,
+		true,
+		true,
+	); err != nil {
+		cleanupOnTerminalErr(err)
+		respondPendingOAuthBindingApplyError(c, err)
+		return nil, false
+	}
+	h.maybeSyncDingTalkAfterLogin(c.Request.Context(), pendingSession, user.ID)
+
+	secureCookie := h.isRequestHTTPS(c)
+	clearOAuthPendingSessionCookie(c, secureCookie)
+	clearOAuthPendingBrowserCookie(c, secureCookie)
+
+	reloaded, err := h.userService.GetByID(c.Request.Context(), session.UserID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return nil, false
+	}
+	return reloaded, true
+}
+
+// Login2FAPasskeyFinishRequest 是密码登录第二步 Passkey 因子完成请求。
+type Login2FAPasskeyFinishRequest struct {
+	TempToken    string          `json:"temp_token" binding:"required"`
+	SessionToken string          `json:"session_token" binding:"required"`
+	Credential   json.RawMessage `json:"credential" binding:"required"`
+}
+
+// Login2FAPasskeyFinish 完成密码登录的 Passkey 因子（双因子策略第二步）。
+//
+// 前置条件：Login2FA 已通过 TOTP 并返回 next_factor=passkey + passkey_options，
+// 且登录会话里的 TOTP 因子已完成。校验通过后检查 RequiredFactors 是否全部完成，
+// 只有全部完成才签发登录令牌（fail-closed）。
+//
+// POST /api/v1/auth/login/2fa/passkey/finish
+func (h *AuthHandler) Login2FAPasskeyFinish(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	var req Login2FAPasskeyFinishRequest
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.Credential) == 0 {
+		response.BadRequest(c, "Invalid passkey response")
+		return
+	}
+	if h.totpService == nil || h.passkeys == nil {
+		response.ErrorFrom(c, service.ErrTwoFactorPasskeyUnavailable)
+		return
+	}
+	session, err := h.totpService.GetLoginSession(c.Request.Context(), req.TempToken)
+	// 伪装挑战会话（开关打开期间下发）先于 UserID<=0 的拒绝分支处理：它要与真实会话表现一致。
+	if err == nil && session != nil && session.Decoy {
+		h.respondDecoyPasskeyFinish(c, session, &req)
+		return
+	}
+	if err != nil || session == nil || session.UserID <= 0 {
+		response.BadRequest(c, "Invalid or expired 2FA session")
+		return
+	}
+	// 只有「需要 Passkey 因子」的会话（含密码登录与 OAuth/PendingOAuthBind 登录）能走本接口；
+	// 没要求 Passkey 的会话一律拒绝（fail-closed）。
+	if !service.HasFactor(session.RequiredFactors, service.FactorPasskey) {
+		response.BadRequest(c, "No passkey step is required for this login session")
+		return
+	}
+	// 开关打开（默认关闭）时先过与伪装会话共用的「账号 + 客户端 IP」桶；关闭时 ipBucket 为 0，什么都不做。
+	ipBucket := h.realSessionIPBucket(c, session.UserID)
+	if ipBucket != 0 {
+		if _, ok := checkTwoFactorRateLimit(c, h.twoFactorLimiter, ipBucket); !ok {
+			return
+		}
+	}
+	attemptCtx, ok := checkTwoFactorRateLimit(c, h.twoFactorLimiter, session.UserID)
+	if !ok {
+		return
+	}
+	credentialRequest := cloneRequestWithJSON(c.Request, req.Credential)
+	user, err := h.passkeys.FinishLoginForUser(
+		attemptCtx,
+		session.UserID,
+		service.PasskeySessionKindLogin2FA,
+		req.SessionToken,
+		credentialRequest,
+	)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := ensureLoginUserActive(user); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := h.ensureBackendModeAllowsUser(c.Request.Context(), user); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if session.PendingOAuthBind != nil {
+		if !h.validatePendingOAuthBindSession(c, session.PendingOAuthBind) {
+			return
+		}
+	}
+	updated, err := h.totpService.MarkLoginFactorPassed(
+		c.Request.Context(), req.TempToken, service.FactorPasskey)
+	if err != nil {
+		response.ErrorFrom(c, service.ErrTwoFactorPolicyUnavailable)
+		return
+	}
+	// TOTP 因子必须在同一会话里已经完成；任何缺失都不签发令牌也不落库绑定。
+	if missing := service.LoginSessionMissingFactors(updated); len(missing) > 0 {
+		_ = h.totpService.DeleteLoginSession(c.Request.Context(), req.TempToken)
+		markAuthAuditFailureFromError(c, service.ErrInvalidCredentials)
+		response.ErrorFrom(c, infraerrors.Forbidden(
+			"TWO_FACTOR_FACTORS_INCOMPLETE", "all required two-factor steps must be completed"))
+		return
+	}
+	resetTwoFactorRateLimit(c.Request.Context(), h.twoFactorLimiter, session.UserID)
+	if ipBucket != 0 {
+		resetTwoFactorRateLimit(c.Request.Context(), h.twoFactorLimiter, ipBucket)
+	}
+	if session.PendingOAuthBind != nil {
+		var finalized bool
+		user, finalized = h.finalizePendingOAuthBindOn2FAComplete(c, req.TempToken, session, user)
+		if !finalized {
+			return
+		}
+	}
+	_ = h.totpService.DeleteLoginSession(c.Request.Context(), req.TempToken)
+	issueTwoFactorGrant(c, h.totpService, user.ID, service.TwoFactorGrantScopeLogin, service.FactorPasskey)
+	middleware2.SetAuditAction(c, service.AuditActionLogin2FA)
+	h.recordSuccessfulLogin(c, user.ID)
+	h.respondWithTokenPairAndSubsiteHandoff(c, user, session.SubsiteHandoff)
 }
 
 func (h *AuthHandler) recordSuccessfulLogin(c *gin.Context, userID int64) {
 	if service.CryptoAdminTestMode() {
 		return
 	}
+	// 审计：密码登录 / 2FA 验证通过时写入操作者主体（邮箱指纹由调用方按需补充）。
+	markAuthAuditSuccess(c, userID, "")
 	h.authService.RecordSuccessfulLogin(c.Request.Context(), userID)
+}
+
+// currentUserResponse is the /auth/me payload. It is a named type so the short
+// reuse window can cache it without re-marshalling on every poll.
+type currentUserResponse struct {
+	userProfileResponse
+	RunMode        string `json:"run_mode"`
+	OwnsSubsite    *bool  `json:"owns_subsite,omitempty"`
+	OwnedSubsiteID *int64 `json:"owned_subsite_id,omitempty"`
 }
 
 // GetCurrentUser handles getting current authenticated user
@@ -461,6 +1007,11 @@ func (h *AuthHandler) GetCurrentUser(c *gin.Context) {
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
 		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+
+	if cached, ok := h.currentUserCache.get(subject.UserID); ok {
+		response.Success(c, cached)
 		return
 	}
 
@@ -476,20 +1027,27 @@ func (h *AuthHandler) GetCurrentUser(c *gin.Context) {
 		return
 	}
 
-	type UserResponse struct {
-		userProfileResponse
-		RunMode string `json:"run_mode"`
-	}
-
 	runMode := config.RunModeStandard
 	if h.cfg != nil {
 		runMode = h.cfg.RunMode
 	}
 
-	response.Success(c, UserResponse{
+	payload := &currentUserResponse{
 		userProfileResponse: userProfileResponseFromService(user, identities),
 		RunMode:             runMode,
-	})
+	}
+	if h.subsiteService != nil {
+		if ownedID, subErr := h.subsiteService.GetOwnedSubsiteIDCached(c.Request.Context(), subject.UserID); subErr == nil {
+			owns := ownedID != nil && *ownedID > 0
+			payload.OwnsSubsite = &owns
+			if owns {
+				idCopy := *ownedID
+				payload.OwnedSubsiteID = &idCopy
+			}
+		}
+	}
+	h.currentUserCache.put(subject.UserID, payload)
+	response.Success(c, payload)
 }
 
 // ValidatePromoCodeRequest 验证优惠码请求
@@ -684,6 +1242,7 @@ type ResetPasswordResponse struct {
 // ResetPassword 重置密码
 // POST /api/v1/auth/reset-password
 func (h *AuthHandler) ResetPassword(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	var req ResetPasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
@@ -691,10 +1250,22 @@ func (h *AuthHandler) ResetPassword(c *gin.Context) {
 	}
 
 	// Reset password
-	if err := h.authService.ResetPassword(c.Request.Context(), req.Email, req.Token, req.NewPassword); err != nil {
+	userID, err := h.authService.ResetPasswordForUser(c.Request.Context(), req.Email, req.Token, req.NewPassword)
+	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
+
+	// 密码重置与改密同口径：使用脱离客户端断连取消的有界上下文，确保 2FA 凭证必然吊销。
+	if h.totpService != nil && userID > 0 {
+		revokeCtx, cancelRevoke := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+		defer cancelRevoke()
+		if err := h.totpService.RevokeTwoFactorGrantsForUser(revokeCtx, userID); err != nil {
+			slog.Warn("revoke two-factor grants after password reset failed",
+				"user_id", userID, "error", err)
+		}
+	}
+	clearAllTwoFactorGrantCookies(c)
 
 	response.Success(c, ResetPasswordResponse{
 		Message: "Your password has been reset successfully. You can now log in with your new password.",
@@ -725,16 +1296,27 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	result, err := h.authService.RefreshTokenPair(c.Request.Context(), req.RefreshToken)
+	// 后端模式只允许管理员：在消费令牌之前拦（guard 在签发/消费之前调用），被拒用户的令牌原样保留，
+	// 也不会先轮换再报错。响应带明确的业务码 BACKEND_MODE_ADMIN_ONLY，前端据此清登录态。
+	result, err := h.authService.RefreshTokenPairGuarded(c.Request.Context(), req.RefreshToken, func(user *service.User) error {
+		if h.settingSvc != nil && !user.IsAdmin() && h.settingSvc.IsBackendModeEnabled(c.Request.Context()) {
+			return infraerrors.Forbidden("BACKEND_MODE_ADMIN_ONLY", "Backend mode is active. Only admin login is allowed.")
+		}
+		return nil
+	})
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	// Backend mode: block non-admin token refresh
-	if h.settingSvc.IsBackendModeEnabled(c.Request.Context()) && result.UserRole != "admin" {
-		response.Forbidden(c, "Backend mode is active. Only admin login is allowed.")
-		return
+	// 刷新时发生了指纹重绑（只是 IP 变了所以放行）：成功的刷新默认不进审计，这一条值得留下——
+	// 只带前后两端的粗粒度标签，不含 IP 与完整 UA。审计行限频（同一用户 + 会话家族每个窗口一条，
+	// 由服务层判定 AuditRebind），计数照常累加。
+	if result.AuditRebind {
+		middleware2.SetAuditAction(c, service.AuditActionSessionBindingRebind)
+		middleware2.SetAuditActor(c, result.UserID, "")
+		middleware2.SetAuditExtra(c, map[string]any{"binding_from": result.BindingFrom, "binding_to": result.BindingTo})
+		middleware2.MarkAuditAlways(c)
 	}
 
 	response.Success(c, RefreshTokenResponse{
@@ -780,11 +1362,33 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 		}
 	}
 	h.consumePendingOAuthSessionOnLogout(c)
-	clearOAuthLogoutCookies(c)
+	clearOAuthLogoutCookies(c, h.isRequestHTTPS(c))
+	// 登出后这个浏览器不应该再持有「5 分钟内免 2FA」的凭证。
+	clearAllTwoFactorGrantCookies(c)
 
 	response.Success(c, LogoutResponse{
 		Message: "Logged out successfully",
 	})
+}
+
+// presentRequestCookieNames 返回当前请求实际携带的 Cookie 名称集合。
+// 登出/撤销会话等清理路径据此按需下发 Set-Cookie 删除头，避免一次性输出大量无关 Cookie
+// 导致上游响应头超过 Nginx 默认 4KB proxy_buffer_size 引发 502。
+func presentRequestCookieNames(c *gin.Context) map[string]struct{} {
+	if c == nil || c.Request == nil {
+		return nil
+	}
+	cookies := c.Request.Cookies()
+	if len(cookies) == 0 {
+		return nil
+	}
+	present := make(map[string]struct{}, len(cookies))
+	for _, ck := range cookies {
+		if ck != nil && ck.Name != "" {
+			present[ck.Name] = struct{}{}
+		}
+	}
+	return present
 }
 
 // RevokeAllSessionsResponse 撤销所有会话响应
@@ -806,6 +1410,17 @@ func (h *AuthHandler) RevokeAllSessions(c *gin.Context) {
 		response.InternalError(c, "Failed to revoke sessions")
 		return
 	}
+
+	// 强制下线/撤销全部会话必须同时清掉该用户全部 2FA 凭证：否则被撤销的
+	// 会话在 5 分钟窗口内还能用旧凭证跳过动态码重新登录。撤销失败不改变
+	// 已完成的会话撤销结果，但必须留日志，窗口最多只剩 5 分钟。
+	if h.totpService != nil {
+		if err := h.totpService.RevokeTwoFactorGrantsForUser(c.Request.Context(), subject.UserID); err != nil {
+			slog.Warn("revoke two-factor grants after session revocation failed",
+				"user_id", subject.UserID, "error", err)
+		}
+	}
+	clearAllTwoFactorGrantCookies(c)
 
 	response.Success(c, RevokeAllSessionsResponse{
 		Message: "All sessions have been revoked. Please log in again.",

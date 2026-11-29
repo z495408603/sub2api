@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -79,19 +80,23 @@ type BatchImageOwner struct {
 	UserID   int64
 	APIKeyID int64
 	GroupID  *int64
+	APIKey   *APIKey
 }
 
 type BatchImagePublicService struct {
-	Repo              BatchImageRepository
-	AccountRepo       BatchImageAccountSelectionRepository
-	GroupRepo         BatchImageGroupPricingRepository
-	UserGroupRateRepo BatchImageUserGroupRateRepository
-	Queue             BatchImageQueue
-	ProviderRegistry  *BatchImageProviderRegistry
-	Pricing           BatchImagePricingResolver
-	BillingRepo       UsageBillingRepository
-	AuthCache         APIKeyAuthCacheInvalidator
-	Config            *config.Config
+	Repo                    BatchImageRepository
+	AccountRepo             BatchImageAccountSelectionRepository
+	GroupRepo               BatchImageGroupPricingRepository
+	UserGroupRateRepo       BatchImageUserGroupRateRepository
+	Queue                   BatchImageQueue
+	ProviderRegistry        *BatchImageProviderRegistry
+	Pricing                 BatchImagePricingResolver
+	BillingRepo             UsageBillingRepository
+	BillingCache            *BillingCacheService
+	BalancePreauthorization *BalancePreauthorizationService
+	AuthCache               APIKeyAuthCacheInvalidator
+	SubsiteService          *SubsiteService
+	Config                  *config.Config
 }
 
 type BatchImagePricingSnapshot struct {
@@ -102,6 +107,8 @@ type BatchImagePricingSnapshot struct {
 	HoldMultiplier          float64
 	BillableUnitPrice       float64
 	HoldUnitPrice           float64
+	SubsiteFloorRate        *float64
+	SubsiteSpreadEligible   *bool
 	EstimatedCost           float64
 	HoldAmount              float64
 }
@@ -192,12 +199,26 @@ func NewBatchImagePublicService(repo BatchImageRepository, accountRepo AccountRe
 		ProviderRegistry:  NewBatchImageProviderRegistryFromConfig(cfg),
 		Pricing:           pricing,
 		BillingRepo:       billingRepo,
+		BillingCache:      resolveBatchImageBillingCache(nil, authCache),
 		AuthCache:         authCache,
 		Config:            cfg,
 	}
 }
 
 func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOwner, req BatchImageSubmitRequest, idempotencyKey string) (*BatchImagePublicBatch, error) {
+	return s.SubmitWithPreCreateCheck(ctx, owner, req, idempotencyKey, nil)
+}
+
+// SubmitWithPreCreateCheck runs idempotency lookup BEFORE preCreateCheck so an
+// identical retry for an already-created batch returns the existing batch
+// instead of being falsely rejected by balance/quota/RPM eligibility gates.
+func (s *BatchImagePublicService) SubmitWithPreCreateCheck(
+	ctx context.Context,
+	owner BatchImageOwner,
+	req BatchImageSubmitRequest,
+	idempotencyKey string,
+	preCreateCheck func(context.Context) error,
+) (*BatchImagePublicBatch, error) {
 	if !s.enabled() {
 		return nil, ErrBatchImageDisabled
 	}
@@ -230,6 +251,11 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 			return nil, err
 		}
 	}
+	if preCreateCheck != nil {
+		if err := preCreateCheck(ctx); err != nil {
+			return nil, err
+		}
+	}
 
 	provider, account, err := s.selectProviderAndAccount(ctx, owner, normalized.Provider, normalized.Model)
 	if err != nil {
@@ -239,6 +265,15 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 	if err != nil {
 		return nil, err
 	}
+	quotaHoldRelease, err := s.enforceSubmitAPIKeyQuotaAndRateLimits(ctx, owner, pricingSnapshot.HoldAmount)
+	if err != nil {
+		return nil, err
+	}
+	var releaseQuotaHoldOnce sync.Once
+	releaseQuotaHold := func() {
+		releaseQuotaHoldOnce.Do(quotaHoldRelease)
+	}
+	defer releaseQuotaHold()
 	parentBatchID := batchImageOptionalStringPtr(normalized.ParentBatchID)
 	if parentBatchID != nil {
 		parent, parentErr := s.Repo.GetBatchImageJobByBatchIDForOwner(ctx, owner.UserID, owner.APIKeyID, *parentBatchID)
@@ -277,6 +312,8 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 		HoldMultiplier:          pricingSnapshot.HoldMultiplier,
 		BillableUnitPrice:       pricingSnapshot.BillableUnitPrice,
 		HoldUnitPrice:           pricingSnapshot.HoldUnitPrice,
+		SubsiteFloorRate:        pricingSnapshot.SubsiteFloorRate,
+		SubsiteSpreadEligible:   pricingSnapshot.SubsiteSpreadEligible,
 		PricingSnapshotVersion:  1,
 		Currency:                "USD",
 		HoldID:                  &holdID,
@@ -287,7 +324,46 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 	if err != nil {
 		return nil, err
 	}
-	if err := reserveBatchImageBalanceHold(ctx, s.BillingRepo, job, requestHash); err != nil {
+	// The durable batch row (status='created', hold_amount=holdAmount) is now
+	// visible to SumOutstandingHoldByAPIKey; release the temporary Redis quota
+	// hold immediately so concurrent submissions do not double-count this batch
+	// during multi-minute upstream uploads/provider.Submit.
+	releaseQuotaHold()
+	var preauthGuard *BalancePreauthorizationGuard
+	var preauthRequestID string
+	if s.BalancePreauthorization != nil && s.BalancePreauthorization.RequiresPreauthorization(BillingTypeBalance) && holdAmount > 0 {
+		var preauthErr error
+		preauthGuard, preauthErr = s.BalancePreauthorization.PreauthorizeDirectPGHold(
+			ctx,
+			"batch-image:"+job.BatchID,
+			owner.APIKeyID,
+			owner.UserID,
+			holdAmount,
+		)
+		if preauthErr != nil {
+			code := "BILLING_HOLD_FAILED"
+			retErr := ErrBatchImageBillingHoldFailed.WithCause(preauthErr)
+			if errors.Is(preauthErr, ErrBalanceWithholdingFailed) {
+				code = "INSUFFICIENT_BALANCE"
+				retErr = ErrBatchImageInsufficientBalance
+			}
+			_ = s.Repo.RecordBatchImageJobSubmitFailure(ctx, job.BatchID, code, sanitizeBatchImagePublicMessage(retErr.Error()), true)
+			s.hidePreUpstreamSubmitFailure(ctx, owner, job)
+			return nil, retErr
+		}
+		if preauthGuard != nil {
+			preauthRequestID = preauthGuard.RequestID()
+		}
+	}
+	appliedHold, err := reserveBatchImageBalanceHoldWithPreauth(ctx, s.BillingRepo, job, requestHash, preauthRequestID)
+	if err != nil {
+		if preauthGuard != nil {
+			refundCtx, refundCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if refundErr := preauthGuard.Refund(refundCtx); refundErr != nil && !errors.Is(refundErr, ErrBalancePreauthorizationAlreadyFinalized) {
+				logger.L().Warn("batch_image.direct_pg_hold_refund_failed", zap.String("batch_id", job.BatchID), zap.Error(refundErr))
+			}
+			refundCancel()
+		}
 		code := "BILLING_HOLD_FAILED"
 		if errors.Is(err, ErrBatchImageInsufficientBalance) {
 			code = "INSUFFICIENT_BALANCE"
@@ -295,6 +371,21 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 		_ = s.Repo.RecordBatchImageJobSubmitFailure(ctx, job.BatchID, code, sanitizeBatchImagePublicMessage(err.Error()), true)
 		s.hidePreUpstreamSubmitFailure(ctx, owner, job)
 		return nil, err
+	}
+	if preauthGuard != nil {
+		if !appliedHold {
+			refundCtx, refundCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if refundErr := preauthGuard.Refund(refundCtx); refundErr != nil && !errors.Is(refundErr, ErrBalancePreauthorizationAlreadyFinalized) {
+				logger.L().Warn("batch_image.direct_pg_hold_refund_failed", zap.String("batch_id", job.BatchID), zap.Error(refundErr))
+			}
+			refundCancel()
+		} else {
+			finalizeCtx, finalizeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if finErr := preauthGuard.FinalizeDirectPGHold(finalizeCtx); finErr != nil {
+				logger.L().Warn("batch_image.direct_pg_hold_finalize_failed", zap.String("batch_id", job.BatchID), zap.Error(finErr))
+			}
+			finalizeCancel()
+		}
 	}
 	s.invalidateAuthCache(ctx, owner.UserID)
 	if err := s.createPendingItems(ctx, job.BatchID, requestHash, normalized.Items); err != nil {
@@ -1001,6 +1092,8 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 	groupMultiplier := 1.0
 	discountMultiplier := defaultBatchImageDiscountMultiplier
 	holdMultiplier := defaultBatchImageHoldMultiplier
+	var subsiteFloorRate *float64
+	var subsiteSpreadEligible *bool
 	if owner.GroupID != nil && *owner.GroupID > 0 {
 		if s.GroupRepo == nil {
 			return nil, ErrBatchImageSettlementPricingMissing
@@ -1017,7 +1110,19 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 			groupDefaultMultiplier = 0
 		}
 		effectiveGroupMultiplier := groupDefaultMultiplier
-		if s.UserGroupRateRepo != nil {
+		subsiteApplied := false
+		if s.SubsiteService != nil {
+			subRes := s.SubsiteService.ResolveSubsiteRate(ctx, nil, group, owner.UserID, group.ID, groupDefaultMultiplier)
+			if subRes.Applied {
+				subsiteApplied = true
+				effectiveGroupMultiplier = subRes.EffectiveRate
+				fl := subRes.FloorRate
+				el := subRes.EligibleForSpread
+				subsiteFloorRate = &fl
+				subsiteSpreadEligible = &el
+			}
+		}
+		if !subsiteApplied && s.UserGroupRateRepo != nil {
 			userRate, rateErr := s.UserGroupRateRepo.GetByUserAndGroup(ctx, owner.UserID, group.ID)
 			if rateErr != nil {
 				return nil, ErrBatchImageSettlementPricingMissing
@@ -1029,9 +1134,22 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 		groupMultiplier = effectiveGroupMultiplier
 		if group.ImageRateIndependent {
 			groupMultiplier = group.ImageRateMultiplier
+			// Independent image rate overrides group/subsite markup completely:
+			// explicitly freeze spread eligibility as false so settlement mints 0 spread.
+			el := false
+			subsiteSpreadEligible = &el
+			subsiteFloorRate = nil
 		}
 		if groupMultiplier < 0 {
 			groupMultiplier = 0
+		}
+		if subsiteSpreadEligible == nil {
+			el := false
+			subsiteSpreadEligible = &el
+		}
+		if subsiteFloorRate == nil {
+			fl := groupMultiplier
+			subsiteFloorRate = &fl
 		}
 		discountMultiplier = group.BatchImageDiscountMultiplier
 		if discountMultiplier < 0 {
@@ -1074,6 +1192,14 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 	standardUnitPrice := unit * groupMultiplier * accountMultiplier
 	billableUnitPrice := standardUnitPrice * discountMultiplier
 	holdUnitPrice := standardUnitPrice * holdMultiplier
+	if subsiteSpreadEligible == nil {
+		el := false
+		subsiteSpreadEligible = &el
+	}
+	if subsiteFloorRate == nil {
+		fl := groupMultiplier
+		subsiteFloorRate = &fl
+	}
 	return &BatchImagePricingSnapshot{
 		BaseUnitPrice:           unit,
 		GroupRateMultiplier:     groupMultiplier,
@@ -1082,6 +1208,8 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 		HoldMultiplier:          holdMultiplier,
 		BillableUnitPrice:       billableUnitPrice,
 		HoldUnitPrice:           holdUnitPrice,
+		SubsiteFloorRate:        subsiteFloorRate,
+		SubsiteSpreadEligible:   subsiteSpreadEligible,
 		EstimatedCost:           billableUnitPrice * float64(len(req.Items)),
 		HoldAmount:              holdUnitPrice * float64(len(req.Items)),
 	}, nil
@@ -1092,9 +1220,78 @@ func (s *BatchImagePublicService) enabled() bool {
 }
 
 func (s *BatchImagePublicService) invalidateAuthCache(ctx context.Context, userID int64) {
-	if s != nil && s.AuthCache != nil && userID > 0 {
-		s.AuthCache.InvalidateAuthCacheByUserID(ctx, userID)
+	if s == nil || userID <= 0 {
+		return
 	}
+	invalidateBatchImageUserBalanceAndAuthCache(ctx, s.BillingCache, s.AuthCache, userID)
+}
+
+func (s *BatchImagePublicService) outstandingAPIKeyHoldAmount(ctx context.Context, owner BatchImageOwner) (float64, error) {
+	if s == nil || s.Repo == nil || owner.UserID <= 0 || owner.APIKeyID <= 0 {
+		return 0, nil
+	}
+	total, err := s.Repo.SumOutstandingHoldByAPIKey(ctx, owner.UserID, owner.APIKeyID)
+	if err != nil {
+		logger.L().Warn("batch_image.sum_outstanding_holds_failed",
+			zap.Int64("user_id", owner.UserID),
+			zap.Int64("api_key_id", owner.APIKeyID),
+			zap.Error(err),
+		)
+		return 0, ErrBillingServiceUnavailable.WithCause(err)
+	}
+	if total < 0 {
+		return 0, nil
+	}
+	return total, nil
+}
+
+func (s *BatchImagePublicService) enforceSubmitAPIKeyQuotaAndRateLimits(
+	ctx context.Context,
+	owner BatchImageOwner,
+	holdAmount float64,
+) (func(), error) {
+	if owner.APIKey == nil {
+		return noopRelease, nil
+	}
+	apiKey := owner.APIKey
+	if apiKey.IsExpired() {
+		return noopRelease, ErrAPIKeyExpired
+	}
+	if apiKey.IsQuotaExhausted() {
+		return noopRelease, ErrAPIKeyQuotaExhausted
+	}
+	if holdAmount <= 0 {
+		holdAmount = 0
+	}
+	billingCache := resolveBatchImageBillingCache(s.BillingCache, s.AuthCache)
+	var outstandingHold float64
+	if apiKey.Quota > 0 || apiKey.HasRateLimits() {
+		var err error
+		outstandingHold, err = s.outstandingAPIKeyHoldAmount(ctx, owner)
+		if err != nil {
+			return noopRelease, err
+		}
+	}
+	projectedAmount := outstandingHold + holdAmount
+	if err := billingCache.CheckAPIKeyChargeEligibility(ctx, apiKey, projectedAmount); err != nil {
+		return noopRelease, err
+	}
+	if billingCache != nil && apiKey.Quota > 0 && holdAmount > 0 {
+		effectiveQuota := apiKey.Quota - outstandingHold
+		if effectiveQuota <= 0 {
+			return noopRelease, ErrAPIKeyQuotaExhausted
+		}
+		quotaCheckKey := *apiKey
+		quotaCheckKey.Quota = effectiveQuota
+		res, err := billingCache.ReserveAPIKeyQuotaHold(ctx, &quotaCheckKey, holdAmount)
+		if err != nil {
+			return noopRelease, err
+		}
+		if res != nil {
+			return res.Release, nil
+		}
+	}
+	return noopRelease, nil
 }
 
 func (s *BatchImagePublicService) maxItems() int {

@@ -16,13 +16,17 @@
     <!-- Header (TeamsMenu in the template): logo, site name and version. -->
     <template #header="{ collapsed }">
       <div class="sidebar-brand" :class="{ 'sidebar-brand--collapsed': collapsed }">
-        <router-link :to="homePath" class="sidebar-brand-link" :title="collapsed ? siteName : undefined" @click="closeMobile">
+        <router-link :to="homePath" class="sidebar-brand-link" :title="siteName" @click="closeMobile">
           <span class="sidebar-logo">
             <img v-if="settingsLoaded" :src="siteLogo || '/logo.svg'" alt="Logo" class="size-full object-contain" />
           </span>
-          <span v-if="!collapsed" class="sidebar-brand-title">{{ siteName }}</span>
         </router-link>
-        <VersionBadge v-if="!collapsed" class="sidebar-version" :version="siteVersion" />
+        <div v-if="!collapsed" class="sidebar-brand-meta">
+          <router-link :to="homePath" class="sidebar-brand-title-link" :title="siteName" @click="closeMobile">
+            <span class="sidebar-brand-title">{{ siteName }}</span>
+          </router-link>
+          <VersionBadge class="sidebar-version" :version="siteVersion" />
+        </div>
       </div>
     </template>
 
@@ -120,11 +124,13 @@ import VersionBadge from '@/components/common/VersionBadge.vue'
 import SubscriptionProgressMini from '@/components/common/SubscriptionProgressMini.vue'
 import { sanitizeSvg } from '@/utils/sanitize'
 import { sanitizeUrl } from '@/utils/url'
-import { resolveDocsUrl } from '@/utils/docsUrl'
+import { isExternalDocsUrl, resolveDocsUrl } from '@/utils/docsUrl'
 import { FeatureFlags, isFeatureFlagEnabled, makeSidebarFlag } from '@/utils/featureFlags'
 import { useBatchImageAccess } from '@/composables/useBatchImageAccess'
+import { useSubsiteOwnerAccess } from '@/composables/useSubsiteOwnerAccess'
 import { SIDEBAR_TOUR_ANCHORS, SIDEBAR_TOUR_SELECTORS } from '@/components/Guide/steps'
 import UserMenu from './UserMenu.vue'
+import { applyFeatureFlags, isOperationsPageActive, useOperationsNavigation } from '@/components/admin/operations/opsNavigation'
 
 interface NavItem {
   path: string
@@ -135,6 +141,7 @@ interface NavItem {
   iconSvg?: string
   hideInSimpleMode?: boolean
   children?: NavItem[]
+  active?: boolean
   /**
    * Section header rendered inside an expanded group. The item does not
    * navigate; `path` is only a stable key.
@@ -154,21 +161,6 @@ interface NavItem {
   featureFlag?: () => boolean | undefined
 }
 
-// applyFeatureFlags 递归过滤掉 featureFlag() === false 的节点（含子节点）。
-// 使用 `!== false` 宽容语义：undefined（设置未加载）或 true 都视为显示。
-function applyFeatureFlags(items: NavItem[]): NavItem[] {
-  const out: NavItem[] = []
-  for (const item of items) {
-    if (item.featureFlag && item.featureFlag() === false) continue
-    if (item.children) {
-      out.push({ ...item, children: applyFeatureFlags(item.children) })
-    } else {
-      out.push(item)
-    }
-  }
-  return out
-}
-
 const { t, locale } = useI18n()
 
 const route = useRoute()
@@ -179,6 +171,7 @@ const adminSettingsStore = useAdminSettingsStore()
 const subscriptionStore = useSubscriptionStore()
 const ticketStore = useTicketNotificationStore()
 const { canUseBatchImage, refreshBatchImageAccess } = useBatchImageAccess()
+const { ownsSubsite, refreshSubsiteOwnerAccess } = useSubsiteOwnerAccess()
 
 // The store stays the source of truth (UDashboardGroup persists the collapsed state too).
 const sidebarCollapsed = computed({
@@ -211,9 +204,10 @@ const flagAvailableChannels = makeSidebarFlag(FeatureFlags.availableChannels)
 const flagAffiliate = makeSidebarFlag(FeatureFlags.affiliate)
 const flagRiskControl = makeSidebarFlag(FeatureFlags.riskControl)
 const flagPluginManagement = makeSidebarFlag(FeatureFlags.pluginManagement)
-const flagOpsMonitoring = () => adminSettingsStore.opsMonitoringEnabled
+const operationsNavigation = useOperationsNavigation()
 const flagAdminPayment = () => adminSettingsStore.paymentEnabled
 const flagBatchImageAccess = () => canUseBatchImage.value
+const flagSubsiteOwner = () => ownsSubsite.value
 
 // This custom menu is embedded into /purchase and should not appear as a second sidebar entry.
 const RECHARGE_CENTER_MENU_ID = '322273f5aaa4d036'
@@ -240,6 +234,7 @@ function buildSelfNavItems(withDashboard: boolean): NavItem[] {
     { path: '/orders', label: t('nav.myOrders'), icon: 'i-lucide-receipt-text', hideInSimpleMode: true, featureFlag: flagPayment },
     { path: '/redeem', label: t('nav.redeem'), icon: 'i-lucide-gift', hideInSimpleMode: true },
     { path: '/affiliate', label: t('nav.affiliate'), icon: 'i-lucide-user-plus', hideInSimpleMode: true, featureFlag: flagAffiliate },
+    { path: '/subsite-admin', label: t('nav.subsiteAdmin'), icon: 'i-lucide-store', hideInSimpleMode: true, featureFlag: flagSubsiteOwner },
     { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle' },
     { path: '/profile', label: t('nav.profile'), icon: 'i-lucide-user' },
     { path: '/security', label: locale.value === 'zh' ? '安全记录' : 'Security records', icon: 'i-lucide-shield-check' },
@@ -291,45 +286,17 @@ const adminNavItems = computed((): NavItem[] => {
     { path: '/admin/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' },
     {
       path: '/admin/ops-center',
-      label: locale.value === 'zh' ? '运营中心' : 'Operations center',
+      label: t('opsCenter.title'),
       icon: 'i-lucide-gauge',
       expandOnly: true,
-      children: [
-        { path: '/admin/ops-center', label: locale.value === 'zh' ? '运营总览' : 'Operations overview' },
-        { path: '#ops-tier-accounts', label: locale.value === 'zh' ? '账号运营' : 'Account operations', section: true },
-        { path: '/admin/account-ops', label: locale.value === 'zh' ? '账号通知' : 'Account notifications' },
-        { path: '/admin/ops-automation', label: locale.value === 'zh' ? '账号自动化' : 'Account automation' },
-        { path: '/admin/credential-guard', label: locale.value === 'zh' ? '凭证巡检' : 'Credential inspection' },
-        { path: '#ops-tier-channels', label: locale.value === 'zh' ? '渠道运营' : 'Channel operations', section: true },
-        { path: '/admin/channel-operations', label: locale.value === 'zh' ? '渠道运维' : 'Channel operations' },
-        { path: '/admin/upstream-monitor', label: locale.value === 'zh' ? '上游监控' : 'Upstream monitor' },
-        { path: '/admin/model-comparison', label: locale.value === 'zh' ? '模型比价' : 'Model comparison' },
-        { path: '/admin/mihomo', label: locale.value === 'zh' ? '代理出口' : 'Managed proxies' },
-        { path: '#ops-tier-diagnostics', label: locale.value === 'zh' ? '监控诊断' : 'Monitoring and diagnostics', section: true },
-        { path: '/admin/ops', label: locale.value === 'zh' ? '渠道状态' : 'Channel status', featureFlag: flagOpsMonitoring },
-        { path: '/admin/ops?alertRules=1', label: locale.value === 'zh' ? '告警阈值' : 'Alert thresholds', featureFlag: flagOpsMonitoring },
-        { path: '/admin/connections', label: locale.value === 'zh' ? '连接诊断' : 'Connections' },
-        { path: '/admin/group-cache-tests', label: locale.value === 'zh' ? '分组缓存测试' : 'Cache tests' },
-        { path: '/admin/request-captures', label: locale.value === 'zh' ? '请求采集' : 'Request capture' },
-        { path: '/admin/traffic', label: locale.value === 'zh' ? '用户流量' : 'User traffic' },
-        { path: '#ops-tier-platform', label: locale.value === 'zh' ? '平台工具' : 'Platform tools', section: true },
-        { path: '/admin/excel-grants', label: locale.value === 'zh' ? 'Excel 协议授权' : 'Excel authorization' },
-        { path: '/admin/serverless', label: locale.value === 'zh' ? '地区路由' : 'Regional routing' },
-      ],
+      children: operationsNavigation.value.map(area => ({
+        path: area.items[0].path,
+        label: t(area.labelKey),
+        active: area.items.some(item => isOperationsPageActive(item.path, route.path)),
+      })),
     },
     { path: '/admin/users', label: t('nav.users'), icon: 'i-lucide-users', hideInSimpleMode: true },
     { path: '/admin/groups', label: t('nav.groups'), icon: 'i-lucide-folder' },
-    {
-      path: '/admin/channels',
-      label: t('nav.channelManagement'),
-      icon: 'i-lucide-layers',
-      hideInSimpleMode: true,
-      expandOnly: true,
-      children: [
-        { path: '/admin/channels/pricing', label: t('nav.channelPricing') },
-        { path: '/admin/channels/monitor', label: t('nav.channelMonitor'), featureFlag: flagChannelMonitor },
-      ],
-    },
     { path: '/admin/subscriptions', label: t('nav.subscriptions'), icon: 'i-lucide-credit-card', hideInSimpleMode: true },
     { path: '/admin/accounts', label: t('nav.accounts'), icon: 'i-lucide-globe' },
     { path: '/admin/plugins', label: t('nav.plugins'), icon: 'i-lucide-box', featureFlag: flagPluginManagement },
@@ -366,6 +333,7 @@ const adminNavItems = computed((): NavItem[] => {
         { path: '/admin/affiliates/transfers', label: t('nav.affiliateTransferRecords') },
       ],
     },
+    { path: '/admin/subsites', label: t('nav.subsiteManagement'), icon: 'i-lucide-network', hideInSimpleMode: true },
     {
       path: '/admin/orders',
       label: t('nav.orderManagement'),
@@ -443,7 +411,7 @@ function isActive(path: string): boolean {
 
 function isGroupActive(item: NavItem): boolean {
   if (!item.children) return false
-  return item.children.some(child => !child.section && isActive(child.path))
+  return item.children.some(child => !child.section && (child.active ?? isActive(child.path)))
 }
 
 /**
@@ -490,7 +458,7 @@ function toMenuItems(items: NavItem[], collapsed: boolean): NavigationMenuItem[]
               label: child.label,
               to: child.path,
               value: child.path,
-              active: isActive(child.path),
+              active: child.active ?? isActive(child.path),
               badge: ticketBadge(child.path),
               onSelect: () => handleMenuItemClick(child.path)
             })
@@ -546,11 +514,19 @@ const secondaryNavItems = computed((): NavigationMenuItem[] => {
       icon: 'i-lucide-layout-grid',
       to: { path: '/model-plaza', query: { embedded: '1' } },
       active: route.path === '/model-plaza',
+      onSelect: closeMobile,
       'aria-label': t('nav.modelPlaza')
     })
   }
   if (docUrl.value) {
-    items.push({ label: t('nav.docs'), icon: 'i-lucide-book-open', to: docUrl.value, target: '_blank', 'aria-label': t('nav.docs') })
+    const external = isExternalDocsUrl(docUrl.value)
+    items.push({
+      label: t('nav.docs'),
+      icon: 'i-lucide-book-open',
+      to: docUrl.value,
+      ...(external ? { target: '_blank' as const } : { onSelect: closeMobile }),
+      'aria-label': t('nav.docs')
+    })
   }
   return items
 })
@@ -580,8 +556,19 @@ watch(
   { immediate: true }
 )
 
+// Re-probe subsite owner visibility whenever the authenticated account switches.
+watch(
+  () => authStore.user?.id ?? null,
+  (userId, prevUserId) => {
+    if (userId !== prevUserId) {
+      void refreshSubsiteOwnerAccess()
+    }
+  }
+)
+
 onMounted(() => {
   void refreshBatchImageAccess()
+  void refreshSubsiteOwnerAccess()
   if (isAdmin.value && !authStore.isAdminObserver) {
     adminSettingsStore.fetch()
   }
@@ -618,13 +605,14 @@ onBeforeUnmount(() => {
 </script>
 
 <style>
-/* Brand row in the sidebar header (where the template has TeamsMenu). */
+/* Brand lockup in the sidebar header: fixed logo on the left, stacked brand title + compact
+   version metadata on the right so long version labels never squeeze or clip the site name. */
 .sidebar-brand {
   display: flex;
   min-width: 0;
   flex: 1 1 auto;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 
 .sidebar-brand--collapsed {
@@ -632,59 +620,84 @@ onBeforeUnmount(() => {
 }
 
 .sidebar-brand-link {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border-radius: calc(var(--ui-radius) * 1.5);
+  color: var(--ui-text-highlighted);
+  transition: transform 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), background-color 150ms ease;
+}
+
+.sidebar-brand-link:active {
+  transform: scale(0.96);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-brand-link:hover {
+    background: color-mix(in oklab, var(--ui-bg-elevated) 55%, transparent);
+  }
+}
+
+.sidebar-brand-link:focus-visible,
+.sidebar-brand-title-link:focus-visible {
+  outline: 2px solid var(--ui-border-inverted);
+  outline-offset: 1px;
+}
+
+.sidebar-brand-meta {
   display: flex;
   min-width: 0;
   flex: 1 1 auto;
-  align-items: center;
-  gap: 8px;
-  padding: 6px;
-  border-radius: calc(var(--ui-radius) * 1.5);
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+}
+
+.sidebar-brand-title-link {
+  display: block;
+  max-width: 100%;
+  border-radius: 4px;
   color: var(--ui-text-highlighted);
-  transition: background-color 150ms ease;
-}
-
-.sidebar-brand--collapsed .sidebar-brand-link {
-  flex: 0 0 auto;
-}
-
-.sidebar-brand-link:hover {
-  background: color-mix(in oklab, var(--ui-bg-elevated) 50%, transparent);
-}
-
-.sidebar-brand-link:focus-visible {
-  outline: 2px solid var(--ui-border-inverted);
-  outline-offset: -2px;
+  transition: color 150ms ease;
 }
 
 .sidebar-logo {
   display: flex;
-  width: 20px;
-  height: 20px;
-  flex: 0 0 20px;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
   overflow: hidden;
-  border-radius: var(--ui-radius);
+  border-radius: calc(var(--ui-radius) * 1.5);
+  border: 1px solid var(--ui-border-muted);
+  background: var(--ui-bg);
 }
 
 .sidebar-brand-title {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 14px;
-  line-height: 20px;
+  line-height: 18px;
   font-weight: 600;
+  letter-spacing: -0.015em;
 }
 
-/* VersionBadge: a small neutral tag after the name (its amber update state stays). */
+/* VersionBadge: quiet metadata line tucked under the site name (amber update state stays). */
 .sidebar-version {
-  flex-shrink: 0;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .sidebar-version > button {
   gap: 4px;
-  padding: 1px 6px;
+  max-width: 100%;
+  padding: 0 5px;
   border-radius: var(--ui-radius);
   font-size: 11px;
-  line-height: 18px;
+  line-height: 16px;
 }
 
 html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
@@ -757,9 +770,11 @@ html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
   color: var(--ui-text-muted);
 }
 
-.sidebar-subscriptions > div > button:hover {
-  background: color-mix(in oklab, var(--ui-bg-elevated) 50%, transparent);
-  color: var(--ui-text-highlighted);
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-subscriptions > div > button:hover {
+    background: color-mix(in oklab, var(--ui-bg-elevated) 50%, transparent);
+    color: var(--ui-text-highlighted);
+  }
 }
 
 .sidebar-subscriptions > div > button > svg {
@@ -811,7 +826,7 @@ html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
 }
 
 .console-flyout-list {
-  max-height: min(70vh, 560px);
+  max-height: min(70dvh, 560px);
   overflow-y: auto;
 }
 
@@ -826,20 +841,56 @@ html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
   }
 }
 
-/* Nav density: restore the main sidebar's 40px rows, 12px icon gap and 14px medium
-   labels. Nuxt UI's vertical default is a 32px row with 10px inline padding. */
+/* Nav density & Studio quiet active pill (aiforui / Antigravity style):
+   clean neutral active surface + hairline edge + crisp highlighted text + primary leading icon. */
 .console-sidebar:not([data-collapsed='true']) [data-slot='link'] {
   min-height: 2.5rem;
   gap: 0.75rem;
-  padding: 0.625rem 0.75rem;
-  border-radius: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.625rem;
   font-size: 0.875rem;
+  font-weight: 500;
+  transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), color 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.console-sidebar [data-slot='link']:active,
+.console-sidebar [data-slot='childLink']:active {
+  transform: scale(0.985);
+}
+
+.console-sidebar [data-slot='link'][aria-current='page'],
+.console-sidebar [data-slot='link'][data-active] {
+  background-color: var(--signal-nav-active, var(--ui-bg-elevated)) !important;
+  color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
+  box-shadow: inset 0 0 0 1px var(--ui-border-muted);
+}
+
+html.dark .console-sidebar [data-slot='link'][aria-current='page'],
+html.dark .console-sidebar [data-slot='link'][data-active] {
+  background-color: var(--signal-nav-active, var(--ui-bg-elevated)) !important;
+  color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.045), inset 0 0 0 1px rgb(255 255 255 / 0.04);
+}
+
+.console-sidebar [data-slot='link'][aria-current='page']::before,
+.console-sidebar [data-slot='link'][data-active]::before {
+  background-color: transparent !important;
+}
+
+.console-sidebar [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
+.console-sidebar [data-slot='link'][data-active] [data-slot='linkLeadingIcon'] {
+  color: var(--ui-primary) !important;
+}
+
+.console-sidebar [data-slot='childLink'][aria-current='page'] {
+  background-color: var(--signal-nav-active, var(--ui-bg-elevated)) !important;
+  color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
   font-weight: 500;
 }
 
 .console-sidebar:not([data-collapsed='true']) [data-slot='childLink'] {
   gap: 0.5rem;
-  padding: 0.5rem 0.75rem;
+  padding: 0.45rem 0.75rem;
   border-radius: 0.5rem;
   font-size: 0.875rem;
 }
@@ -871,8 +922,8 @@ html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
   }
 
   .console-sidebar-drawer [data-slot='header'] button {
-    min-width: 40px;
-    min-height: 40px;
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 </style>

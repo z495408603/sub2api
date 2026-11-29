@@ -25,6 +25,7 @@ type SystemSettings struct {
 	PasskeyEnabled                      bool // Passkey 登录
 	SessionBindingEnabled               bool // 会话 IP/UA 绑定（变更即失效）
 	StepUpEnabled                       bool // 敏感操作 step-up 2FA 门控
+	LoginShapeDisguiseEnabled           bool // 登录首步「凭据无效」挑战按邮箱稳定伪装（审计 A-P1-02，默认关闭）
 	AuditLogRetentionDays               int  // 审计日志保留天数（<=0 永久保留）
 	LoginAgreementEnabled               bool
 	LoginAgreementMode                  string
@@ -425,6 +426,13 @@ type PublicSettings struct {
 
 	// 站点主题（只读公开；写入见 UpdateSiteTheme）
 	SiteTheme SiteThemeSettings
+
+	// 分站上下文覆盖字段（主站为空）
+	SubsiteID         *int64 `json:"subsite_id,omitempty"`
+	SubsiteDomain     string `json:"subsite_domain,omitempty"`
+	OAuthBrokerOrigin string `json:"oauth_broker_origin,omitempty"`
+	SubsiteFooterText string `json:"subsite_footer_text,omitempty"`
+	SubsiteContactURL string `json:"subsite_contact_url,omitempty"`
 }
 
 type LoginAgreementDocument struct {
@@ -532,14 +540,21 @@ type RectifierSettings struct {
 	ThinkingBudgetEnabled    bool     `json:"thinking_budget_enabled"`    // Thinking Budget 整流
 	APIKeySignatureEnabled   bool     `json:"apikey_signature_enabled"`   // API Key 签名整流开关
 	APIKeySignaturePatterns  []string `json:"apikey_signature_patterns"`  // API Key 自定义匹配关键词
+	// AnthropicThinkingRewriteEnabled 控制是否改写 Anthropic 请求体的 thinking 参数
+	// （disabled → 删除；enabled+budget_tokens → adaptive；between_tools → 视型号）。
+	// 默认关闭：关闭时请求体 thinking 一个字节都不改，完全原样透传，与上游直连一致。
+	AnthropicThinkingRewriteEnabled bool `json:"anthropic_thinking_rewrite_enabled"`
 }
 
-// DefaultRectifierSettings 返回默认的整流器配置（全部启用）
+// DefaultRectifierSettings 返回默认的整流器配置。
+// 签名/Budget 整流默认启用以维持历史行为；Anthropic thinking 改写默认关闭，
+// 主打与上游直连一致的字节级原样透传。
 func DefaultRectifierSettings() *RectifierSettings {
 	return &RectifierSettings{
-		Enabled:                  true,
-		ThinkingSignatureEnabled: true,
-		ThinkingBudgetEnabled:    true,
+		Enabled:                         true,
+		ThinkingSignatureEnabled:        true,
+		ThinkingBudgetEnabled:           true,
+		AnthropicThinkingRewriteEnabled: false,
 	}
 }
 

@@ -19,7 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, image_input_tokens, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, upstream_request_id, session_id, native_compaction_v2, created_at"
+const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, image_input_tokens, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, response_request_id, client_request_id, response_msg_id, upstream_request_id, session_id, native_compaction_v2, service_tier_multiplier, created_at"
 
 func (r *usageLogRepository) GetByID(ctx context.Context, id int64) (log *service.UsageLog, err error) {
 	query := "SELECT " + usageLogSelectColumns + " FROM usage_logs WHERE id = $1"
@@ -52,15 +52,15 @@ func (r *usageLogRepository) GetByID(ctx context.Context, id int64) (log *servic
 }
 
 func (r *usageLogRepository) ListByUser(ctx context.Context, userID int64, params pagination.PaginationParams) ([]service.UsageLog, *pagination.PaginationResult, error) {
-	return r.listUsageLogsWithPagination(ctx, "WHERE user_id = $1", []any{userID}, params)
+	return r.listUsageLogsWithPagination(ctx, "WHERE user_id = $1", []any{userID}, params, 0)
 }
 
 func (r *usageLogRepository) ListByAPIKey(ctx context.Context, apiKeyID int64, params pagination.PaginationParams) ([]service.UsageLog, *pagination.PaginationResult, error) {
-	return r.listUsageLogsWithPagination(ctx, "WHERE api_key_id = $1", []any{apiKeyID}, params)
+	return r.listUsageLogsWithPagination(ctx, "WHERE api_key_id = $1", []any{apiKeyID}, params, 0)
 }
 
 func (r *usageLogRepository) ListByAccount(ctx context.Context, accountID int64, params pagination.PaginationParams) ([]service.UsageLog, *pagination.PaginationResult, error) {
-	return r.listUsageLogsWithPagination(ctx, "WHERE account_id = $1", []any{accountID}, params)
+	return r.listUsageLogsWithPagination(ctx, "WHERE account_id = $1", []any{accountID}, params, 0)
 }
 
 func (r *usageLogRepository) ListByUserAndTimeRange(ctx context.Context, userID int64, startTime, endTime time.Time) ([]service.UsageLog, *pagination.PaginationResult, error) {
@@ -116,7 +116,7 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		conditions = append(conditions, fmt.Sprintf("group_id = $%d", len(args)+1))
 		args = append(args, filters.GroupID)
 	}
-	conditions, args = appendUsageRequestIDCondition(conditions, args, filters.RequestID)
+	conditions, args = appendUsageRequestIDConditionWithOptions(conditions, args, filters.RequestID, !filters.ExcludeUpstreamRequestIDSearch)
 	conditions, args = appendUsageLogModelWhereCondition(conditions, args, filters.Model, filters.ModelFilterSource)
 	conditions, args = appendRequestTypeOrStreamWhereCondition(conditions, args, filters.RequestType, filters.Stream)
 	conditions, args = appendNativeCompactionV2WhereCondition(conditions, args, filters.NativeCompactionV2, "")
@@ -146,7 +146,14 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 	if shouldUseFastUsageLogTotal(filters) {
 		logs, page, err = r.listUsageLogsWithFastPagination(ctx, whereClause, args, params)
 	} else {
-		logs, page, err = r.listUsageLogsWithPagination(ctx, whereClause, args, params)
+		// A user's own list keeps its exact total, but the total is the same for every page of the same filters:
+		// count once per minute instead of once per page turn (paging a filtered list took ~2.3 s per page, all of
+		// it the COUNT). Admin and ExactTotal callers keep the live count.
+		var cacheTotalForUser int64
+		if !filters.ExactTotal {
+			cacheTotalForUser = filters.UserID
+		}
+		logs, page, err = r.listUsageLogsWithPagination(ctx, whereClause, args, params, cacheTotalForUser)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -163,28 +170,72 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 	return logs, page, nil
 }
 
-// Exact IDs use the existing btree indexes; prefixes/fragments use migration 256's trigram indexes.
+// Exact IDs (default and "=id") use the btree indexes on every PostgreSQL locale.
+// Prefixes ("^id") use case-sensitive LIKE '...%' so callers do not depend on
+// pg_trgm GIN indexes, while "*id" retains explicit substring ILIKE '%...%' on
+// demand. User-scoped callers set includeUpstream=false so regular users can
+// search request_id, X-Request-Id, X-Client-Request-Id, and response_msg_id
+// without probing admin-only upstream_request_id values.
 func appendUsageRequestIDCondition(conditions []string, args []any, input string) ([]string, []any) {
+	return appendUsageRequestIDConditionWithOptions(conditions, args, input, true)
+}
+
+func appendUsageRequestIDConditionWithOptions(conditions []string, args []any, input string, includeUpstream bool) ([]string, []any) {
 	input = strings.TrimSpace(input)
 	if input == "" {
 		return conditions, args
 	}
 	pos := len(args) + 1
-	if strings.HasPrefix(input, "=") {
+	if strings.HasPrefix(input, "*") {
 		id := strings.TrimSpace(input[1:])
-		base := service.NormalizeUsageRequestIDKey(id)
-		conditions = append(conditions, fmt.Sprintf("(request_id IN ($%d, $%d, $%d) OR upstream_request_id = $%d)", pos, pos+1, pos+2, pos+3))
-		return conditions, append(args, base, "client:"+base, "local:"+base, id)
+		if id == "" {
+			// Non-empty request_id filter with empty wildcard target must fail closed
+			// rather than dropping the predicate (important for both reads and cleanup deletes).
+			return append(conditions, "FALSE"), args
+		}
+		pattern := "%" + escapeLikePattern(id) + "%"
+		if includeUpstream {
+			conditions = append(conditions, fmt.Sprintf("(request_id ILIKE $%d OR response_request_id ILIKE $%d OR client_request_id ILIKE $%d OR response_msg_id ILIKE $%d OR upstream_request_id ILIKE $%d)", pos, pos, pos, pos, pos))
+		} else {
+			conditions = append(conditions, fmt.Sprintf("(request_id ILIKE $%d OR response_request_id ILIKE $%d OR client_request_id ILIKE $%d OR response_msg_id ILIKE $%d)", pos, pos, pos, pos))
+		}
+		return conditions, append(args, pattern)
 	}
-	pattern := "%" + escapeLikePattern(input) + "%"
 	if strings.HasPrefix(input, "^") {
 		id := strings.TrimSpace(input[1:])
 		base := service.NormalizeUsageRequestIDKey(id)
-		conditions = append(conditions, fmt.Sprintf("(request_id ILIKE $%d OR request_id ILIKE $%d OR request_id ILIKE $%d OR upstream_request_id ILIKE $%d)", pos, pos+1, pos+2, pos+3))
+		if id == "" || base == "" {
+			return append(conditions, "FALSE"), args
+		}
+		clientCond := fmt.Sprintf("client_request_id LIKE $%d", pos)
+		if id != base {
+			clientCond = fmt.Sprintf("(client_request_id LIKE $%d OR client_request_id LIKE $%d)", pos, pos+3)
+		}
+		if includeUpstream {
+			conditions = append(conditions, fmt.Sprintf("(request_id LIKE $%d OR request_id LIKE $%d OR request_id LIKE $%d OR response_request_id LIKE $%d OR %s OR response_msg_id LIKE $%d OR upstream_request_id LIKE $%d)", pos, pos+1, pos+2, pos+3, clientCond, pos+3, pos+3))
+		} else {
+			conditions = append(conditions, fmt.Sprintf("(request_id LIKE $%d OR request_id LIKE $%d OR request_id LIKE $%d OR response_request_id LIKE $%d OR %s OR response_msg_id LIKE $%d)", pos, pos+1, pos+2, pos+3, clientCond, pos+3))
+		}
 		return conditions, append(args, escapeLikePattern(base)+"%", escapeLikePattern("client:"+base)+"%", escapeLikePattern("local:"+base)+"%", escapeLikePattern(id)+"%")
 	}
-	conditions = append(conditions, fmt.Sprintf("(request_id ILIKE $%d OR upstream_request_id ILIKE $%d)", pos, pos))
-	return conditions, append(args, pattern)
+	id := input
+	if strings.HasPrefix(input, "=") {
+		id = strings.TrimSpace(input[1:])
+	}
+	base := service.NormalizeUsageRequestIDKey(id)
+	if id == "" || base == "" {
+		return append(conditions, "FALSE"), args
+	}
+	clientCond := fmt.Sprintf("client_request_id = $%d", pos)
+	if id != base {
+		clientCond = fmt.Sprintf("client_request_id IN ($%d, $%d)", pos, pos+3)
+	}
+	if includeUpstream {
+		conditions = append(conditions, fmt.Sprintf("(request_id IN ($%d, $%d, $%d) OR response_request_id = $%d OR %s OR response_msg_id = $%d OR upstream_request_id = $%d)", pos, pos+1, pos+2, pos+3, clientCond, pos+3, pos+3))
+	} else {
+		conditions = append(conditions, fmt.Sprintf("(request_id IN ($%d, $%d, $%d) OR response_request_id = $%d OR %s OR response_msg_id = $%d)", pos, pos+1, pos+2, pos+3, clientCond, pos+3))
+	}
+	return conditions, append(args, base, "client:"+base, "local:"+base, id)
 }
 
 func upstreamModelMismatchCondition(column string, mismatch bool) string {
@@ -202,10 +253,46 @@ func shouldUseFastUsageLogTotal(filters UsageLogFilters) bool {
 	return filters.UserID == 0 && filters.APIKeyID == 0 && filters.AccountID == 0
 }
 
-func (r *usageLogRepository) listUsageLogsWithPagination(ctx context.Context, whereClause string, args []any, params pagination.PaginationParams) ([]service.UsageLog, *pagination.PaginationResult, error) {
+// usageListTotalCacheExtra is the identity of one list total: the WHERE text and its arguments, with times in a
+// fixed form so equal windows always produce the same key.
+func usageListTotalCacheExtra(whereClause string, args []any) string {
+	parts := make([]string, 0, len(args)+1)
+	parts = append(parts, whereClause)
+	for _, arg := range args {
+		switch v := arg.(type) {
+		case time.Time:
+			parts = append(parts, v.UTC().Format(time.RFC3339Nano))
+		default:
+			parts = append(parts, fmt.Sprint(v))
+		}
+	}
+	return strings.Join(parts, "\x1f")
+}
+
+// listUsageLogsWithPagination lists one page with its exact total. cacheTotalForUser > 0 serves the total
+// through the stats cache on behalf of that user (the user a user's own list is scoped to); 0 counts live.
+func (r *usageLogRepository) listUsageLogsWithPagination(ctx context.Context, whereClause string, args []any, params pagination.PaginationParams, cacheTotalForUser int64) ([]service.UsageLog, *pagination.PaginationResult, error) {
 	countQuery := "SELECT COUNT(*) FROM usage_logs " + whereClause
+	countTotal := func(ctx context.Context) (int64, error) {
+		var n int64
+		if err := scanSingleRow(ctx, r.sql, countQuery, args, &n); err != nil {
+			return 0, err
+		}
+		return n, nil
+	}
 	var total int64
-	if err := scanSingleRow(ctx, r.sql, countQuery, args, &total); err != nil {
+	var err error
+	if cacheTotalForUser > 0 {
+		// The user is already part of Extra (it is a WHERE argument), so naming it in the key as well changes no
+		// answer and cannot mix users up. It is what makes this COUNT, the heaviest query of the usage page,
+		// an end-user aggregate: it now goes through the per-user concurrency gate like the others.
+		total, err = loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+			Query: "usage_list_total", UserID: cacheTotalForUser, Extra: usageListTotalCacheExtra(whereClause, args),
+		}, countTotal)
+	} else {
+		total, err = countTotal(ctx)
+	}
+	if err != nil {
 		return nil, nil, err
 	}
 
@@ -470,7 +557,11 @@ func (r *usageLogRepository) loadAccounts(ctx context.Context, ids []int64, comp
 			return nil, err
 		}
 		for _, m := range models {
-			out[m.ID] = accountEntityToService(m)
+			account, convErr := accountEntityToService(m)
+			if convErr != nil {
+				return nil, convErr
+			}
+			out[m.ID] = account
 		}
 		return out, nil
 	}
@@ -479,7 +570,11 @@ func (r *usageLogRepository) loadAccounts(ctx context.Context, ids []int64, comp
 		return nil, err
 	}
 	for _, m := range models {
-		out[m.ID] = accountEntityToService(m)
+		account, convErr := accountEntityToService(m)
+		if convErr != nil {
+			return nil, convErr
+		}
+		out[m.ID] = account
 	}
 	return out, nil
 }
@@ -588,9 +683,13 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		billingTier               sql.NullString
 		billingMode               sql.NullString
 		accountStatsCost          sql.NullFloat64
+		responseRequestID         sql.NullString
+		clientRequestID           sql.NullString
+		responseMsgID             sql.NullString
 		upstreamRequestID         sql.NullString
 		sessionID                 sql.NullString
 		nativeCompactionV2        bool
+		serviceTierMultiplier     sql.NullFloat64
 		createdAt                 time.Time
 	)
 
@@ -654,9 +753,13 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		&billingTier,
 		&billingMode,
 		&accountStatsCost,
+		&responseRequestID,
+		&clientRequestID,
+		&responseMsgID,
 		&upstreamRequestID,
 		&sessionID,
 		&nativeCompactionV2,
+		&serviceTierMultiplier,
 		&createdAt,
 	); err != nil {
 		return nil, err
@@ -785,8 +888,21 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 	if billingMode.Valid {
 		log.BillingMode = &billingMode.String
 	}
+	if serviceTierMultiplier.Valid {
+		value := serviceTierMultiplier.Float64
+		log.ServiceTierMultiplier = &value
+	}
 	if accountStatsCost.Valid {
 		log.AccountStatsCost = &accountStatsCost.Float64
+	}
+	if responseRequestID.Valid {
+		log.ResponseRequestID = &responseRequestID.String
+	}
+	if clientRequestID.Valid {
+		log.ClientRequestID = &clientRequestID.String
+	}
+	if responseMsgID.Valid {
+		log.ResponseMsgID = &responseMsgID.String
 	}
 	if sessionID.Valid {
 		log.SessionID = &sessionID.String

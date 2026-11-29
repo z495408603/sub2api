@@ -5,7 +5,28 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
+
+func TestCacheCreationUsageAggregatePresence(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		total   int
+		present bool
+	}{
+		{`{}`, 0, false},
+		{`{"cache_creation_input_tokens":0}`, 0, true},
+		{`{"cache_creation_input_tokens":200}`, 200, true},
+		{`{"cache_creation_input_tokens":-1}`, 0, true},
+		{`{"input_tokens_details":{"cache_write_tokens":0},"cache_creation_input_tokens":200}`, 0, true},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			total, present := CacheCreationTokensFromUsage(gjson.Parse(tc.raw))
+			require.Equal(t, tc.total, total)
+			require.Equal(t, tc.present, present)
+		})
+	}
+}
 
 func TestAnthropicUsagePresenceCumulativeMerge(t *testing.T) {
 	var usage AnthropicUsage
@@ -81,4 +102,27 @@ func TestAnthropicUsagePresencePartialTTLAndSplitOnly(t *testing.T) {
 	require.Equal(t, 500, usage.CacheCreationInputTokens)
 	require.Equal(t, 0, *usage.CacheCreation.Ephemeral5mInputTokens)
 	require.Equal(t, 500, *usage.CacheCreation.Ephemeral1hInputTokens)
+}
+
+// A relay can re-serialize message_delta with a zero-valued input_tokens and no
+// cache counters at all. That placeholder must not erase the input reported by
+// message_start (#320); only a delta that restates the cache split carries an
+// authoritative explicit zero (#8407).
+func TestAnthropicUsagePresencePlaceholderZeroInputKeepsEarlierInput(t *testing.T) {
+	var usage AnthropicUsage
+	require.NoError(t, json.Unmarshal([]byte(`{"input_tokens":47168,"output_tokens":1,"cache_creation_input_tokens":787,"cache_read_input_tokens":186900}`), &usage))
+
+	var placeholder AnthropicUsage
+	require.NoError(t, json.Unmarshal([]byte(`{"input_tokens":0,"output_tokens":2876}`), &placeholder))
+	usage.Merge(placeholder)
+	require.Equal(t, 47168, usage.InputTokens)
+	require.Equal(t, 2876, usage.OutputTokens)
+	require.Equal(t, 787, usage.CacheCreationInputTokens)
+	require.Equal(t, 186900, usage.CacheReadInputTokens)
+
+	var cumulative AnthropicUsage
+	require.NoError(t, json.Unmarshal([]byte(`{"input_tokens":0,"output_tokens":33,"cache_creation_input_tokens":0,"cache_read_input_tokens":4004}`), &cumulative))
+	usage.Merge(cumulative)
+	require.Zero(t, usage.InputTokens)
+	require.Equal(t, 4004, usage.CacheReadInputTokens)
 }

@@ -16,12 +16,13 @@ import (
 )
 
 var (
-	ErrRedeemCodeNotFound  = infraerrors.NotFound("REDEEM_CODE_NOT_FOUND", "redeem code not found")
-	ErrRedeemCodeUsed      = infraerrors.Conflict("REDEEM_CODE_USED", "redeem code already used")
-	ErrRedeemCodeExpired   = infraerrors.Conflict("REDEEM_CODE_EXPIRED", "redeem code expired")
-	ErrInsufficientBalance = infraerrors.BadRequest("INSUFFICIENT_BALANCE", "insufficient balance")
-	ErrRedeemRateLimited   = infraerrors.TooManyRequests("REDEEM_RATE_LIMITED", "too many failed attempts, please try again later")
-	ErrRedeemCodeLocked    = infraerrors.Conflict("REDEEM_CODE_LOCKED", "redeem code is being processed, please try again")
+	ErrRedeemCodeNotFound        = infraerrors.NotFound("REDEEM_CODE_NOT_FOUND", "redeem code not found")
+	ErrRedeemCodeUsed            = infraerrors.Conflict("REDEEM_CODE_USED", "redeem code already used")
+	ErrRedeemCodeExpired         = infraerrors.Conflict("REDEEM_CODE_EXPIRED", "redeem code expired")
+	ErrInsufficientBalance       = infraerrors.BadRequest("INSUFFICIENT_BALANCE", "insufficient balance")
+	ErrRedeemRateLimited         = infraerrors.TooManyRequests("REDEEM_RATE_LIMITED", "too many failed attempts, please try again later")
+	ErrRedeemCodeLocked          = infraerrors.Conflict("REDEEM_CODE_LOCKED", "redeem code is being processed, please try again")
+	ErrRedeemCodeSubsiteMismatch = infraerrors.Forbidden("REDEEM_CODE_SUBSITE_MISMATCH", "this redeem code is restricted to its issuing subsite")
 )
 
 const (
@@ -231,12 +232,16 @@ func (s *RedeemService) GenerateCodes(ctx context.Context, req GenerateCodesRequ
 			return nil, fmt.Errorf("generate code: %w", err)
 		}
 
-		codes = append(codes, RedeemCode{
+		item := RedeemCode{
 			Code:   code,
 			Type:   codeType,
 			Value:  value,
 			Status: StatusUnused,
-		})
+		}
+		// 服务层显式补齐哈希：仓储也会再兜一层，但生成回执与「只落哈希」的
+		// 不变量不应依赖具体仓储实现。
+		item.EnsureCodeHash()
+		codes = append(codes, item)
 	}
 
 	// 批量插入
@@ -270,6 +275,9 @@ func (s *RedeemService) CreateCode(ctx context.Context, code *RedeemCode) error 
 	if code.IsExpired() {
 		return ErrRedeemCodeExpired
 	}
+	// 卡密本体只以哈希形式落库；明文留在入参对象里供本次流程使用（例如支付
+	// 履约随后要按履约码兑换）。
+	code.EnsureCodeHash()
 
 	if err := s.redeemRepo.Create(ctx, code); err != nil {
 		return fmt.Errorf("create redeem code: %w", err)
@@ -437,6 +445,23 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 		return nil, fmt.Errorf("get redeem code: %w", err)
 	}
 
+	// 分站卡密归属隔离校验：在暴露过期/已用状态前先做硬隔离（主站码不触发额外查库）。
+	if redeemCode.SubsiteID != nil {
+		if s.userRepo == nil {
+			return nil, ErrRedeemCodeSubsiteMismatch
+		}
+		user, userErr := s.userRepo.GetByID(ctx, userID)
+		if userErr != nil {
+			return nil, fmt.Errorf("get user: %w", userErr)
+		}
+		if user == nil || user.SubsiteID == nil || *user.SubsiteID != *redeemCode.SubsiteID {
+			if rateLimitPolicy == enforceRedeemRateLimit {
+				s.incrementRedeemErrorCount(ctx, userID)
+			}
+			return nil, ErrRedeemCodeSubsiteMismatch
+		}
+	}
+
 	// 检查兑换码状态和码本身的过期时间
 	if redeemCode.IsExpired() {
 		if rateLimitPolicy == enforceRedeemRateLimit {
@@ -453,8 +478,11 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 	// Crypto payment codes created by earlier builds had the ordinary balance
 	// type. Keep the public endpoint from exposing those legacy deterministic
 	// identities after the new dedicated payment type is introduced.
+	//
+	// 迁移 328 之后库里没有明文，这里只能看「调用方输入的卡密」：命中同一条
+	// 兑换记录的输入必然是同一个字符串，语义不变，也不会再读明文列。
 	if rateLimitPolicy != paymentFulfillmentRedeem &&
-		strings.HasPrefix(strings.ToLower(strings.TrimSpace(redeemCode.Code)), "crypto-") {
+		strings.HasPrefix(strings.ToLower(NormalizeRedeemCode(code)), "crypto-") {
 		return nil, ErrRedeemCodeUsed
 	}
 
@@ -471,12 +499,6 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 		}
 	default:
 		return nil, unsupportedRedeemTypeError(redeemCode.Type)
-	}
-
-	// 获取用户信息
-	_, err = s.userRepo.GetByID(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("get user: %w", err)
 	}
 
 	// 使用数据库事务保证兑换码标记与权益发放的原子性
@@ -499,6 +521,9 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 	}
 
 	// 执行兑换逻辑（兑换码已被锁定，此时可安全操作）
+	// debtApplied 记录本次到账里被用来抵扣历史欠款的部分：这部分不进可用余额，
+	// 也不产生实时余额增量。
+	var debtApplied float64
 	switch redeemCode.Type {
 	case RedeemTypeBalance, RedeemTypePaymentBalance:
 		amount := redeemCode.Value
@@ -509,8 +534,21 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 			if err := s.redeemUserRepo.ApplyRedeemBalanceAdjustment(txCtx, userID, amount); err != nil {
 				return nil, fmt.Errorf("update user balance: %w", err)
 			}
-		} else if err := s.userRepo.UpdateBalance(txCtx, userID, amount); err != nil {
-			return nil, fmt.Errorf("update user balance: %w", err)
+		} else {
+			// 充值到账先抵扣历史欠款（清零前的负余额），与入账同一事务：
+			// 抵扣失败则整笔回滚，不会出现「到账了但欠款没扣」。
+			// 欠款台账只落掩码：库里没有明文之后，source_id 不能再是卡密本体，
+			// 否则「卡密哈希化」被这张财务表整体绕过。
+			applied, err := payDownUserDebt(txCtx, s.entClient, userID, amount, DebtClawbackSourceRedeemCode, redeemCode.MaskedCode())
+			if err != nil {
+				return nil, fmt.Errorf("collect user debt: %w", err)
+			}
+			debtApplied = applied
+			if credited := amount - applied; credited > 0 {
+				if err := s.userRepo.UpdateBalance(txCtx, userID, credited); err != nil {
+					return nil, fmt.Errorf("update user balance: %w", err)
+				}
+			}
 		}
 
 	case RedeemTypeConcurrency:
@@ -530,7 +568,8 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 		validityDays := redeemCode.ValidityDays
 		if validityDays < 0 {
 			// 负数天数：缩短订阅，减到 0 则取消订阅
-			if err := s.reduceOrCancelSubscription(txCtx, userID, *redeemCode.GroupID, -validityDays, redeemCode.Code); err != nil {
+			// 订阅备注同样只写掩码，避免明文卡密被抄进订阅表。
+			if err := s.reduceOrCancelSubscription(txCtx, userID, *redeemCode.GroupID, -validityDays, redeemCode.MaskedCode()); err != nil {
 				return nil, fmt.Errorf("reduce or cancel subscription: %w", err)
 			}
 		} else {
@@ -542,7 +581,7 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 				GroupID:      *redeemCode.GroupID,
 				ValidityDays: validityDays,
 				AssignedBy:   0, // 系统分配
-				Notes:        fmt.Sprintf("通过兑换码 %s 兑换", redeemCode.Code),
+				Notes:        fmt.Sprintf("通过兑换码 %s 兑换", redeemCode.MaskedCode()),
 			})
 			if err != nil {
 				return nil, fmt.Errorf("assign or extend subscription: %w", err)
@@ -562,15 +601,16 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 			s.billingCacheService,
 			userID,
 			fmt.Sprintf("redeem:%d:user:%d", redeemCode.ID, userID),
-			redeemCode.Value,
+			redeemCode.Value-debtApplied,
 		)
 	}
 
 	// 事务提交成功后失效缓存
 	s.invalidateRedeemCaches(ctx, userID, redeemCode)
 
-	// 余额类正数兑换码触发邀请返利（best-effort，失败不影响兑换结果）
-	if redeemCode.Type == RedeemTypeBalance && redeemCode.Value > 0 {
+	// 余额类正数兑换码触发邀请返利（best-effort，失败不影响兑换结果）。
+	// 分站长自发卡密（subsite_id != nil）严禁触发邀请返利，避免站长用自有余额自刷套利循环。
+	if redeemCode.Type == RedeemTypeBalance && redeemCode.Value > 0 && redeemCode.SubsiteID == nil {
 		s.tryAccrueAffiliateRebateForRedeem(ctx, userID, redeemCode.Value)
 	}
 

@@ -18,6 +18,7 @@ func RegisterCryptoRoutes(
 	cryptoHandler *handler.CryptoHandler,
 	depositHandler *handler.CryptoDepositHandler,
 	jwtAuth middleware.JWTAuthMiddleware,
+	keyRotationGate middleware.KeyRotationGateMiddleware,
 	settingService *service.SettingService,
 	panelRateLimiter *middleware.PanelRateLimiter,
 ) {
@@ -29,10 +30,13 @@ func RegisterCryptoRoutes(
 	authenticated.Use(cryptoHandler.CryptoUserAccess)
 	authenticated.Use(middleware.BackendModeUserGuard(settingService))
 	authenticated.Use(panelRateLimiter.Global())
+	// 密钥轮换门禁：USDT / 链上充值入口（地址、充值说明、充值记录）全部拦截。
+	applyKeyRotationGate(authenticated, keyRotationGate)
 	{
 		authenticated.GET("/deposit-addresses", cryptoHandler.GetDepositAddresses)
 		if depositHandler != nil {
 			authenticated.GET("/deposit-info", depositHandler.GetDepositInfo)
+			authenticated.GET("/deposit-network-status", depositHandler.GetDepositNetworkStatus)
 			authenticated.GET("/deposit-history", depositHandler.GetDepositHistory)
 		}
 	}
@@ -58,8 +62,10 @@ func RegisterCryptoAdminRoutes(admin *gin.RouterGroup, cryptoHandler *handler.Cr
 		crypto.GET("/addresses", cryptoHandler.AdminListAddresses)
 		crypto.GET("/address-owners", cryptoHandler.AdminAddressOwners)
 		crypto.POST("/addresses/:id/status", cryptoHandler.AdminSetAddressStatus)
+		crypto.POST("/addresses/:id/rotate", cryptoHandler.AdminRotateAddress)
 		crypto.POST("/addresses/:id/export-private-key", cryptoHandler.AdminExportAddressPrivateKey)
 		crypto.GET("/sweep/plan", cryptoHandler.AdminSweepPlan)
+		crypto.GET("/sweep/readiness", cryptoHandler.AdminSweepReadiness)
 		crypto.POST("/sweep/run", cryptoHandler.AdminRunSweep)
 		crypto.GET("/sweep/runs", cryptoHandler.AdminSweepRuns)
 		crypto.GET("/sweep/runs/:id", cryptoHandler.AdminSweepRunStatus)
@@ -83,6 +89,22 @@ func RegisterCryptoAdminRoutes(admin *gin.RouterGroup, cryptoHandler *handler.Cr
 		crypto.GET("/hot-wallet", cryptoHandler.AdminHotWalletStatus)
 		crypto.GET("/hot-wallet/address", cryptoHandler.AdminHotWalletAddress)
 		crypto.GET("/deposits.csv", cryptoHandler.AdminExportDeposits)
+		// Signer shard (SLIP-39/Shamir 2-of-3) endpoints. Share B/C never
+		// reaches the server: setup/verify only ever receive share A plus the
+		// browser-held data key commitment.
+		crypto.GET("/signer/status", cryptoHandler.AdminSignerStatus)
+		crypto.GET("/signer/risk-notice", cryptoHandler.AdminSignerRiskNotice)
+		crypto.POST("/signer/setup", cryptoHandler.AdminSignerSetup)
+		crypto.POST("/signer/resplit", cryptoHandler.AdminSignerResplit)
+		crypto.POST("/signer/verify-share", cryptoHandler.AdminSignerVerifyShare)
+		// Unlocking keeps the data key resident only for the bounded 15-minute
+		// lease; it still requires a recovery share plus a freshly typed code.
+		crypto.POST("/signer/unlock", cryptoHandler.AdminSignerUnlock)
+		crypto.POST("/signer/auto-sweep", cryptoHandler.AdminSignerAutoSweep)
+		// Moving a pinned sweep destination is deliberately not part of the
+		// generic config save: it needs a fresh code, the risk phrase and an
+		// explicit acknowledgement, and it is the only audited destination path.
+		crypto.POST("/signer/sweep-destination", cryptoHandler.AdminUpdateSweepDestination)
 		crypto.POST("/rpc/test", cryptoHandler.AdminTestRPC)
 		crypto.GET("/rpc/candidates", cryptoHandler.AdminChainlistCandidates)
 		crypto.POST("/rpc/auto-pick", cryptoHandler.AdminAutoPickRPC)

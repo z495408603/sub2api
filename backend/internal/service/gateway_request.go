@@ -155,6 +155,99 @@ func clearGatewayRequestRanges(parsed *ParsedRequest) {
 	parsed.inputRange = missingJSONRange()
 }
 
+// gatewayBodyView is everything parseGatewayRequestCurrentBody derives from one
+// body: the scalars and the three raw ranges. A ParsedRequest keeps the view of the
+// last body it parsed successfully, so that ReplaceBody / CloneForBody called with
+// byte-identical content restore it instead of validating and scanning the whole
+// body again. A no-op rewrite hands the very same bytes back, and one Anthropic
+// forward does that a dozen times (profile: 87% of parseGatewayRequestCurrentBody).
+//
+// Restoring is exactly what re-parsing would do: the parse is a pure function of
+// (bytes, protocol), including the [1m] model rewrite, which is idempotent (the view
+// records the body AFTER that rewrite). The view is only created by a successful parse,
+// is dropped before every parse (a failed parse leaves none, so the same bad body is
+// validated again and fails again), and remembers the slice it was derived from, so
+// writing Body directly cannot revive a stale view.
+//
+// Same slice means same bytes: slices handed around the gateway are never modified in
+// place (the contract RequestBodyTop already depends on, guarded by
+// TestRequestBodyTopContractNoInPlaceBodyRewrites). A different slice with the same
+// content is compared byte for byte, which does not rely on that.
+type gatewayBodyView struct {
+	body     []byte // the exact bytes the fields below were derived from; empty means no view
+	protocol string
+
+	model           string
+	stream          bool
+	metadataUserID  string
+	hasSystem       bool
+	thinkingEnabled bool
+	outputEffort    string
+	speed           string
+	maxTokens       int
+	systemRange     jsonRange
+	messagesRange   jsonRange
+	inputRange      jsonRange
+}
+
+// captureBodyView records the view of the body parsed last. Call it only after a
+// successful parse, with the final (post-normalization) body in parsed.Body.
+func (p *ParsedRequest) captureBodyView() {
+	p.view = gatewayBodyView{
+		body:            p.Body.Bytes(),
+		protocol:        p.protocol,
+		model:           p.Model,
+		stream:          p.Stream,
+		metadataUserID:  p.MetadataUserID,
+		hasSystem:       p.HasSystem,
+		thinkingEnabled: p.ThinkingEnabled,
+		outputEffort:    p.OutputEffort,
+		speed:           p.Speed,
+		maxTokens:       p.MaxTokens,
+		systemRange:     p.systemRange,
+		messagesRange:   p.messagesRange,
+		inputRange:      p.inputRange,
+	}
+}
+
+// reuseBodyView restores the derived fields from the view when the current Body is
+// byte-identical to the body the view was derived from. It reports whether it did.
+func (p *ParsedRequest) reuseBodyView(protocol string) bool {
+	v := &p.view
+	body := p.Body.Bytes()
+	if len(v.body) == 0 || v.protocol != protocol || !sameBodyBytes(v.body, body) {
+		return false
+	}
+	p.protocol = protocol
+	p.Model = v.model
+	p.Stream = v.stream
+	p.MetadataUserID = v.metadataUserID
+	p.HasSystem = v.hasSystem
+	p.ThinkingEnabled = v.thinkingEnabled
+	p.OutputEffort = v.outputEffort
+	p.Speed = v.speed
+	p.MaxTokens = v.maxTokens
+	p.systemRange = v.systemRange
+	p.messagesRange = v.messagesRange
+	p.inputRange = v.inputRange
+	// Same bytes, possibly another array: follow the current slice so the view does
+	// not keep the old one alive.
+	v.body = body
+	return true
+}
+
+// sameBodyBytes reports whether a and b hold the same bytes: the same slice (data pointer and length,
+// the identity RequestBodyTop keys on) or equal content.
+func sameBodyBytes(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 || unsafe.SliceData(a) == unsafe.SliceData(b) {
+		return true
+	}
+	return bytes.Equal(a, b)
+}
+
 func setGatewayRequestRanges(parsed *ParsedRequest, protocol string, jsonStr string) {
 	if parsed == nil {
 		return
@@ -187,6 +280,17 @@ const claudeCodeLongContextModelSuffix = "[1m]"
 
 // Claude Code treats [1m] as a client-side context selector and normally removes it
 // before provider requests. Normalize leaked suffixes, including its duplicated form.
+//
+// NormalizeClaudeCodeLongContextModel 剥掉 Claude Code 的 [1m] 上下文选择后缀。
+//
+// Claude Code 把它当成客户端语法，正常情况下自己会剥；但它也会出现在手动
+// /model 输入的模型名里，直接送到上游就是 404/400。OpenAI 兼容入口
+// （OpenAIGatewayHandler.Messages）不经过 ParseGatewayRequest，必须显式调用
+// 这里，否则 gpt-6-astra[1M] 会被当成一个不存在的模型名。
+func NormalizeClaudeCodeLongContextModel(model string) string {
+	return normalizeClaudeCodeLongContextModel(model)
+}
+
 func normalizeClaudeCodeLongContextModel(model string) string {
 	for len(model) > len(claudeCodeLongContextModelSuffix) &&
 		strings.EqualFold(model[len(model)-len(claudeCodeLongContextModelSuffix):], claudeCodeLongContextModelSuffix) {
@@ -200,6 +304,9 @@ func parseGatewayRequestCurrentBody(parsed *ParsedRequest, protocol string) erro
 	if parsed == nil || parsed.Body == nil {
 		return fmt.Errorf("empty request body")
 	}
+	// Whatever view the previous body had is void from here on; a view is only
+	// recorded once this parse has succeeded.
+	parsed.view = gatewayBodyView{}
 
 	bodyBytes := parsed.Body.Bytes()
 	// Keep the hard JSON validity gate: callers rely on rejecting malformed
@@ -222,6 +329,7 @@ func parseGatewayRequestCurrentBody(parsed *ParsedRequest, protocol string) erro
 		return ErrDuplicateModelField
 	}
 
+	rewritten := false
 	if scan.modelSet {
 		if scan.modelType != '"' {
 			return fmt.Errorf("invalid model field type")
@@ -237,6 +345,7 @@ func parseGatewayRequestCurrentBody(parsed *ParsedRequest, protocol string) erro
 				parsed.Body.Replace(normalizedBody)
 				bodyBytes = normalizedBody
 				parsed.Model = normalizedModel
+				rewritten = true
 				// 模型名改写会改变字节偏移，range 必须基于新 body 重算。
 				if scan, err = scanGatewayRequestTopLevel(bodyBytes); err != nil {
 					return DescribeInvalidJSON(bodyBytes)
@@ -270,6 +379,14 @@ func parseGatewayRequestCurrentBody(parsed *ParsedRequest, protocol string) erro
 	}
 
 	applyGatewayRequestRanges(parsed, protocol, scan)
+	// A view has to be what parsing these exact bytes would give. A parse that rewrote the body
+	// (the [1m] suffix) is not: Model was read before the rewrite, and sjson writes invalid UTF-8
+	// back as U+FFFD, so parsing the rewritten bytes again reads another Model. No view then; the
+	// next ReplaceBody / CloneForBody of those bytes parses them in full, and records a view of
+	// that parse.
+	if !rewritten {
+		parsed.captureBodyView()
+	}
 	return nil
 }
 
@@ -291,7 +408,15 @@ func applyGatewayRequestRanges(parsed *ParsedRequest, protocol string, scan gate
 	}
 }
 
+// refreshGatewayRequestRanges brings the derived fields of parsed in line with its
+// current Body. When Body is byte-identical to the body of the last successful
+// parse, that parse's result is restored instead of validating and scanning again.
+// Every other body, including every body that differs by a single byte, takes the
+// full parse (validity gate included).
 func refreshGatewayRequestRanges(parsed *ParsedRequest, protocol string) error {
+	if parsed != nil && parsed.reuseBodyView(protocol) {
+		return nil
+	}
 	return parseGatewayRequestCurrentBody(parsed, protocol)
 }
 
@@ -339,10 +464,11 @@ type ParsedRequest struct {
 	MaxTokens       int             // max_tokens 值（用于探测请求拦截）
 	SessionContext  *SessionContext // 可选：请求上下文区分因子（nil 时行为不变）
 
-	protocol      string    // 当前 Body 的协议格式，用于 Body 替换后刷新 raw range
-	systemRange   jsonRange // system/systemInstruction.parts 的 raw JSON 范围，绑定 Body 当前内容
-	messagesRange jsonRange // messages/contents 的 raw JSON 范围，绑定 Body 当前内容
-	inputRange    jsonRange // Responses API input 的 raw JSON 范围，绑定 Body 当前内容
+	protocol      string          // 当前 Body 的协议格式，用于 Body 替换后刷新 raw range
+	systemRange   jsonRange       // system/systemInstruction.parts 的 raw JSON 范围，绑定 Body 当前内容
+	messagesRange jsonRange       // messages/contents 的 raw JSON 范围，绑定 Body 当前内容
+	inputRange    jsonRange       // Responses API input 的 raw JSON 范围，绑定 Body 当前内容
+	view          gatewayBodyView // 上一次成功解析的结果，Body 字节不变时 ReplaceBody/CloneForBody 直接复用
 
 	// GroupID 请求所属分组 ID（来自 API Key）
 	GroupID *int64
@@ -458,6 +584,8 @@ func (p *ParsedRequest) SystemValue() (any, bool) {
 }
 
 // CloneForBody 为单次账号尝试创建独立 body 视图，避免 failover 复用已改写的 ParsedRequest。
+// body 与 p 上次成功解析的字节完全相同时（failover 循环里的常态）直接带走解析结果，
+// 不再整段校验/重扫；其余 body 照旧完整解析。
 func (p *ParsedRequest) CloneForBody(body []byte) (*ParsedRequest, error) {
 	if p == nil {
 		return nil, fmt.Errorf("parse request: empty request")
@@ -472,6 +600,8 @@ func (p *ParsedRequest) CloneForBody(body []byte) (*ParsedRequest, error) {
 }
 
 // ReplaceBody 统一刷新当前 body 和 raw range，保证后续 helper 读取的是最新请求体。
+// data 与上次成功解析的字节完全相同时（空操作改写原样返回同一个切片）直接复用解析结果，
+// 派生字段照样被恢复成该 body 的解析值；其余 data 完整解析（有效性校验照旧）。
 func (p *ParsedRequest) ReplaceBody(data []byte) error {
 	if p == nil {
 		return fmt.Errorf("parse request: empty request")
@@ -486,6 +616,23 @@ func (p *ParsedRequest) ReplaceBody(data []byte) error {
 		return err
 	}
 	return nil
+}
+
+// ReleaseBody clears both Body and the cached gatewayBodyView slice while
+// cloning retained scalar string fields so no backing array of the request
+// body remains pinned during active streaming.
+func (p *ParsedRequest) ReleaseBody() {
+	if p == nil {
+		return
+	}
+	p.Model = strings.Clone(p.Model)
+	p.MetadataUserID = strings.Clone(p.MetadataUserID)
+	p.OutputEffort = strings.Clone(p.OutputEffort)
+	p.Speed = strings.Clone(p.Speed)
+	if p.Body != nil {
+		p.Body.Replace(nil)
+	}
+	p.view = gatewayBodyView{}
 }
 
 // sliceRawFromBody 返回 Result.Raw 对应的原始字节切片。
@@ -559,16 +706,68 @@ func stripEmptyTextBlocksFromSlice(blocks []any) ([]any, bool) {
 	return result, true
 }
 
+// containsEmptyTextMember reports whether body contains an empty text member in one of the four
+// spellings the old pre-filter listed, `"text":""`, `"text": ""`, `"text" : ""` and `"text" :""`
+// (one optional space before the colon, one after). It has the truth value of four bytes.Contains
+// calls, but those start every search at a quote, the commonest byte of a JSON body, so bytes.Index
+// spends its time restarting; here the search runs on the 'x' of "text", which in a request is
+// mostly the 'x' of "text" itself, and looks at the bytes around each one. A body that is full of
+// 'x' (hex, a padded string) would make that slower than the plain searches, so after enough misses
+// at a high enough rate the rest of the body goes to them.
+func containsEmptyTextMember(body []byte) bool {
+	misses := 0
+	for off := 0; ; {
+		i := bytes.IndexByte(body[off:], 'x')
+		if i < 0 {
+			return false
+		}
+		x := off + i
+		off = x + 1
+		if emptyTextMemberAround(body, x) {
+			return true
+		}
+		// more than one miss per 64 bytes scanned: the anchor is not skipping anything
+		if misses++; misses >= 64 && misses > off>>6 {
+			// a match not yet looked at has its 'x' at off or later, so it starts at off-3 or later
+			return containsEmptyTextMemberPlain(body[off-3:])
+		}
+	}
+}
+
+// emptyTextMemberAround: is the 'x' at body[x] the one of an empty `"text"` member?
+func emptyTextMemberAround(body []byte, x int) bool {
+	// the key is "text": quote, t, e, x, t, quote
+	if x < 3 || x+3 > len(body) || string(body[x-3:x+3]) != `"text"` {
+		return false
+	}
+	j := x + 3
+	if j < len(body) && body[j] == ' ' {
+		j++
+	}
+	if j >= len(body) || body[j] != ':' {
+		return false
+	}
+	j++
+	if j < len(body) && body[j] == ' ' {
+		j++
+	}
+	return j+1 < len(body) && body[j] == '"' && body[j+1] == '"'
+}
+
+// containsEmptyTextMemberPlain is the four-search form containsEmptyTextMember stands for.
+func containsEmptyTextMemberPlain(body []byte) bool {
+	return bytes.Contains(body, patternEmptyText) ||
+		bytes.Contains(body, patternEmptyTextSpaced) ||
+		bytes.Contains(body, patternEmptyTextSp1) ||
+		bytes.Contains(body, patternEmptyTextSp2)
+}
+
 // StripEmptyTextBlocks removes empty text blocks from the request body (including nested tool_result content).
 // This is a lightweight pre-filter for the initial request path to prevent upstream 400 errors.
 // Returns the original body unchanged if no empty text blocks are found.
 func StripEmptyTextBlocks(body []byte) []byte {
 	// Fast path: check if body contains empty text patterns
-	hasEmptyTextBlock := bytes.Contains(body, patternEmptyText) ||
-		bytes.Contains(body, patternEmptyTextSpaced) ||
-		bytes.Contains(body, patternEmptyTextSp1) ||
-		bytes.Contains(body, patternEmptyTextSp2)
-	if !hasEmptyTextBlock {
+	if !containsEmptyTextMember(body) {
 		return body
 	}
 
@@ -676,10 +875,7 @@ func FilterThinkingBlocksForRetry(body []byte, mappedModel string) []byte {
 
 	// Check for empty text blocks: {"type":"text","text":""}
 	// These cause upstream 400: "text content blocks must be non-empty"
-	hasEmptyTextBlock := bytes.Contains(body, patternEmptyText) ||
-		bytes.Contains(body, patternEmptyTextSpaced) ||
-		bytes.Contains(body, patternEmptyTextSp1) ||
-		bytes.Contains(body, patternEmptyTextSp2)
+	hasEmptyTextBlock := containsEmptyTextMember(body)
 
 	// Fast path: nothing to process
 	if !hasThinkingContent && !hasEmptyContent && !hasEmptyTextBlock {
@@ -935,6 +1131,13 @@ func removeThinkingDependentContextStrategies(body []byte) []byte {
 // claude package 的该常量含义。
 const anthropicBetaContextManagementToken = "context-management-2025-06-27"
 
+// anthropicBetaCompactToken 是 context_management 的第二种授权 beta。
+// compact_20260112 是 context_management.edits 里的压缩触发器（官方 beta
+// `compact-2026-01-12`），客户端只带这个 token 时上游同样接受 context_management。
+// 若只认 context-management-2025-06-27，该字段会被剥掉：上游收不到 trigger，
+// compaction 永不触发，stop_reason 从 "compaction" 退化成 "end_turn"（P1 beta compact）。
+const anthropicBetaCompactToken = "compact-2026-01-12"
+
 // sanitizeAnthropicBodyForBetaTokens 是对 Anthropic 直连路径上 body↔beta header
 // **能力维度**对称约束的统一实现，与 Bedrock 路径的
 // `sanitizeBedrockFieldsForBetaTokens` 对称。
@@ -943,7 +1146,8 @@ const anthropicBetaContextManagementToken = "context-management-2025-06-27"
 //   - context_management 是 Claude Code CLI 2.1.87+ 默认携带的 beta 字段
 //     （含 clear_thinking_20251015 等清理策略）
 //   - 其被 Anthropic 上游接受的前提是 anthropic-beta header 含
-//     `context-management-2025-06-27`
+//     `context-management-2025-06-27`，或含 `compact-2026-01-12`
+//     （compact_20260112 压缩触发器专用授权，见 anthropicBetaCompactToken）
 //   - 若两侧不一致上游 Pydantic schema 拒收：
 //     "context_management: Extra inputs are not permitted"
 //
@@ -990,42 +1194,60 @@ func sanitizeAnthropicBodyForBetaTokens(body []byte, anthropicBetaHeader string)
 		return body, false
 	}
 
+	// Only a field the header does not authorize can be stripped, and only if the body could
+	// carry it; both questions are answered without a gjson lookup per field
+	// (anthropic_beta_field_probe.go). A field those answers rule out is skipped, every other one
+	// goes through the original lookup below, unchanged. Deleting a field never makes another one
+	// appear, so the answer for the incoming body holds for every step.
+	maybe := anthropicBetaFieldsMaybeIn(body, anthropicBetaFieldsToStrip(anthropicBetaHeader))
+
 	changed := false
 
-	// context_management：需要 context-management beta。
-	if b, deleted := stripAnthropicBodyFieldUnlessBeta(
-		body, "context_management", anthropicBetaHeader, anthropicBetaContextManagementToken,
-	); deleted {
-		body, changed = b, true
+	// context_management：需要 context-management 或 compact beta。
+	if maybe&betaFieldContextManagement != 0 {
+		if b, deleted := stripAnthropicBodyFieldUnlessBeta(
+			body, "context_management", anthropicBetaHeader,
+			anthropicBetaContextManagementToken, anthropicBetaCompactToken,
+		); deleted {
+			body, changed = b, true
+		}
 	}
 
 	// thinking.block_binding：需要 thinking-binding-controls beta。
-	if b, deleted := stripAnthropicBodyFieldUnlessBeta(
-		body, "thinking.block_binding", anthropicBetaHeader, claude.BetaThinkingBindingControls,
-	); deleted {
-		body, changed = b, true
+	if maybe&betaFieldThinkingBlockBinding != 0 {
+		if b, deleted := stripAnthropicBodyFieldUnlessBeta(
+			body, "thinking.block_binding", anthropicBetaHeader, claude.BetaThinkingBindingControls,
+		); deleted {
+			body, changed = b, true
+		}
 	}
 
 	// fallbacks：server-side refusal fallback，仅接受 server-side-fallback beta。
-	if b, deleted := stripAnthropicBodyFieldUnlessBeta(
-		body, "fallbacks", anthropicBetaHeader, claude.BetaServerSideFallback,
-	); deleted {
-		body, changed = b, true
+	if maybe&betaFieldFallbacks != 0 {
+		if b, deleted := stripAnthropicBodyFieldUnlessBeta(
+			body, "fallbacks", anthropicBetaHeader, claude.BetaServerSideFallback,
+		); deleted {
+			body, changed = b, true
+		}
 	}
 
 	// fallback_credit_token：server-side-fallback 或（新旧任一）fallback-credit beta
 	// 任意一个即可保留。
-	if b, deleted := stripAnthropicBodyFieldUnlessBeta(
-		body, "fallback_credit_token", anthropicBetaHeader,
-		claude.BetaServerSideFallback, claude.BetaFallbackCredit, claude.BetaFallbackCreditLegacy,
-	); deleted {
-		body, changed = b, true
+	if maybe&betaFieldFallbackCreditToken != 0 {
+		if b, deleted := stripAnthropicBodyFieldUnlessBeta(
+			body, "fallback_credit_token", anthropicBetaHeader,
+			claude.BetaServerSideFallback, claude.BetaFallbackCredit, claude.BetaFallbackCreditLegacy,
+		); deleted {
+			body, changed = b, true
+		}
 	}
 
 	// messages[].output_config：mid-conversation-output-config beta 专属字段。
 	// 顶层 output_config / effort 不受该 beta 约束，本分支只净化消息内字段。
-	if b, deleted := stripAnthropicMessageOutputConfigUnlessBeta(body, anthropicBetaHeader); deleted {
-		body, changed = b, true
+	if maybe&betaFieldMessageOutputConfig != 0 {
+		if b, deleted := stripAnthropicMessageOutputConfigUnlessBeta(body, anthropicBetaHeader); deleted {
+			body, changed = b, true
+		}
 	}
 
 	return body, changed
@@ -1061,17 +1283,23 @@ func stripAnthropicBodyFieldUnlessBeta(body []byte, field, anthropicBetaHeader s
 // the existing context-management sanitizer so the latter's established
 // early-return behavior remains unchanged during rolling upgrades.
 func sanitizeAnthropicFallbackFields(body []byte, anthropicBetaHeader string) ([]byte, bool) {
+	// Same two-sided shortcut as sanitizeAnthropicBodyForBetaTokens, for the two fallback fields.
+	maybe := anthropicBetaFieldsMaybeIn(body, anthropicBetaFieldsToStrip(anthropicBetaHeader)&(betaFieldFallbacks|betaFieldFallbackCreditToken))
 	changed := false
-	if updated, deleted := stripAnthropicBodyFieldUnlessBeta(
-		body, "fallbacks", anthropicBetaHeader, claude.BetaServerSideFallback,
-	); deleted {
-		body, changed = updated, true
+	if maybe&betaFieldFallbacks != 0 {
+		if updated, deleted := stripAnthropicBodyFieldUnlessBeta(
+			body, "fallbacks", anthropicBetaHeader, claude.BetaServerSideFallback,
+		); deleted {
+			body, changed = updated, true
+		}
 	}
-	if updated, deleted := stripAnthropicBodyFieldUnlessBeta(
-		body, "fallback_credit_token", anthropicBetaHeader,
-		claude.BetaServerSideFallback, claude.BetaFallbackCredit, claude.BetaFallbackCreditLegacy,
-	); deleted {
-		body, changed = updated, true
+	if maybe&betaFieldFallbackCreditToken != 0 {
+		if updated, deleted := stripAnthropicBodyFieldUnlessBeta(
+			body, "fallback_credit_token", anthropicBetaHeader,
+			claude.BetaServerSideFallback, claude.BetaFallbackCredit, claude.BetaFallbackCreditLegacy,
+		); deleted {
+			body, changed = updated, true
+		}
 	}
 	return body, changed
 }
@@ -1385,10 +1613,15 @@ func FilterSignatureSensitiveBlocksForRetry(body []byte, mappedModel string) []b
 	return newBody
 }
 
-// filterThinkingBlocksInternal removes invalid thinking blocks from request
-// 策略：
-//   - 当 thinking.type 不是 "enabled"/"adaptive"：移除所有 thinking 相关块
-//   - 当 thinking.type 是 "enabled"/"adaptive"：仅移除缺失/无效 signature 的 thinking 块
+// filterThinkingBlocksInternal removes invalid thinking blocks from request.
+//
+// 策略（与顶层 thinking 参数无关）：
+//   - assistant 消息里「签名非空且非 dummy」的 thinking 块一律保留，交由上游验签：
+//     上游对历史 thinking 签名独立校验，顶层是否声明 thinking 不影响结论；把真实但
+//     非法的签名剥掉会让上游的 400 消失，客户端于是拿到 200 却看不到预期的
+//     "Invalid signature in thinking block" 报错（P0 不支持错误签名）。
+//   - 仅移除签名缺失 / 空串 / dummy 占位 的 thinking 块：保留对「客户端回传历史不带
+//     签名」（Claude Code 常见）的兼容，避免这类请求被上游 400。
 func filterThinkingBlocksInternal(body []byte, _ bool) []byte {
 	// Fast path: if body doesn't contain "thinking", skip parsing
 	if !bytes.Contains(body, []byte(`"type":"thinking"`)) &&
@@ -1399,18 +1632,15 @@ func filterThinkingBlocksInternal(body []byte, _ bool) []byte {
 		!bytes.Contains(body, []byte(`"thinking" :`)) {
 		return body
 	}
+	// History that only carries signed thinking blocks (the usual Claude Code
+	// replay) needs no rewrite; check the raw text before decoding everything.
+	if !thinkingFilterMayChange(body) {
+		return body
+	}
 
 	var req map[string]any
 	if err := json.Unmarshal(body, &req); err != nil {
 		return body
-	}
-
-	// Check if thinking is enabled
-	thinkingEnabled := false
-	if thinking, ok := req["thinking"].(map[string]any); ok {
-		if thinkType, ok := thinking["type"].(string); ok && (thinkType == "enabled" || thinkType == "adaptive") {
-			thinkingEnabled = true
-		}
 	}
 
 	messages, ok := req["messages"].([]any)
@@ -1444,9 +1674,14 @@ func filterThinkingBlocksInternal(body []byte, _ bool) []byte {
 			blockType, _ := blockMap["type"].(string)
 
 			if blockType == "thinking" || blockType == "redacted_thinking" {
-				// When thinking is enabled and this is an assistant message,
-				// only keep thinking blocks with valid signatures
-				if thinkingEnabled && role == "assistant" {
+				// Keep assistant thinking blocks that carry a non-empty, non-dummy
+				// signature so the upstream can validate it and reply with its own 400
+				// (e.g. "Invalid signature in thinking block") when the signature is foreign
+				// or invalid. Dropping such blocks silently turns that 400 into a 200
+				// and hides the real error from the client.
+				// Missing/empty/dummy signatures are still stripped to keep clients that
+				// omit the field (Claude Code history) from failing upstream.
+				if role == "assistant" {
 					signature, _ := blockMap["signature"].(string)
 					if signature != "" && signature != antigravity.DummyThoughtSignature {
 						newContent = append(newContent, block)

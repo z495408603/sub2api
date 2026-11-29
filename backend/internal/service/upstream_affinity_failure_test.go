@@ -25,6 +25,22 @@ func (s *failedAffinityCacheStub) InvalidateFailedSession(ctx context.Context, _
 	return nil
 }
 
+func TestUpstreamWaitLimitKeepsSessionAffinity(t *testing.T) {
+	cache := &failedAffinityCacheStub{}
+	account := &Account{ID: 1, Platform: PlatformDeepseek}
+	ctx := withUpstreamAttempts(context.Background())
+	state, ok := ctx.Value(upstreamAttemptContextKey{}).(*upstreamAttempts)
+	require.True(t, ok)
+
+	invalidateUpstreamAffinity(ctx, cache, nil, []string{"session"}, account,
+		&UpstreamFailoverError{StatusCode: 504, Reason: upstreamWaitLimitReason, NextAccountAction: NextAccountStop})
+	require.Empty(t, cache.invalidated, "the provider went silent on one request; the account is not at fault")
+	require.NotContains(t, state.failed, int64(1))
+
+	invalidateUpstreamAffinity(ctx, cache, nil, []string{"session"}, account, &UpstreamFailoverError{StatusCode: 502})
+	require.Equal(t, []string{"session"}, cache.invalidated, "other upstream failures still move the session")
+}
+
 func TestUpstreamPreferencesTriesUnusedBeforeBoundedFallback(t *testing.T) {
 	ctx := withUpstreamAttempts(context.Background())
 	state, ok := ctx.Value(upstreamAttemptContextKey{}).(*upstreamAttempts)
@@ -53,6 +69,43 @@ func TestUpstreamPreferencesTriesUnusedBeforeBoundedFallback(t *testing.T) {
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
 	require.Equal(t, []int64{2, 1}, attempts)
 	require.Contains(t, excluded, int64(3), "profit/busy exclusions must not be changed")
+}
+
+func TestUpstreamPreferencesFallbackReservation(t *testing.T) {
+	ctx := withUpstreamAttempts(context.Background())
+	state, ok := ctx.Value(upstreamAttemptContextKey{}).(*upstreamAttempts)
+	require.True(t, ok)
+	state.failed[1] = true
+	entered, resume, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		_, _, _, err := selectWithUpstreamPreferences(ctx, nil, nil, nil, func(ids map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, *APIKey, error) {
+			if _, excluded := ids[1]; excluded {
+				return nil, OpenAIAccountScheduleDecision{}, nil, ErrNoAvailableAccounts
+			}
+			// Selection can take the attempt lock: the caller must release it first.
+			if state.mu.TryLock() {
+				state.mu.Unlock()
+			} else {
+				t.Error("selection must run without the attempt lock held")
+			}
+			close(entered)
+			<-resume
+			return nil, OpenAIAccountScheduleDecision{}, nil, ErrNoAvailableAccounts
+		})
+		done <- err
+	}()
+	<-entered
+	_, _, _, err := selectWithUpstreamPreferences(ctx, nil, nil, nil, func(ids map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, *APIKey, error) {
+		require.Contains(t, ids, int64(1), "another selector cannot spend an in-flight reservation")
+		return nil, OpenAIAccountScheduleDecision{}, nil, ErrNoAvailableAccounts
+	})
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	close(resume)
+	require.ErrorIs(t, <-done, ErrNoAvailableAccounts)
+	state.mu.Lock()
+	used := state.fallbackUsed
+	state.mu.Unlock()
+	require.False(t, used, "failed selection must restore only its own reservation")
 }
 
 func TestUpstreamPreferencesHistoricalFailureIsSoft(t *testing.T) {

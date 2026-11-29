@@ -108,6 +108,8 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 	// 换成参数之后走 idx_usage_logs_created_at：
 	//   Index Scan … Index Cond: (created_at >= $7)
 	//   Execution Time: 34 ms
+	// 只有可与 groups.id 匹配的用量才会进入结果。显式排除 NULL group_id，
+	// 让尾段能使用 (created_at, group_id) INCLUDE (actual_cost) 的部分覆盖索引。
 	const query = `
 		WITH historical AS (
 			SELECT
@@ -133,6 +135,7 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 				), 0) AS yesterday_cost
 			FROM usage_logs ul
 			WHERE ul.created_at >= $7
+				AND ul.group_id IS NOT NULL
 			GROUP BY ul.group_id
 		)
 		SELECT
@@ -203,6 +206,13 @@ func (r *dashboardAggregationRepository) SyncGroupUsageRollups(ctx context.Conte
 }
 
 func (r *dashboardAggregationRepository) syncGroupUsageRollupsInTx(ctx context.Context, todayStart time.Time) error {
+	// ponytail: a rare retained-window rebuild gets 5 minutes per statement,
+	// not the cluster's 20s default. It holds the singleton state lock until
+	// commit; if rebuilds become frequent, rebuild one day per transaction and
+	// advance the watermark incrementally, releasing the lock between days.
+	if _, err := r.sql.ExecContext(ctx, `SET LOCAL statement_timeout = '5min'`); err != nil {
+		return fmt.Errorf("设置分组用量汇总语句超时: %w", err)
+	}
 	var closedBefore string
 	var previousRetainedFrom time.Time
 	var stateTimezoneName string
@@ -316,12 +326,23 @@ func lockGroupUsageRollupState(ctx context.Context, tx *sql.Tx) error {
 
 func invalidateGroupUsageRollupsAt(ctx context.Context, tx *sql.Tx, affectedAt time.Time) error {
 	timezoneName := service.GroupUsageTimezoneName()
+	// The rewind is clamped to the retained window: a day that is already older
+	// than `retained_from` is not in the rollup anymore (SyncGroupUsageRollups
+	// drops it), so rewinding to it would order a rebuild of every retained day
+	// — the whole table — for a change that cannot affect any of them.
+	//
+	// Retention cleanup deletes exactly those rows, and it ran on every cycle, so
+	// the unclamped LEAST() pinned closed_before at the retention boundary and
+	// re-aggregated fourteen days of usage on a loop. The clamp makes the rewind
+	// a no-op for that case while a real edit inside the window still moves the
+	// watermark back to the day it touched.
 	_, err := tx.ExecContext(ctx, `
 		UPDATE usage_group_rollup_state
-		SET closed_before = LEAST(
-			closed_before,
-			($1::timestamptz AT TIME ZONE $2::text)::date
-		),
+		SET closed_before = CASE
+			WHEN ($1::timestamptz AT TIME ZONE $2::text)::date <= retained_from::date
+			THEN closed_before
+			ELSE LEAST(closed_before, ($1::timestamptz AT TIME ZONE $2::text)::date)
+		END,
 			updated_at = NOW()
 		WHERE id = 1
 	`, affectedAt.UTC(), timezoneName)

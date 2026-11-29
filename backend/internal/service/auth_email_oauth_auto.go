@@ -29,6 +29,31 @@ func (s *AuthService) LoginOrRegisterVerifiedEmailOAuth(ctx context.Context, inp
 	return s.loginOrRegisterVerifiedEmailOAuth(ctx, input, "", "", "")
 }
 
+// loginRequiredFactors 返回已有账号登录必须完成的全部二次验证因子（TOTP / Passkey / 两者）。
+// 唯一真相源为 TotpService.LoginRequiredFactors；策略读取失败一律 fail-closed。
+func (s *AuthService) loginRequiredFactors(ctx context.Context, user *User) ([]Factor, error) {
+	if s == nil || user == nil {
+		return nil, ErrTwoFactorPolicyUnavailable
+	}
+	if s.loginTwoFactorPolicy != nil {
+		factors, err := s.loginTwoFactorPolicy.LoginRequiredFactors(ctx, user)
+		if err != nil {
+			return nil, ErrTwoFactorPolicyUnavailable
+		}
+		return factors, nil
+	}
+	if s.settingService == nil {
+		if user.TotpEnabled {
+			return []Factor{FactorTOTP}, nil
+		}
+		return nil, nil
+	}
+	if s.settingService.LoginRequiresTOTP(ctx, user) {
+		return []Factor{FactorTOTP}, nil
+	}
+	return nil, nil
+}
+
 func (s *AuthService) LoginOrRegisterVerifiedEmailOAuthWithInvitation(
 	ctx context.Context,
 	input EmailOAuthIdentityInput,
@@ -85,7 +110,8 @@ func (s *AuthService) loginOrRegisterVerifiedEmailOAuth(
 	if isReservedEmail(email) {
 		return nil, nil, ErrEmailReserved
 	}
-	if err := s.validateRegistrationEmailPolicy(ctx, email); err != nil {
+	// 精确黑名单只拦新建账号（见 createEmailOAuthUser），已有账号能否登录由账号状态决定。
+	if err := s.validateRegistrationEmailSuffixPolicy(ctx, email); err != nil {
 		return nil, nil, err
 	}
 
@@ -93,8 +119,17 @@ func (s *AuthService) loginOrRegisterVerifiedEmailOAuth(
 	if err != nil {
 		return nil, nil, err
 	}
-	if identityUser != nil && !strings.EqualFold(strings.TrimSpace(identityUser.Email), email) {
-		return nil, nil, infraerrors.Conflict("AUTH_IDENTITY_EMAIL_MISMATCH", "oauth identity belongs to a different email")
+	// 已绑定的第三方身份以「绑定关系」为准：身份绑定到哪个用户，就登录哪个用户。
+	// 这里不能再拿用户当前的账户邮箱去比对 provider 返回的邮箱——用户有权修改自己的
+	// 账户邮箱（例如管理员改邮箱），那样会把本人锁在登录之外。
+	// provider 侧邮箱变更（换邮箱/邮箱被改）只记录漂移，不影响登录。
+	if identityUser != nil {
+		boundEmail := s.lookupOAuthIdentityBoundEmail(ctx, providerType, providerKey, providerSubject)
+		if boundEmail != "" && !strings.EqualFold(boundEmail, email) {
+			logger.LegacyPrintf("service.auth",
+				"[Auth] oauth identity email drift: provider=%s user_id=%d bound_email_differs=true (binding wins)",
+				providerType, identityUser.ID)
+		}
 	}
 
 	user := identityUser
@@ -117,6 +152,18 @@ func (s *AuthService) loginOrRegisterVerifiedEmailOAuth(
 
 	if !user.IsActive() {
 		return nil, nil, ErrUserNotActive
+	}
+	// 登录二次验证必须在任何写库操作（绑定 auth_identities、修改用户名、发放首次绑定默认赠额）之前判定：
+	// 已有账号只要绑定了任一登录 2FA 因子（TOTP / Passkey / 两者），立即返回 ErrLoginTOTPRequired，
+	// 由 handler 转入 pending 2FA 登录会话，仅在全部因子通过后才真正落库绑定与签发会话。
+	if !created {
+		factors, factorErr := s.loginRequiredFactors(ctx, user)
+		if factorErr != nil {
+			return nil, nil, factorErr
+		}
+		if len(factors) > 0 {
+			return nil, user, ErrLoginTOTPRequired
+		}
 	}
 	if err := s.ensureEmailOAuthIdentity(ctx, user.ID, EmailOAuthIdentityInput{
 		ProviderType:     providerType,
@@ -158,6 +205,12 @@ func (s *AuthService) createEmailOAuthUser(ctx context.Context, email, username,
 	if s.settingService == nil || !s.settingService.IsRegistrationEnabled(ctx) {
 		return nil, ErrRegDisabled
 	}
+	// 与邮箱注册同一套策略：精确黑名单、别名去重/禁止、邮箱域名白名单与域名限量。
+	// 此前这里只查精确黑名单，第三方 OAuth（GitHub/Google/OIDC 已验证邮箱）可以
+	// 绕过 registration_email_alias_block_enabled 与域名限量批量注册。
+	if err := s.validateRegistrationEmailQuota(ctx, email); err != nil {
+		return nil, err
+	}
 	invitationRedeemCode, err := s.validateOAuthRegistrationInvitation(ctx, invitationCode)
 	if err != nil {
 		if errors.Is(err, ErrInvitationCodeRequired) {
@@ -190,7 +243,7 @@ func (s *AuthService) createEmailOAuthUser(ctx context.Context, email, username,
 		Status:       StatusActive,
 		SignupSource: providerType,
 	}
-	if err := s.userRepo.Create(ctx, user); err != nil {
+	if err := s.createOAuthRegisteredUser(ctx, user); err != nil {
 		if errors.Is(err, ErrEmailExists) {
 			existing, loadErr := s.userRepo.GetByEmail(ctx, email)
 			if loadErr != nil {
@@ -204,7 +257,7 @@ func (s *AuthService) createEmailOAuthUser(ctx context.Context, email, username,
 	s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
 	// snapshot user × platform quota（fail-open）
 	_ = s.snapshotPlatformQuotaDefaults(ctx, user.ID, &grantPlan)
-	s.bindOAuthAffiliate(ctx, user.ID, affiliateCode)
+	s.bindOAuthAffiliate(ctx, user, affiliateCode)
 	if invitationRedeemCode != nil {
 		if err := s.useOAuthRegistrationInvitation(ctx, invitationRedeemCode.ID, user.ID); err != nil {
 			_ = s.RollbackOAuthEmailAccountCreation(ctx, user.ID, invitationCode)
@@ -219,7 +272,7 @@ func (s *AuthService) findEmailOAuthIdentityOwner(ctx context.Context, providerT
 		Where(
 			authidentity.ProviderTypeEQ(providerType),
 			authidentity.ProviderKeyEQ(providerKey),
-			authidentity.ProviderSubjectEQ(providerSubject),
+			AuthIdentitySubjectLookupPredicate(providerType, providerSubject),
 		).
 		Only(ctx)
 	if err != nil {
@@ -236,6 +289,28 @@ func (s *AuthService) findEmailOAuthIdentityOwner(ctx context.Context, providerT
 		return nil, ErrServiceUnavailable
 	}
 	return user, nil
+}
+
+// lookupOAuthIdentityBoundEmail 读取已绑定身份在绑定/上次登录时记录的 provider 邮箱。
+// 仅用于记录「provider 邮箱已变更」的漂移日志，不参与登录放行判断。
+func (s *AuthService) lookupOAuthIdentityBoundEmail(ctx context.Context, providerType, providerKey, providerSubject string) string {
+	if s == nil || s.entClient == nil {
+		return ""
+	}
+	identity, err := s.entClient.AuthIdentity.Query().
+		Where(
+			authidentity.ProviderTypeEQ(providerType),
+			authidentity.ProviderKeyEQ(providerKey),
+			authidentity.ProviderSubjectEQ(providerSubject),
+		).
+		Only(ctx)
+	if err != nil || identity == nil {
+		return ""
+	}
+	if email, ok := identity.Metadata["email"].(string); ok {
+		return strings.TrimSpace(strings.ToLower(email))
+	}
+	return ""
 }
 
 func (s *AuthService) ensureEmailOAuthIdentity(ctx context.Context, userID int64, input EmailOAuthIdentityInput) error {
@@ -263,7 +338,7 @@ func (s *AuthService) ensureEmailOAuthIdentity(ctx context.Context, userID int64
 		Where(
 			authidentity.ProviderTypeEQ(providerType),
 			authidentity.ProviderKeyEQ(providerKey),
-			authidentity.ProviderSubjectEQ(providerSubject),
+			AuthIdentitySubjectLookupPredicate(providerType, providerSubject),
 		).
 		Only(ctx)
 	if err != nil && !dbent.IsNotFound(err) {
@@ -274,16 +349,16 @@ func (s *AuthService) ensureEmailOAuthIdentity(ctx context.Context, userID int64
 			return infraerrors.Conflict("AUTH_IDENTITY_OWNERSHIP_CONFLICT", "auth identity already belongs to another user")
 		}
 		_, err = s.entClient.AuthIdentity.UpdateOneID(identity.ID).
-			SetMetadata(metadata).
+			SetMetadata(SanitizeAuthIdentityMetadata(metadata)).
 			Save(ctx)
 		return err
 	}
-	_, err = s.entClient.AuthIdentity.Create().
+	create := s.entClient.AuthIdentity.Create().
 		SetUserID(userID).
 		SetProviderType(providerType).
 		SetProviderKey(providerKey).
-		SetProviderSubject(providerSubject).
-		SetMetadata(metadata).
-		Save(ctx)
+		SetMetadata(SanitizeAuthIdentityMetadata(metadata))
+	create = ApplyAuthIdentitySubjectCreate(create, providerType, providerSubject)
+	_, err = create.Save(ctx)
 	return err
 }

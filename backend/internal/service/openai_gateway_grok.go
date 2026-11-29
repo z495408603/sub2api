@@ -44,6 +44,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	if account.Type != AccountTypeOAuth && account.Type != AccountTypeAPIKey {
 		return nil, fmt.Errorf("grok account type %s is not supported by Responses forwarding", account.Type)
 	}
+	rememberOpenAINativeSearchSkipFunctionTools(c, body)
 
 	upstreamModel := account.GetMappedModel(originalModel)
 	if strings.TrimSpace(upstreamModel) == "" {
@@ -82,16 +83,31 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	if err != nil {
 		return nil, fmt.Errorf("apply grok prompt cache identity: %w", err)
 	}
+	body = nil
 	// Free OAuth + client function tools: reuse Messages mixed-tools cache route
 	// (append web_search/x_search so xAI does not force non-cacheable build-free).
 	patchedBody, err = applyGrokFreeRequestToolCacheRoute(c, patchedBody, mixedCacheIntentBody, account, cacheIdentity)
 	if err != nil {
 		return nil, fmt.Errorf("apply grok Free function-tool cache route: %w", err)
 	}
+	mixedCacheIntentBody = nil
 	patchedBody, err = applyGrokResponsesUpstreamStream(patchedBody, isOpenAIResponsesCompactPath(c))
 	if err != nil {
 		return nil, err
 	}
+	inGrokStream := false
+	estimatedInputTokens := 0
+	hasEstimatedInputTokens := false
+	ctx, releaseGrokSvc := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+		if inGrokStream && !hasEstimatedInputTokens && len(patchedBody) > 0 {
+			estimatedInputTokens, _ = estimateIncompleteResponsesInput(patchedBody)
+			hasEstimatedInputTokens = true
+		}
+		body = nil
+		mixedCacheIntentBody = nil
+		patchedBody = nil
+	})
+	defer releaseGrokSvc()
 
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
@@ -110,7 +126,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	if c.Request != nil {
 		clientCtx = c.Request.Context()
 	}
-	reasoningEffortAtDispatch := extractOpenAIReasoningEffortFromBody(patchedBody, originalModel)
+	reasoningEffortAtDispatch := extractOpenAIReasoningEffortFromBody(c, patchedBody, originalModel)
 	upstreamStart := time.Now()
 	var resp *http.Response
 	for attempt := 0; ; attempt++ {
@@ -122,10 +138,11 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		// A client that leaves cancels the upstream at once; a dispatched request is
 		// billed for its estimated input (see openai_gateway_client_gone.go).
 		resp, err = s.doOpenAIUpstreamWithHeaderCancel(clientCtx, upstreamReq, proxyURL, account)
+		releaseUpstreamRequestPayload(upstreamReq, resp)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		logGrokAPIKeyUpstreamResult(account, upstreamReq, resp, err)
 		if err != nil {
-			if clientErr := clientCtx.Err(); clientErr != nil {
+			if clientErr := openAIClientErr(clientCtx); clientErr != nil {
 				if errors.Is(err, errOpenAIRequestNotSent) {
 					return nil, clientErr
 				}
@@ -135,6 +152,9 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			}
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 		}
+		if resp.StatusCode >= http.StatusBadRequest {
+			resp.Body = s.openAIBufferedBodyWithCancel(clientCtx, resp.Body)
+		}
 
 		// xAI can reject encrypted reasoning or a compaction blob copied from a
 		// different decoder/cache context. Retry once on the same account after
@@ -142,9 +162,16 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		if attempt > 0 || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnprocessableEntity) {
 			break
 		}
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			_ = resp.Body.Close()
+			return nil, clientErr
+		}
 		respBody := s.readUpstreamErrorBody(resp)
 		if resp.Body != nil {
 			_ = resp.Body.Close()
+		}
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return nil, clientErr
 		}
 		invalidEncryptedContent := isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody)
 		if !invalidEncryptedContent && !isGrokCompactionReplayDecodeError(resp.StatusCode, respBody) {
@@ -174,8 +201,14 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return nil, clientErr
+		}
 		respBody := s.readUpstreamErrorBody(resp)
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return nil, clientErr
+		}
 		upstreamMsg := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody))
 		if upstreamMsg == "" {
 			upstreamMsg = fmt.Sprintf("xAI upstream returned status %d", resp.StatusCode)
@@ -234,24 +267,26 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	imageCount := 0
 	var imageOutputSizes []string
 	clientDisconnect := false
-	reasoningEffort := extractOpenAIReasoningEffortFromBody(patchedBody, originalModel)
+	nonBillableUpstreamError := false
+	reasoningEffort := extractOpenAIReasoningEffortFromBody(c, patchedBody, originalModel)
 	buildForwardResult := func() *OpenAIForwardResult {
 		if usage == nil {
 			usage = &OpenAIUsage{}
 		}
 		result := &OpenAIForwardResult{
-			RequestID:        firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
-			ResponseID:       responseID,
-			Usage:            *usage,
-			Model:            originalModel,
-			UpstreamModel:    upstreamModel,
-			ReasoningEffort:  reasoningEffort,
-			Stream:           reqStream,
-			OpenAIWSMode:     false,
-			ResponseHeaders:  resp.Header.Clone(),
-			Duration:         time.Since(startTime),
-			FirstTokenMs:     firstTokenMs,
-			ClientDisconnect: clientDisconnect,
+			RequestID:                firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
+			ResponseID:               responseID,
+			Usage:                    *usage,
+			Model:                    originalModel,
+			UpstreamModel:            upstreamModel,
+			ReasoningEffort:          reasoningEffort,
+			Stream:                   reqStream,
+			OpenAIWSMode:             false,
+			ResponseHeaders:          resp.Header.Clone(),
+			Duration:                 time.Since(startTime),
+			FirstTokenMs:             firstTokenMs,
+			ClientDisconnect:         clientDisconnect,
+			NonBillableUpstreamError: nonBillableUpstreamError,
 		}
 		if searchCount > 0 {
 			result.SearchCount = searchCount
@@ -271,7 +306,9 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, clientToolMapping, maxLineSize)
 	}
 	if reqStream {
+		inGrokStream = true
 		streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, upstreamModel)
+		inGrokStream = false
 		if streamResult != nil {
 			usage = streamResult.usage
 			firstTokenMs = streamResult.firstTokenMs
@@ -280,9 +317,10 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			imageCount = streamResult.imageCount
 			imageOutputSizes = streamResult.imageOutputSizes
 			clientDisconnect = streamResult.clientDisconnect
+			nonBillableUpstreamError = streamResult.nonBillableUpstreamError
 		}
 		if err != nil {
-			applyIncompleteOpenAIStreamUsage(account, streamResult, patchedBody, upstreamModel, err)
+			applyIncompleteOpenAIStreamUsageWithEstimate(account, streamResult, patchedBody, estimatedInputTokens, hasEstimatedInputTokens, upstreamModel, err)
 			return preserveOpenAIStreamingResultOnError(buildForwardResult(), err)
 		}
 	} else {
@@ -290,6 +328,14 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		resp.Body = s.openAIBufferedBodyWithCancel(clientCtx, resp.Body)
 		nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
 		if err != nil {
+			if nonStreamResult != nil && (nonStreamResult.balanceAborted || isBalanceHoldTopUpError(err)) {
+				usage = nonStreamResult.usage
+				if usage == nil {
+					usage = &OpenAIUsage{}
+				}
+				fillIncompleteStreamUsage(usage, nonStreamResult.incompleteOutputTokens, patchedBody)
+				return buildForwardResult(), err
+			}
 			if clientErr := clientCtx.Err(); clientErr != nil {
 				// Headers arrived and the body read was cut by the client leaving.
 				return newClientGoneOpenAIForwardResult(
@@ -299,6 +345,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			return nil, err
 		}
 		usage = nonStreamResult.usage
+		nonBillableUpstreamError = nonStreamResult.nonBillableUpstreamError
 		responseID = strings.TrimSpace(nonStreamResult.responseID)
 		searchCount = nonStreamResult.searchCount
 		imageCount = nonStreamResult.imageCount
@@ -1538,15 +1585,26 @@ func (s *OpenAIGatewayService) describeGrokComposerImage(
 		proxyURL = account.Proxy.URL()
 	}
 
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	clientCtx := openAIClientContext(ctx, c)
+	resp, err := s.doOpenAIUpstreamWithHeaderCancel(clientCtx, upstreamReq, proxyURL, account)
 	logGrokAPIKeyUpstreamResult(account, upstreamReq, resp, err)
 	if err != nil {
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return "", OpenAIUsage{}, clientErr
+		}
 		return "", OpenAIUsage{}, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
+	resp.Body = s.openAIBufferedBodyWithCancel(clientCtx, resp.Body)
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return "", OpenAIUsage{}, clientErr
+		}
 		respBody := s.readUpstreamErrorBody(resp)
+		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
+			return "", OpenAIUsage{}, clientErr
+		}
 		upstreamMsg := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody))
 		if upstreamMsg == "" {
 			upstreamMsg = fmt.Sprintf("xAI image bridge upstream returned status %d", resp.StatusCode)
@@ -1693,14 +1751,30 @@ func grokComposerTextFromPart(part any) string {
 	}
 }
 
+func normalizeOpenAICacheCreationUsage(usage *OpenAIUsage) {
+	if usage.CacheCreationInputTokens <= 0 {
+		usage.CacheCreationInputTokens = 0
+		usage.CacheCreation5mTokens, usage.CacheCreation1hTokens = 0, 0
+		return
+	}
+	usage.CacheCreation5mTokens, usage.CacheCreation1hTokens = apicompat.NormalizeCacheCreationBreakdown(
+		usage.CacheCreationInputTokens, usage.CacheCreation5mTokens, usage.CacheCreation1hTokens,
+	)
+}
+
 func addOpenAIUsage(dst *OpenAIUsage, usage OpenAIUsage) {
 	if dst == nil {
 		return
 	}
+	// Each turn's aggregate must bound its own buckets before turns are joined.
+	normalizeOpenAICacheCreationUsage(dst)
+	normalizeOpenAICacheCreationUsage(&usage)
 	dst.InputTokens += usage.InputTokens
 	dst.ImageInputTokens += usage.ImageInputTokens
 	dst.OutputTokens += usage.OutputTokens
 	dst.CacheCreationInputTokens += usage.CacheCreationInputTokens
+	dst.CacheCreation5mTokens += usage.CacheCreation5mTokens
+	dst.CacheCreation1hTokens += usage.CacheCreation1hTokens
 	dst.CacheReadInputTokens += usage.CacheReadInputTokens
 	dst.ImageOutputTokens += usage.ImageOutputTokens
 	dst.CacheReadEstimated = dst.CacheReadEstimated || usage.CacheReadEstimated

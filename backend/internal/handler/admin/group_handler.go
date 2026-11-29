@@ -28,6 +28,12 @@ type GroupHandler struct {
 	dashboardService     *service.DashboardService
 	groupCapacityService *service.GroupCapacityService
 	cfg                  *config.Config
+
+	// 分组改价（倍率/各模态单价/利润控制阈值）与 search_provider_api_key
+	// 写入属资金与凭据敏感操作：真实改动时要求 step-up 2FA。依赖由 wire 注入。
+	totpService    *service.TotpService
+	userService    *service.UserService
+	settingService *service.SettingService
 }
 
 // GetLiveCapability 返回当前服务端是否具备生成 Live attestation 的运行环境。
@@ -196,6 +202,7 @@ type CreateGroupRequest struct {
 	RateMultiplier            float64                       `json:"rate_multiplier"`
 	IsExclusive               bool                          `json:"is_exclusive"`
 	SubscriptionType          string                        `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
+	DailyResetMode            string                        `json:"daily_reset_mode" binding:"omitempty,oneof=calendar anchored_24h"`
 	DailyLimitUSD             optionalLimitField            `json:"daily_limit_usd"`
 	WeeklyLimitUSD            optionalLimitField            `json:"weekly_limit_usd"`
 	MonthlyLimitUSD           optionalLimitField            `json:"monthly_limit_usd"`
@@ -225,7 +232,11 @@ type CreateGroupRequest struct {
 	VideoPrice1080P              *float64                      `json:"video_price_1080p"`
 	VideoModelPrices             map[string]map[string]float64 `json:"video_model_prices,omitempty"`
 	WebSearchPricePerCall        *float64                      `json:"web_search_price_per_call"`
+	ToolRateIndependent          bool                          `json:"tool_rate_independent"`
+	ToolRateMultiplier           *float64                      `json:"tool_rate_multiplier"`
 	SearchPricePer1k             *float64                      `json:"search_price_per_1k"`
+	FetchPricePer1k              *float64                      `json:"fetch_price_per_1k"`
+	OCRPricePer1kPages           *float64                      `json:"ocr_price_per_1k_pages"`
 	GrokModerationRefusalPrice   *float64                      `json:"grok_moderation_refusal_price"`
 	// 搜索专用凭据：为空表示回落到账号自带值。
 	SearchProviderBaseURL *string `json:"search_provider_base_url"`
@@ -247,9 +258,12 @@ type CreateGroupRequest struct {
 	AllowMessagesDispatch          bool                                      `json:"allow_messages_dispatch"`
 	CrossProtocolConversionEnabled bool                                      `json:"cross_protocol_conversion_enabled"`
 	ReturnRequestedModel           bool                                      `json:"return_requested_model"`
+	SaveResponseMsgID              bool                                      `json:"save_response_msg_id"`
 	AllowLive                      bool                                      `json:"allow_live"`
 	ForceOpenAIFast                bool                                      `json:"force_openai_fast"`
 	FreeOpenAIFast                 bool                                      `json:"free_openai_fast"`
+	OpenAIFastMultiplier           *float64                                  `json:"openai_fast_multiplier"`
+	OpenAIUltrafastMultiplier      *float64                                  `json:"openai_ultrafast_multiplier"`
 	RequireOAuthOnly               bool                                      `json:"require_oauth_only"`
 	RequirePrivacySet              bool                                      `json:"require_privacy_set"`
 	DefaultMappedModel             string                                    `json:"default_mapped_model"`
@@ -278,6 +292,7 @@ type UpdateGroupRequest struct {
 	IsExclusive               *bool                          `json:"is_exclusive"`
 	Status                    string                         `json:"status" binding:"omitempty,oneof=active inactive"`
 	SubscriptionType          string                         `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
+	DailyResetMode            *string                        `json:"daily_reset_mode" binding:"omitempty,oneof=calendar anchored_24h"`
 	DailyLimitUSD             optionalLimitField             `json:"daily_limit_usd"`
 	WeeklyLimitUSD            optionalLimitField             `json:"weekly_limit_usd"`
 	MonthlyLimitUSD           optionalLimitField             `json:"monthly_limit_usd"`
@@ -307,13 +322,17 @@ type UpdateGroupRequest struct {
 	VideoPrice1080P                 *float64                      `json:"video_price_1080p"`
 	VideoModelPrices                map[string]map[string]float64 `json:"video_model_prices,omitempty"`
 	WebSearchPricePerCall           *float64                      `json:"web_search_price_per_call"`
-	SearchPricePer1k                *float64                      `json:"search_price_per_1k"`
+	ToolRateIndependent             *bool                         `json:"tool_rate_independent"`
+	ToolRateMultiplier              *float64                      `json:"tool_rate_multiplier"`
+	SearchPricePer1k                optionalLimitField            `json:"search_price_per_1k"`
+	FetchPricePer1k                 optionalLimitField            `json:"fetch_price_per_1k"`
+	OCRPricePer1kPages              optionalLimitField            `json:"ocr_price_per_1k_pages"`
 	GrokModerationRefusalPrice      *float64                      `json:"grok_moderation_refusal_price"`
 	SearchProviderBaseURL           *string                       `json:"search_provider_base_url"`
 	SearchProviderAPIKey            *string                       `json:"search_provider_api_key"`
 	AudioRealtimePricePerMin        *float64                      `json:"audio_realtime_price_per_min"`
-	AudioTtsPricePerMillionChars    *float64                      `json:"audio_tts_price_per_million_chars"`
-	AudioSttPricePerHour            *float64                      `json:"audio_stt_price_per_hour"`
+	AudioTtsPricePerMillionChars    optionalLimitField            `json:"audio_tts_price_per_million_chars"`
+	AudioSttPricePerHour            optionalLimitField            `json:"audio_stt_price_per_hour"`
 	ClaudeCodeOnly                  *bool                         `json:"claude_code_only"`
 	FallbackGroupID                 *int64                        `json:"fallback_group_id"`
 	FallbackGroupIDOnInvalidRequest *int64                        `json:"fallback_group_id_on_invalid_request"`
@@ -327,9 +346,12 @@ type UpdateGroupRequest struct {
 	AllowMessagesDispatch          *bool                                      `json:"allow_messages_dispatch"`
 	CrossProtocolConversionEnabled *bool                                      `json:"cross_protocol_conversion_enabled"`
 	ReturnRequestedModel           *bool                                      `json:"return_requested_model"`
+	SaveResponseMsgID              *bool                                      `json:"save_response_msg_id"`
 	AllowLive                      *bool                                      `json:"allow_live"`
 	ForceOpenAIFast                *bool                                      `json:"force_openai_fast"`
 	FreeOpenAIFast                 *bool                                      `json:"free_openai_fast"`
+	OpenAIFastMultiplier           *float64                                   `json:"openai_fast_multiplier"`
+	OpenAIUltrafastMultiplier      *float64                                   `json:"openai_ultrafast_multiplier"`
 	RequireOAuthOnly               *bool                                      `json:"require_oauth_only"`
 	RequirePrivacySet              *bool                                      `json:"require_privacy_set"`
 	DefaultMappedModel             *string                                    `json:"default_mapped_model"`
@@ -668,6 +690,10 @@ func (h *GroupHandler) Create(c *gin.Context) {
 	if h.isSimpleMode() {
 		sanitizeCreateGroupRequestForSimpleMode(&req)
 	}
+	// 建组时写入非默认倍率/各模态单价，等于对新建分组定价：要求 step-up 2FA。
+	if createGroupRequestTouchesPricing(&req) && !h.enforceGroupPricingStepUp(c) {
+		return
+	}
 
 	if err := service.ValidatePeakRateConfig(req.SubscriptionType, req.PeakRateEnabled, req.PeakStart, req.PeakEnd, float64ValueOrDefault(req.PeakRateMultiplier, 1.0)); err != nil {
 		response.BadRequest(c, err.Error())
@@ -688,6 +714,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		RateMultiplier:                  req.RateMultiplier,
 		IsExclusive:                     req.IsExclusive,
 		SubscriptionType:                req.SubscriptionType,
+		DailyResetMode:                  req.DailyResetMode,
 		DailyLimitUSD:                   req.DailyLimitUSD.ToServiceInput(),
 		WeeklyLimitUSD:                  req.WeeklyLimitUSD.ToServiceInput(),
 		MonthlyLimitUSD:                 req.MonthlyLimitUSD.ToServiceInput(),
@@ -716,7 +743,11 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		VideoPrice1080P:                 req.VideoPrice1080P,
 		VideoModelPrices:                req.VideoModelPrices,
 		WebSearchPricePerCall:           req.WebSearchPricePerCall,
+		ToolRateIndependent:             req.ToolRateIndependent,
+		ToolRateMultiplier:              req.ToolRateMultiplier,
 		SearchPricePer1k:                req.SearchPricePer1k,
+		FetchPricePer1k:                 req.FetchPricePer1k,
+		OCRPricePer1kPages:              req.OCRPricePer1kPages,
 		GrokModerationRefusalPrice:      req.GrokModerationRefusalPrice,
 		SearchProviderBaseURL:           req.SearchProviderBaseURL,
 		SearchProviderAPIKey:            req.SearchProviderAPIKey,
@@ -733,9 +764,12 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		AllowMessagesDispatch:           req.AllowMessagesDispatch,
 		CrossProtocolConversionEnabled:  req.CrossProtocolConversionEnabled,
 		ReturnRequestedModel:            req.ReturnRequestedModel,
+		SaveResponseMsgID:               req.SaveResponseMsgID,
 		AllowLive:                       req.AllowLive,
 		ForceOpenAIFast:                 req.ForceOpenAIFast,
 		FreeOpenAIFast:                  req.FreeOpenAIFast,
+		OpenAIFastMultiplier:            req.OpenAIFastMultiplier,
+		OpenAIUltrafastMultiplier:       req.OpenAIUltrafastMultiplier,
 		RequireOAuthOnly:                req.RequireOAuthOnly,
 		RequirePrivacySet:               req.RequirePrivacySet,
 		DefaultMappedModel:              req.DefaultMappedModel,
@@ -830,6 +864,14 @@ func (h *GroupHandler) Update(c *gin.Context) {
 	if h.isSimpleMode() {
 		sanitizeUpdateGroupRequestForSimpleMode(&req)
 	}
+	// 分组改价（倍率/单价/利润阈值）或写入搜索服务凭据：只有真实改动才要求
+	// step-up 2FA，避免前端整表单回传导致日常改名也被打断。
+	if target, err := h.adminService.GetGroup(c.Request.Context(), groupID); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	} else if updateGroupRequestTouchesPricing(target, &req) && !h.enforceGroupPricingStepUp(c) {
+		return
+	}
 
 	group, err := h.adminService.UpdateGroup(c.Request.Context(), groupID, &service.UpdateGroupInput{
 		Name:                            req.Name,
@@ -839,6 +881,7 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		IsExclusive:                     req.IsExclusive,
 		Status:                          req.Status,
 		SubscriptionType:                req.SubscriptionType,
+		DailyResetMode:                  req.DailyResetMode,
 		DailyLimitUSD:                   req.DailyLimitUSD.ToServiceInput(),
 		WeeklyLimitUSD:                  req.WeeklyLimitUSD.ToServiceInput(),
 		MonthlyLimitUSD:                 req.MonthlyLimitUSD.ToServiceInput(),
@@ -867,13 +910,22 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		VideoPrice1080P:                 req.VideoPrice1080P,
 		VideoModelPrices:                req.VideoModelPrices,
 		WebSearchPricePerCall:           req.WebSearchPricePerCall,
-		SearchPricePer1k:                req.SearchPricePer1k,
+		ToolRateIndependent:             req.ToolRateIndependent,
+		ToolRateMultiplier:              req.ToolRateMultiplier,
+		SearchPricePer1k:                req.SearchPricePer1k.value,
+		SearchPricePer1kSet:             req.SearchPricePer1k.set,
+		FetchPricePer1k:                 req.FetchPricePer1k.value,
+		FetchPricePer1kSet:              req.FetchPricePer1k.set,
+		OCRPricePer1kPages:              req.OCRPricePer1kPages.value,
+		OCRPricePer1kPagesSet:           req.OCRPricePer1kPages.set,
+		AudioTTSPricePerMillionCharsSet: req.AudioTtsPricePerMillionChars.set,
+		AudioSTTPricePerHourSet:         req.AudioSttPricePerHour.set,
 		GrokModerationRefusalPrice:      req.GrokModerationRefusalPrice,
 		SearchProviderBaseURL:           req.SearchProviderBaseURL,
 		SearchProviderAPIKey:            req.SearchProviderAPIKey,
 		AudioRealtimePricePerMin:        req.AudioRealtimePricePerMin,
-		AudioTTSPricePerMillionChars:    req.AudioTtsPricePerMillionChars,
-		AudioSTTPricePerHour:            req.AudioSttPricePerHour,
+		AudioTTSPricePerMillionChars:    req.AudioTtsPricePerMillionChars.value,
+		AudioSTTPricePerHour:            req.AudioSttPricePerHour.value,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
 		FallbackGroupID:                 req.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: req.FallbackGroupIDOnInvalidRequest,
@@ -884,9 +936,12 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		AllowMessagesDispatch:           req.AllowMessagesDispatch,
 		CrossProtocolConversionEnabled:  req.CrossProtocolConversionEnabled,
 		ReturnRequestedModel:            req.ReturnRequestedModel,
+		SaveResponseMsgID:               req.SaveResponseMsgID,
 		AllowLive:                       req.AllowLive,
 		ForceOpenAIFast:                 req.ForceOpenAIFast,
 		FreeOpenAIFast:                  req.FreeOpenAIFast,
+		OpenAIFastMultiplier:            req.OpenAIFastMultiplier,
+		OpenAIUltrafastMultiplier:       req.OpenAIUltrafastMultiplier,
 		RequireOAuthOnly:                req.RequireOAuthOnly,
 		RequirePrivacySet:               req.RequirePrivacySet,
 		DefaultMappedModel:              req.DefaultMappedModel,

@@ -20,12 +20,7 @@
   }
 }
 
-@media (hover: hover) and (pointer: fine) {
-  html[data-platform='windows'] .console-sidebar [data-slot='link']:hover,
-  html[data-platform='linux'] .console-sidebar [data-slot='link']:hover {
-    transform: translateX(1px);
-  }
-}
+/* Keep sidebar nav links optically anchored on hover; feedback comes from clean surface shift. */
 
 html[data-platform='ios'] :is(input, textarea, select),
 html[data-platform='android'] :is(input, textarea, select) {
@@ -66,6 +61,13 @@ html {
   }
 }
 
+@media (max-width: 1023px) {
+  .btn:not([data-ignore-tap-target]):not([data-size='xs']),
+  button[data-tour]:not([data-ignore-tap-target]):not([data-size='xs']) {
+    min-height: 44px;
+  }
+}
+
 /* A tap never double-tap-zooms on a control, so the browser fires click immediately instead of
    waiting 300ms to see whether a second tap arrives. Not gated by pointer type: a touchscreen
    laptop reports a fine primary pointer and still gets tapped, and this is inert for a mouse. */
@@ -80,6 +82,13 @@ html {
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
+}
+
+/* Visually mask non-login secret inputs (such as API key paste fields) without
+   using type="password", which causes browser password managers to treat the
+   nearest preceding text/search input on the page as a login username/email. */
+.secret-mask-input {
+  -webkit-text-security: disc;
 }
 
 /* The console is an app shell: no pull-to-refresh hijacking its scroll, and a scroll area that
@@ -97,13 +106,23 @@ html {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     scroll-behavior: auto !important;
-    animation-duration: 1ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 1ms !important;
+  }
+
+  .console-signal :where(button:not(:disabled), a, [role='button']):not([data-no-lift]):active {
+    transform: none;
+  }
+
+  .page-enter-from {
+    transform: none;
+  }
+
+  .animate-pulse-slow,
+  .animate-shimmer {
+    animation: none;
   }
 }
 
-/* A short, low-contrast cross-fade keeps the sakura day/night switch from
+/* A short, low-contrast cross-fade keeps the Studio Blue day/night switch from
    flashing white or black. It only runs while the root class is present and
    never changes layout or transform, so tables and mobile panels stay still. */
 html.theme-transitioning,
@@ -122,7 +141,7 @@ html.theme-transitioning :is(.console-frame, .console-sidebar, .console-topbar, 
 /* A day/night switch the visitor asks for (useSiteTheme.ts) cross-fades the whole page with the View
    Transitions API: the old frame stays fully opaque underneath and the new frame fades in on top. Normal
    blending (the default is plus-lighter) means no dip in brightness, and nothing is ever half themed. The fade
-   runs on the compositor, so the sakura canvas and the charts snap to their final state instead of repainting
+   runs on the compositor, so the charts snap to their final state instead of repainting
    every frame. The soft, symmetric curve keeps the switch gentle rather than a sudden flash. */
 html[data-theme-switching]::view-transition {
   pointer-events: none;
@@ -147,7 +166,7 @@ html[data-theme-switching]::view-transition-new(root) {
 }
 
 html[data-theme-switching]::view-transition-new(root) {
-  animation: theme-switch-fade-in 560ms cubic-bezier(0.4, 0, 0.2, 1) both;
+  animation: theme-switch-fade-in 300ms cubic-bezier(0.23, 1, 0.32, 1) both;
 }
 
 @keyframes theme-switch-fade-in {
@@ -158,38 +177,52 @@ html[data-theme-switching]::view-transition-new(root) {
 /* Press feedback belongs to every input type: a native control reacts when the finger lands, not
    when it lifts. Kept outside the hover query below so touch devices get it too. */
 .console-signal :where(button:not(:disabled), a, [role='button']):not([data-no-lift]) {
-  transition: transform var(--cb-t-fast) var(--cb-ease-press), box-shadow var(--cb-t-fast) var(--cb-ease-out), background-color var(--cb-t-fast) ease, color var(--cb-t-fast) ease, border-color var(--cb-t-fast) ease;
+  transition: transform var(--cb-t-fast) var(--cb-ease-press), background-color var(--cb-t-fast) ease, color var(--cb-t-fast) ease, border-color var(--cb-t-fast) ease;
 }
 
 .console-signal :where(button:not(:disabled), a, [role='button']):not([data-no-lift]):active {
   transform: scale(var(--cb-press));
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .console-signal :where(button:not(:disabled), a, [role='button']):not([data-no-lift]):hover {
-    transform: translateY(var(--cb-lift));
-  }
+.page-enter-active {
+  transition:
+    opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 160ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
-.page-enter-active,
 .page-leave-active {
-  transition: opacity 180ms var(--cb-ease-out), transform 220ms var(--cb-ease-out);
+  transition: opacity 90ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .page-enter-from {
   opacity: 0;
-  transform: translateY(5px);
+  transform: translateY(4px);
 }
 
 .page-leave-to {
   opacity: 0;
-  transform: translateY(-3px);
+}
+
+/* Pure-opacity crossfade between public views and the console shell (no transform so fixed headers stay intact). */
+.shell-fade-enter-active {
+  transition: opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.shell-fade-leave-active {
+  transition: opacity 80ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.shell-fade-enter-from,
+.shell-fade-leave-to {
+  opacity: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .page-enter-active,
-  .page-leave-active {
-    transition: none;
+  .page-leave-active,
+  .shell-fade-enter-active,
+  .shell-fade-leave-active {
+    transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
   }
 }
 
@@ -228,17 +261,17 @@ html[data-theme-switching]::view-transition-new(root) {
   --color-accent-900: #0f172a;
   --color-accent-950: #020617;
 
-  --color-dark-50: #f6eef1;
-  --color-dark-100: #ecdfe4;
-  --color-dark-200: #d8c4cc;
-  --color-dark-300: #c3a9b3;
-  --color-dark-400: #a08891;
-  --color-dark-500: #7e6670;
-  --color-dark-600: #5e4651;
-  --color-dark-700: #3f2f37;
-  --color-dark-800: #261c21;
-  --color-dark-900: #1c1519;
-  --color-dark-950: #140f12;
+  --color-dark-50: #d9dfe9;
+  --color-dark-100: #c4cbd7;
+  --color-dark-200: #b2bac8;
+  --color-dark-300: #9fa8ba;
+  --color-dark-400: #8791a4;
+  --color-dark-500: #697285;
+  --color-dark-600: #4d5669;
+  --color-dark-700: #2b313e;
+  --color-dark-800: #212631;
+  --color-dark-900: #1c2029;
+  --color-dark-950: #15181f;
 
   --font-sans:
     system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto,
@@ -273,18 +306,16 @@ html[data-theme-switching]::view-transition-new(root) {
     rgba(255, 255, 255, 0.05) 100%
   );
   --background-image-mesh-gradient:
-    radial-gradient(at 40% 20%, rgba(224, 130, 162, 0.14) 0px, transparent 50%),
-    radial-gradient(at 80% 0%, rgba(173, 68, 103, 0.1) 0px, transparent 50%),
-    radial-gradient(at 0% 50%, rgba(150, 58, 89, 0.07) 0px, transparent 50%);
+    radial-gradient(at 40% 20%, rgba(59, 130, 246, 0.1) 0px, transparent 50%),
+    radial-gradient(at 80% 0%, rgba(99, 102, 241, 0.07) 0px, transparent 50%),
+    radial-gradient(at 0% 50%, rgba(14, 165, 233, 0.05) 0px, transparent 50%);
 
   --animate-fade-in: fadeIn 0.3s ease-out;
   --animate-slide-up: slideUp 0.3s ease-out;
   --animate-slide-down: slideDown 0.3s ease-out;
-  --animate-slide-in-right: slideInRight 0.3s ease-out;
   --animate-scale-in: scaleIn 0.2s ease-out;
   --animate-pulse-slow: pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
   --animate-shimmer: shimmer 2s linear infinite;
-  --animate-glow: glow 2s ease-in-out infinite alternate;
 
   --radius-4xl: 2rem;
 
@@ -316,16 +347,6 @@ html[data-theme-switching]::view-transition-new(root) {
       transform: translateY(0);
     }
   }
-  @keyframes slideInRight {
-    0% {
-      opacity: 0;
-      transform: translateX(20px);
-    }
-    100% {
-      opacity: 1;
-      transform: translateX(0);
-    }
-  }
   @keyframes scaleIn {
     0% {
       opacity: 0;
@@ -342,14 +363,6 @@ html[data-theme-switching]::view-transition-new(root) {
     }
     100% {
       background-position: 200% 0;
-    }
-  }
-  @keyframes glow {
-    0% {
-      box-shadow: 0 0 20px rgb(var(--c-primary-600) / 0.2);
-    }
-    100% {
-      box-shadow: 0 0 30px rgb(var(--c-primary-700) / 0.32);
     }
   }
 }
@@ -376,7 +389,7 @@ html[data-theme-switching]::view-transition-new(root) {
   Legacy component classes for pages not yet on Nuxt UI components. Sizes are unchanged;
   colours, radius and shadows follow the Nuxt UI tokens (UButton / UInput / UCard / UModal),
   so the Appearance settings (primary, neutral, radius) reach these pages too and the night
-  theme keeps its plum palette through the same tokens. No lift, glow, blur or gradients.
+  theme keeps its Obsidian Graphite palette through the same tokens. No lift, glow, blur or gradients.
 */
 @utility btn {
   /* ============ 按钮样式 ============ */
@@ -612,6 +625,81 @@ html[data-theme-switching]::view-transition-new(root) {
   @apply text-red-600 dark:text-red-400;
 }
 
+/* ============ Shared record / ledger patterns ============ */
+/* One card shell for record lists: same edge, radius and quiet depth everywhere.
+   Prefer this over re-declaring border + radius + shadow per page. */
+@utility surface-card {
+  @apply card;
+  box-shadow: var(--app-shadow-card);
+}
+
+/* Hairlines between records. A list owns its own dividers so the card does not. */
+@utility record-divide {
+  @apply divide-y divide-default;
+}
+
+/* Circular icon plate at the start of a record row. */
+@utility icon-orb {
+  @apply flex size-9 shrink-0 items-center justify-center rounded-full;
+  background-color: var(--ui-bg-elevated);
+  color: var(--ui-text-muted);
+}
+
+/* Ledger tones. Each tone is self-contained so utilities never fight each other. */
+@utility icon-orb-positive {
+  @apply icon-orb;
+  background-color: color-mix(in oklab, var(--app-amount-positive) 14%, transparent);
+  color: var(--app-amount-positive);
+}
+
+@utility icon-orb-negative {
+  @apply icon-orb;
+  background-color: var(--ui-bg-elevated);
+  color: var(--ui-text-highlighted);
+}
+
+@utility icon-orb-reversal {
+  @apply icon-orb;
+  background-color: color-mix(in oklab, var(--app-amount-reversal) 14%, transparent);
+  color: var(--app-amount-reversal);
+}
+
+@utility icon-orb-pending {
+  @apply icon-orb;
+  background-color: var(--ui-bg-elevated);
+  color: var(--app-amount-pending);
+}
+
+@utility icon-orb-neutral {
+  @apply icon-orb;
+}
+
+/* Icon plate used by stat / page-card leads (was copied into every admin view). */
+@utility icon-orb-primary {
+  @apply rounded-full bg-primary/10 p-2.5 text-primary ring ring-inset ring-primary/25;
+}
+
+/* Signed amounts: the sign and the colour carry the meaning, the digits stay quiet. */
+@utility amount {
+  @apply font-semibold tabular-nums whitespace-nowrap;
+}
+
+@utility amount-positive {
+  color: var(--app-amount-positive);
+}
+
+@utility amount-negative {
+  color: var(--app-amount-negative);
+}
+
+@utility amount-reversal {
+  color: var(--app-amount-reversal);
+}
+
+@utility amount-pending {
+  color: var(--app-amount-pending);
+}
+
 @utility table-container {
   /* ============ 表格样式 ============ */
   @apply overflow-x-auto rounded-lg border border-default;
@@ -713,23 +801,23 @@ html[data-theme-switching]::view-transition-new(root) {
 
   .modal-enter-active & {
     transition:
-      transform 420ms cubic-bezier(0.22, 1.06, 0.36, 1),
-      opacity 300ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+      transform 240ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+      opacity 220ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
   }
 
   .modal-leave-active & {
     transition:
-      transform 200ms cubic-bezier(0.4, 0, 1, 1),
-      opacity 200ms cubic-bezier(0.4, 0, 1, 1);
+      transform 160ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+      opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
   }
 
   .modal-enter-from & {
-    transform: scale(0.965) translateY(14px);
+    transform: scale(0.96) translateY(8px);
     opacity: 0;
   }
 
   .modal-leave-to & {
-    transform: scale(0.965) translateY(14px);
+    transform: scale(0.97) translateY(4px);
     opacity: 0;
   }
 
@@ -745,12 +833,12 @@ html[data-theme-switching]::view-transition-new(root) {
 
   @media (prefers-reduced-motion: reduce) {
     .modal-enter-active & {
-      transition-duration: 1ms;
+      transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
       transition-delay: 0ms;
     }
 
     .modal-leave-active & {
-      transition-duration: 1ms;
+      transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
       transition-delay: 0ms;
     }
 
@@ -798,38 +886,38 @@ html[data-theme-switching]::view-transition-new(root) {
 }
 
 @utility modal-enter-active {
-  transition: opacity 280ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  transition: opacity 220ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 
   & .modal-content {
     transition:
-      transform 420ms cubic-bezier(0.22, 1.06, 0.36, 1),
-      opacity 300ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+      transform 240ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+      opacity 220ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
   }
 
   @media (prefers-reduced-motion: reduce) {
-    transition-duration: 1ms;
+    transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
     transition-delay: 0ms;
     & .modal-content {
-      transition-duration: 1ms;
+      transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
       transition-delay: 0ms;
     }
   }
 }
 
 @utility modal-leave-active {
-  transition: opacity 200ms cubic-bezier(0.4, 0, 1, 1);
+  transition: opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 
   & .modal-content {
     transition:
-      transform 200ms cubic-bezier(0.4, 0, 1, 1),
-      opacity 200ms cubic-bezier(0.4, 0, 1, 1);
+      transform 160ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+      opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
   }
 
   @media (prefers-reduced-motion: reduce) {
-    transition-duration: 1ms;
+    transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
     transition-delay: 0ms;
     & .modal-content {
-      transition-duration: 1ms;
+      transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
       transition-delay: 0ms;
     }
   }
@@ -839,7 +927,7 @@ html[data-theme-switching]::view-transition-new(root) {
   opacity: 0;
 
   & .modal-content {
-    transform: scale(0.965) translateY(14px);
+    transform: scale(0.96) translateY(8px);
     opacity: 0;
   }
 
@@ -854,7 +942,7 @@ html[data-theme-switching]::view-transition-new(root) {
   opacity: 0;
 
   & .modal-content {
-    transform: scale(0.965) translateY(14px);
+    transform: scale(0.97) translateY(4px);
     opacity: 0;
   }
 
@@ -915,7 +1003,14 @@ html[data-theme-switching]::view-transition-new(root) {
   @apply rounded-lg shadow-lg;
   @apply border-l-4;
   @apply p-4;
-  @apply animate-slide-in-right;
+  transition:
+    transform 220ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    opacity 200ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+
+  @starting-style {
+    opacity: 0;
+    transform: translateX(20px);
+  }
 }
 
 @utility toast-success {
@@ -1006,11 +1101,11 @@ html[data-theme-switching]::view-transition-new(root) {
 }
 
 @utility progress-bar {
-  @apply h-full bg-primary;
-  /* `transition-all` re-resolved every property on each frame of the fill; width is the only
-     thing that moves. */
-  transition-property: width;
-  transition-duration: 300ms;
+  @apply h-full w-full bg-primary;
+  transform-origin: left;
+  transition-property: transform;
+  transition-duration: 240ms;
+  transition-timing-function: var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 @utility switch {
@@ -1125,24 +1220,27 @@ html[data-theme-switching]::view-transition-new(root) {
 
 @layer base {
   :root {
-    --cb-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --cb-ease-out: var(--ease-out);
     --cb-ease-press: cubic-bezier(0.3, 0, 0.2, 1);
-    --cb-t-fast: 120ms;
-    --cb-t-base: 240ms;
+    --cb-t-fast: 140ms;
+    --cb-t-base: 220ms;
     --cb-lift: -1px;
     --cb-press: 0.97;
-    /* Primary scale: light = sakura tints (50-300) + ink (400-950); dark = unchanged rose. */
-    --c-primary-50: 250 250 250;
-    --c-primary-100: 245 245 245;
-    --c-primary-200: 229 229 229;
-    --c-primary-300: 212 212 212;
-    --c-primary-400: 138 129 133;
-    --c-primary-500: 107 98 102;
-    --c-primary-600: 47 42 44;
-    --c-primary-700: 33 29 31;
-    --c-primary-800: 24 21 22;
-    --c-primary-900: 17 15 16;
-    --c-primary-950: 10 9 9;
+    /* Default Studio Blue scale (light/dark fallback before useSiteTheme runs). */
+    --c-primary-50: 239 246 255;
+    --c-primary-100: 219 234 254;
+    --c-primary-200: 190 219 255;
+    --c-primary-300: 142 197 255;
+    --c-primary-400: 81 162 255;
+    --c-primary-500: 43 127 255;
+    --c-primary-600: 21 93 252;
+    --c-primary-700: 20 71 230;
+    --c-primary-800: 25 60 184;
+    --c-primary-900: 28 57 142;
+    --c-primary-950: 22 36 86;
   }
 
   * {
@@ -1156,17 +1254,17 @@ html[data-theme-switching]::view-transition-new(root) {
 
   .dark {
     color-scheme: dark;
-    --c-primary-50: 253 242 245;
-    --c-primary-100: 251 233 239;
-    --c-primary-200: 246 208 221;
-    --c-primary-300: 238 170 193;
-    --c-primary-400: 224 130 162;
-    --c-primary-500: 204 94 131;
-    --c-primary-600: 173 68 103;
-    --c-primary-700: 150 58 89;
-    --c-primary-800: 123 49 73;
-    --c-primary-900: 101 42 62;
-    --c-primary-950: 58 21 34;
+    --c-primary-50: 239 246 255;
+    --c-primary-100: 219 234 254;
+    --c-primary-200: 190 219 255;
+    --c-primary-300: 142 197 255;
+    --c-primary-400: 81 162 255;
+    --c-primary-500: 43 127 255;
+    --c-primary-600: 21 93 252;
+    --c-primary-700: 20 71 230;
+    --c-primary-800: 25 60 184;
+    --c-primary-900: 28 57 142;
+    --c-primary-950: 22 36 86;
   }
 
   body {
@@ -1259,5 +1357,186 @@ html[data-theme-switching]::view-transition-new(root) {
 
   input[type='number'] {
     -moz-appearance: textfield;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   iOS-style continuous curvature.
+
+   `corner-shape: squircle` swaps the circular arc of border-radius for a
+   superellipse — the corner Apple actually draws — while leaving the box model
+   alone, so borders, shadows, focus rings and floating layers keep working.
+   A clip-path would break all of those. Support is progressive: browsers
+   without it keep the plain circular radii, so nothing regresses.
+--------------------------------------------------------------------------- */
+@supports (corner-shape: squircle) {
+  /* Only surfaces that opted into rounding; `rounded-full` must stay a circle
+     so avatars, dots and pills do not turn into squares. Wrapped in `:where()`
+     (0,0,0) so explicit component overrides like `.auth-step-back` always win. */
+  :where(
+    [class*='rounded-']:not([class~='rounded-full']):not([class~='rounded-none']),
+    button:not([class~='rounded-full']),
+    input:not([class~='rounded-full']),
+    textarea:not([class~='rounded-full']),
+    select:not([class~='rounded-full'])
+  ) {
+    corner-shape: squircle;
+  }
+
+  /* Components that set `border-radius` in their own CSS (sidebar logo, header balance, metric tiles,
+     tables, .btn-* utilities...) carry no `rounded-*` class, so the rule above never reached them and their
+     corners stayed circular next to squircle neighbours. The selector list is the set of classes the audit
+     (real Chrome, every console page, light + dark) found still circular; add a class here when a new
+     component sets its own radius. Pills and circles are NOT listed: a squircle makes them lose their round ends. */
+  .sidebar-logo,
+  .sidebar-brand-link,
+  .sidebar-brand-title-link,
+  .console-sidebar [data-slot='link'],
+  .console-sidebar [data-slot='childLink'],
+  .header-balance,
+  .header-balance::after,
+  .header-balance-frozen,
+  .header-balance-detail,
+  .signal-metric,
+  .signal-reading,
+  .signal-count,
+  .usage-table,
+  .table-scroll-container,
+  .select-trigger,
+  .select-dropdown-portal,
+  .date-picker-trigger,
+  .date-picker-dropdown,
+  .date-picker-input,
+  .dropdown,
+  .modal-content,
+  .dialog-container,
+  .glass-card,
+  .card-glass,
+  .table-container,
+  .auth-card,
+  .profile-identity-avatar,
+  .social-auth-button,
+  .model-icon-fallback,
+  .btn,
+  .btn-primary,
+  .btn-secondary,
+  .btn-ghost,
+  .btn-danger,
+  .btn-success,
+  .btn-icon,
+  .card,
+  .surface-card,
+  .input {
+    corner-shape: squircle;
+  }
+
+  /* Second audit round (admin pages and open overlays), same method as above:
+     - the onboarding tour popover (driver.js) and its keyboard hints: own CSS radius, and a bare <kbd> has no class;
+     - Nuxt UI tab triggers: their class list carries an indicator variant (`...:after:rounded-full`), and the generic
+       rule's substring test `[class*='rounded-full']` takes that for "this element is a pill". Match the exact token
+       instead, so a trigger that really is a pill (`rounded-full` on its own) is still left round;
+     - page-level cards, tickets, and markdown surfaces that set their own radius. */
+  .driver-popover,
+  .driver-popover kbd,
+  .driver-active-element,
+  [role='tab']:not([class~='rounded-full']),
+  .usage-detail-content,
+  .setting-summary,
+  .tickets-heading-icon,
+  .tickets-status-tabs button span,
+  .tickets-search,
+  .ticket-select,
+  .ticket-composer-drop-hint,
+  .ticket-lightbox-btn,
+  .ticket-lightbox-inner img,
+  .ticket-create-form,
+  .tickets-list-skeleton span,
+  .markdown-body code,
+  .markdown-body pre,
+  .markdown-body table,
+  .markdown-body img,
+  .legal-footer-link:focus-visible,
+  /* M2–M7 custom-radius non-pill surfaces */
+  .model-test-search-wrap,
+  .model-test-button,
+  .model-test-text-btn,
+  .model-test-filter,
+  .model-test-table-wrap,
+  .model-test-status,
+  .model-test-failure,
+  .model-test-failure-badge,
+  .model-test-result-full,
+  .model-test-button.is-row,
+  .model-test-media img,
+  .model-test-result video,
+  .model-test-lightbox img,
+  .account-test-status,
+  .account-test-upload-preview,
+  .account-test-settings,
+  .admin-menu,
+  .admin-menu .admin-menu-item,
+  .account-advanced-summary:focus-visible,
+  .site-theme-preview,
+  .site-theme-preview-button,
+  .site-theme-preview-badge,
+  .v3-bar-hitbox:focus-visible,
+  .profile-bindings-panel .rounded-2xl.h-11.w-11,
+  .ephemeral-key-bar,
+  .ephemeral-key-bar__close,
+  .key-more-toggle,
+  .key-row-action,
+  .affiliate-section,
+  .affiliate-metrics,
+  .usage-tabs,
+  .usage-tab,
+  .custom-page-card,
+  .toc-close-btn,
+  .toc-item,
+  .toc-toggle-btn,
+  .custom-open-fab,
+  .copy-btn,
+  .console-signal .signal-channel-card-grid > .grid,
+  .console-signal .channel-range-switch,
+  .settings-section-highlight,
+  .legal-document-content blockquote,
+  .legal-brand,
+  .legal-nav-link {
+    corner-shape: squircle;
+  }
+
+  @media (max-width: 768px) {
+    .legal-nav-link {
+      corner-shape: round;
+    }
+  }
+
+  .tx-list-row--fresh::after,
+  .console-sidebar [data-slot='link']::before,
+  .console-sidebar [data-slot='childLink']::before,
+  [data-slot='link']::before,
+  [data-slot='childLink']::before {
+    corner-shape: inherit;
+  }
+
+  html .auth-card .btn,
+  html button.auth-step-back,
+  html .auth-step-back {
+    corner-shape: round;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Mobile hardening: touch-sized viewports only.
+
+   1. iOS Safari zooms the whole page when a focused form control has
+      font-size < 16px. The shared `.input` utility is 14px (text-sm), so the
+      profile / TOTP-setup / deposit forms would jump on focus. The auth pages
+      already opt into 16px via auth-quiet.css; this covers the rest.
+   2. Unlayered so it wins over the `text-sm` bundled into the utility; desktop
+      keeps the compact 14px control.
+--------------------------------------------------------------------------- */
+@media (max-width: 767px) {
+  .input {
+    font-size: 16px;
   }
 }

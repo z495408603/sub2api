@@ -29,7 +29,6 @@ function event(id: number, status: 'success' | 'degraded'): MonitorQualityEvent 
   return {
     id,
     group_id: 43,
-    account_id: 7,
     model_id: 'claude-sonnet-5',
     status,
     error_message: status === 'degraded' ? 'feet do not plausibly contact crank pedals' : '',
@@ -93,15 +92,20 @@ describe('ChannelMonitorV3QualityHistory', () => {
     expect(wrapper.find('[data-testid="channel-quality-history"]').exists()).toBe(false)
   })
 
-  it('renders one chip per completed check and marks degraded ones', async () => {
-    mockedEvents.mockResolvedValue([event(2, 'degraded'), event(1, 'success')])
+  it('left-aligns completed checks from oldest to newest and marks degraded ones', async () => {
+    mockedEvents.mockResolvedValue([
+      { ...event(2, 'degraded'), created_at: '2026-11-17T12:00:00Z' },
+      { ...event(1, 'success'), created_at: '2026-11-17T11:55:00Z' },
+    ])
     const wrapper = mountHistory()
     await flushPromises()
     expect(mockedEvents).toHaveBeenCalledWith(43, 30)
+    expect(wrapper.get('.quality-history-strip').classes()).toContain('justify-start')
     const chips = wrapper.findAll('.quality-history-chip')
     expect(chips).toHaveLength(2)
-    expect(chips[0].classes()).toContain('is-degraded')
-    expect(chips[1].classes()).toContain('is-pass')
+    expect(chips.map(chip => chip.attributes('data-testid'))).toEqual(['quality-history-chip-1', 'quality-history-chip-2'])
+    expect(chips[0].classes()).toContain('is-pass')
+    expect(chips[1].classes()).toContain('is-degraded')
   })
 
   it('shows the empty state when no completed checks exist', async () => {
@@ -142,6 +146,52 @@ describe('ChannelMonitorV3QualityHistory', () => {
     await chip.trigger('mouseenter')
     await flushPromises()
     expect(mockedArtwork).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps existing chips mounted without flashing loading on 60s silent background polls', async () => {
+    vi.useFakeTimers()
+    let resolveRefresh!: (value: MonitorQualityEvent[]) => void
+    mockedEvents
+      .mockResolvedValueOnce([event(1, 'success')])
+      .mockImplementationOnce(() => new Promise<MonitorQualityEvent[]>((resolve) => { resolveRefresh = resolve }))
+    const wrapper = mountHistory()
+    try {
+      await flushPromises()
+      const initialChip = wrapper.get('[data-testid="quality-history-chip-1"]').element
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(mockedEvents).toHaveBeenCalledTimes(2)
+      expect(wrapper.text()).not.toContain('monitorCommon.qualityHistoryLoading')
+      expect(wrapper.get('[data-testid="quality-history-chip-1"]').element).toBe(initialChip)
+      resolveRefresh([event(1, 'success'), event(2, 'degraded')])
+      await flushPromises()
+      expect(wrapper.findAll('.quality-history-chip')).toHaveLength(2)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps empty state displayed without flashing loading on 60s silent background polls when events is empty', async () => {
+    vi.useFakeTimers()
+    let resolveRefresh!: (value: MonitorQualityEvent[]) => void
+    mockedEvents
+      .mockResolvedValueOnce([])
+      .mockImplementationOnce(() => new Promise<MonitorQualityEvent[]>((resolve) => { resolveRefresh = resolve }))
+    const wrapper = mountHistory()
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('monitorCommon.qualityHistoryEmpty')
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(mockedEvents).toHaveBeenCalledTimes(2)
+      expect(wrapper.text()).not.toContain('monitorCommon.qualityHistoryLoading')
+      expect(wrapper.text()).toContain('monitorCommon.qualityHistoryEmpty')
+      resolveRefresh([])
+      await flushPromises()
+      expect(wrapper.text()).toContain('monitorCommon.qualityHistoryEmpty')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 
   it('reports a failed artwork load without breaking the popover', async () => {

@@ -1,30 +1,28 @@
 <template>
-  <div class="space-y-4">
-    <button type="button" :disabled="disabled" class="btn btn-secondary w-full" @click="startLogin">
-      <span
-        class="mr-2 inline-flex h-5 w-5 items-center justify-center rounded-full bg-primary-100 text-xs font-semibold text-primary-700 dark:bg-primary-900/30 dark:text-primary-300"
-      >
-        {{ providerInitial }}
-      </span>
-      {{ t('auth.oidc.signIn', { providerName: normalizedProviderName }) }}
-    </button>
-
-    <div v-if="showDivider" class="flex items-center gap-3">
-      <div class="h-px flex-1 bg-gray-200 dark:bg-dark-700"></div>
-      <span class="text-xs text-gray-500 dark:text-dark-400">
-        {{ t('auth.oauthOrContinue') }}
-      </span>
-      <div class="h-px flex-1 bg-gray-200 dark:bg-dark-700"></div>
-    </div>
-  </div>
+  <!-- Generic OIDC sign-in: provider name decides the label, OpenID mark the icon. -->
+  <SocialLoginButtons
+    :providers="providers"
+    :disabled="disabled"
+    :divider="showDivider"
+    :divider-label="t('auth.oauthOrContinue')"
+    @select="startLogin"
+  >
+    <template #icon-oidc>
+      <OidcMark class="size-5 text-sky-600 dark:text-sky-400" />
+    </template>
+  </SocialLoginButtons>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import OidcMark from './OidcMark.vue'
+import SocialLoginButtons from '@/components/common/SocialLoginButtons.vue'
+import type { SocialLoginProvider } from '@/components/common/socialLogin'
 import type { OAuthLoginStart } from '@/api/auth'
 import { resolveAffiliateReferralCode, storeOAuthAffiliateCode } from '@/utils/oauthAffiliate'
+import { sanitizeInternalRedirectPath } from '@/utils/url'
 
 const props = withDefaults(defineProps<{
   disabled?: boolean
@@ -47,10 +45,14 @@ const normalizedProviderName = computed(() => {
   return name || 'OIDC'
 })
 
-const providerInitial = computed(() => normalizedProviderName.value.charAt(0).toUpperCase() || 'O')
+const providers = computed<SocialLoginProvider[]>(() => [{
+  id: 'oidc',
+  label: t('auth.oidc.signIn', { providerName: normalizedProviderName.value }),
+  ariaLabel: t('auth.oidc.signIn', { providerName: normalizedProviderName.value })
+}])
 
 function startLogin(): void {
-  const redirectTo = (route.query.redirect as string) || '/dashboard'
+  const redirectTo = sanitizeInternalRedirectPath(route.query.redirect, '/dashboard')
   storeOAuthAffiliateCode(resolveAffiliateReferralCode(props.affCode, route.query.aff, route.query.aff_code))
   emit('start', { provider: 'oidc', params: { redirect: redirectTo } })
 }

@@ -1,17 +1,16 @@
 <template>
-  <div class="relative inline-block">
+  <UTooltip
+    :content="{ side: 'bottom', align: 'center', collisionPadding: 8 }"
+    :delay-duration="0"
+    :ui="{ content: ['h-auto w-80 max-w-[min(22rem,calc(100vw-1rem))] rounded-lg border bg-default p-0 text-xs shadow-xl ring-0', popoverBorderClass] }"
+  >
     <span
-      ref="triggerEl"
       :class="[
         'inline-flex cursor-help items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium transition-colors',
         effectivePlatform
           ? platformBadgeClass(effectivePlatform)
-          : 'border-gray-200 bg-gray-50 text-gray-700 dark:border-dark-600 dark:bg-dark-800 dark:text-gray-300',
+          : 'border-default bg-muted text-default',
       ]"
-      @mouseenter="onEnter"
-      @mouseleave="onLeave"
-      @focusin="onEnter"
-      @focusout="onLeave"
       tabindex="0"
     >
       <PlatformIcon
@@ -21,25 +20,15 @@
       />
       <span
         v-if="showPlatform && model.platform"
-        class="rounded-sm bg-gray-200/60 px-1 text-[10px] uppercase text-gray-600 dark:bg-dark-700 dark:text-gray-400"
+        class="rounded-sm bg-elevated px-1 text-[10px] uppercase text-muted"
       >
         {{ model.platform }}
       </span>
       {{ model.name }}
     </span>
 
-    <!-- Teleport to body so the popover is not clipped by card/overflow-hidden
-         ancestors. Fixed-position coords are computed from the trigger's
-         bounding rect; re-measured on enter / scroll / resize. -->
-    <Teleport to="body">
-      <div
-        v-show="show"
-        ref="popoverEl"
-        role="tooltip"
-        class="pointer-events-none fixed z-99999 w-80 max-w-[min(22rem,calc(100vw-1rem))] rounded-lg border bg-white text-xs shadow-xl dark:bg-dark-800"
-        :class="[popoverBorderClass]"
-        :style="popoverStyle"
-      >
+    <template #content>
+      <div class="pointer-events-none">
         <!-- Header：平台主题色背景，含模型名 + 平台徽章 -->
         <div
           class="flex items-center justify-between gap-2 rounded-t-lg border-b px-3 py-2"
@@ -48,20 +37,20 @@
           <span class="truncate font-semibold">{{ model.name }}</span>
           <span
             v-if="model.platform"
-            class="flex-shrink-0 rounded-sm bg-white/70 px-1.5 py-0.5 text-[10px] uppercase tracking-wide dark:bg-dark-900/60"
+            class="flex-shrink-0 rounded-sm bg-default/70 px-1.5 py-0.5 text-[10px] uppercase tracking-wide"
           >
             {{ model.platform }}
           </span>
         </div>
 
         <div class="p-3">
-          <div v-if="!model.pricing" class="text-gray-500 dark:text-gray-400">
+          <div v-if="!model.pricing" class="text-muted">
             {{ noPricingLabel }}
           </div>
 
-          <div v-else class="space-y-2 text-gray-700 dark:text-gray-300">
+          <div v-else class="space-y-2 text-default">
             <div class="flex justify-between">
-              <span class="text-gray-500 dark:text-gray-400">{{ t(prefixKey('billingMode')) }}</span>
+              <span class="text-muted">{{ t(prefixKey('billingMode')) }}</span>
               <span>{{ billingModeLabel }}</span>
             </div>
 
@@ -88,6 +77,13 @@
                 v-if="model.pricing.cache_write_1h_price != null"
                 :label="t(prefixKey('cacheWrite1hPrice'))"
                 :value="model.pricing.cache_write_1h_price"
+                :unit="t(prefixKey('unitPerMillion'))"
+                :scale="perMillionScale"
+              />
+              <PricingRow
+                v-if="model.pricing.cache_write_12h_price != null"
+                :label="t(prefixKey('cacheWrite12hPrice'))"
+                :value="model.pricing.cache_write_12h_price"
                 :unit="t(prefixKey('unitPerMillion'))"
                 :scale="perMillionScale"
               />
@@ -140,16 +136,16 @@
               class="mt-2 border-t pt-2"
               :class="[popoverBorderClass]"
             >
-              <div class="mb-1 font-medium text-gray-600 dark:text-gray-400">
+              <div class="mb-1 font-medium text-muted">
                 {{ t(prefixKey('intervals')) }}
               </div>
               <div class="space-y-1">
                 <div
                   v-for="(iv, idx) in model.pricing.intervals"
                   :key="idx"
-                  class="flex justify-between text-[11px]"
+                  class="flex justify-between text-[11px] tabular-nums"
                 >
-                  <span class="text-gray-500 dark:text-gray-400">
+                  <span class="text-muted">
                     <template v-if="iv.tier_label">{{ iv.tier_label }}</template>
                     <template v-else>{{ formatRange(iv.min_tokens, iv.max_tokens) }}</template>
                   </span>
@@ -160,12 +156,12 @@
           </div>
         </div>
       </div>
-    </Teleport>
-  </div>
+    </template>
+  </UTooltip>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import PricingRow from './PricingRow.vue'
 import { formatScaled, resolveIntervalPrices } from '@/utils/pricing'
@@ -214,12 +210,12 @@ const perMillionScale = 1_000_000
 const popoverBorderClass = computed(() =>
   effectivePlatform.value
     ? platformBorderClass(effectivePlatform.value)
-    : 'border-gray-200 dark:border-dark-600',
+    : 'border-default',
 )
 const popoverHeaderClass = computed(() =>
   effectivePlatform.value
     ? platformBadgeLightClass(effectivePlatform.value)
-    : 'bg-gray-50 text-gray-700 dark:bg-dark-700/60 dark:text-gray-300',
+    : 'bg-muted text-default',
 )
 
 function prefixKey(k: string): string {
@@ -254,62 +250,4 @@ function formatInterval(iv: UserPricingInterval, pricing: UserSupportedModelPric
   const output = formatScaled(resolved.output_price, perMillionScale)
   return `${input} / ${output}`
 }
-
-// ── Popover positioning ─────────────────────────────────────────────
-// Teleport-to-body + fixed positioning avoids being clipped by
-// overflow-hidden ancestors (the parent table card). We re-measure on
-// hover enter, scroll, and resize. Pinning to the trigger's top-center
-// with a flip when the viewport edge is near keeps it aligned without a
-// full-blown positioning lib.
-const show = ref(false)
-const triggerEl = ref<HTMLElement | null>(null)
-const popoverEl = ref<HTMLElement | null>(null)
-const popoverStyle = ref<Record<string, string>>({ top: '0px', left: '0px' })
-
-function updatePosition() {
-  const trigger = triggerEl.value
-  if (!trigger) return
-  const rect = trigger.getBoundingClientRect()
-  const margin = 8
-  const popover = popoverEl.value
-  const popWidth = popover?.offsetWidth ?? 320
-  const popHeight = popover?.offsetHeight ?? 240
-  const vw = window.innerWidth
-  const vh = window.innerHeight
-
-  let top = rect.bottom + margin
-  // Flip upward if it would overflow below.
-  if (top + popHeight > vh - margin) {
-    top = Math.max(margin, rect.top - popHeight - margin)
-  }
-
-  let left = rect.left + rect.width / 2 - popWidth / 2
-  if (left < margin) left = margin
-  if (left + popWidth > vw - margin) left = vw - margin - popWidth
-
-  popoverStyle.value = {
-    top: `${Math.round(top)}px`,
-    left: `${Math.round(left)}px`,
-  }
-}
-
-function onEnter() {
-  show.value = true
-  nextTick(() => {
-    updatePosition()
-    window.addEventListener('scroll', updatePosition, true)
-    window.addEventListener('resize', updatePosition)
-  })
-}
-
-function onLeave() {
-  show.value = false
-  window.removeEventListener('scroll', updatePosition, true)
-  window.removeEventListener('resize', updatePosition)
-}
-
-onBeforeUnmount(() => {
-  window.removeEventListener('scroll', updatePosition, true)
-  window.removeEventListener('resize', updatePosition)
-})
 </script>

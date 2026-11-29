@@ -143,6 +143,38 @@ func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64
 	return c.rdb.Del(ctx, key).Err()
 }
 
+// routeGroupPrefix namespaces the smart-routing group bindings away from the
+// account-level sticky sessions above.
+const routeGroupPrefix = "route_group:"
+
+// buildRouteGroupKey names the binding of one conversation to one of an API key's
+// groups: route_group:{apiKeyID}:{model}:{session}. The model and the session hash
+// are digested so the key stays short and safe whatever the client sent.
+func buildRouteGroupKey(apiKeyID int64, model, sessionHash string) string {
+	m := sha256.Sum256([]byte(model))
+	h := sha256.Sum256([]byte(sessionHash))
+	return fmt.Sprintf("%s%d:%s:%s", routeGroupPrefix, apiKeyID, hex.EncodeToString(m[:6]), hex.EncodeToString(h[:12]))
+}
+
+var _ service.RouteGroupBindingCache = (*gatewayCache)(nil)
+
+// GetRouteGroup returns the group a session is bound to, or ErrStickySessionNotFound.
+func (c *gatewayCache) GetRouteGroup(ctx context.Context, apiKeyID int64, model, sessionHash string) (int64, error) {
+	groupID, err := c.rdb.Get(ctx, buildRouteGroupKey(apiKeyID, model, sessionHash)).Int64()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return 0, service.ErrStickySessionNotFound
+		}
+		return 0, err
+	}
+	return groupID, nil
+}
+
+// SetRouteGroup binds (or re-binds) a session to a group and restarts its lifetime.
+func (c *gatewayCache) SetRouteGroup(ctx context.Context, apiKeyID int64, model, sessionHash string, groupID int64, ttl time.Duration) error {
+	return c.rdb.Set(ctx, buildRouteGroupKey(apiKeyID, model, sessionHash), groupID, ttl).Err()
+}
+
 var claimOpenAIResponsesSessionWindowScript = redis.NewScript(`
 local previous = redis.call('GET', KEYS[1])
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
@@ -302,12 +334,14 @@ var _ service.LiveCallStore = (*gatewayCache)(nil)
 
 const reasoningContentPrefix = "reasoning_content:"
 
-// reasoningContentDefaultTTL 是 reasoning 缓存的默认过期时间。Codex 会话可能
-// 跨多天恢复，取 7 天；调用方传入非正 TTL 时兜底。
-const reasoningContentDefaultTTL = 7 * 24 * time.Hour
+// reasoningContentDefaultTTL 是 reasoning 缓存的默认过期时间（调用方传入非正 TTL 时兜底）。
+// 从 7 天缩至 48 小时，防止 Redis 中 reasoning_content:* 长期堆积占满内存/Swap；
+// 当前未暴露独立配置项，如需调整直接修改此常量。
+const reasoningContentDefaultTTL = 48 * time.Hour
 
 // SetReasoningContent 按 reasoning item id 缓存 reasoning 全文。
 // itemID 或 content 为空时直接返回 nil（无可缓存内容，属正常情况而非错误）。
+// 大值会被透明 gzip 压缩后再存（见 gateway_cache_reasoning_codec.go），对调用方不可见。
 func (c *gatewayCache) SetReasoningContent(ctx context.Context, itemID string, content string, ttl time.Duration) error {
 	if c == nil || c.rdb == nil {
 		return errors.New("gateway cache unavailable")
@@ -319,11 +353,12 @@ func (c *gatewayCache) SetReasoningContent(ctx context.Context, itemID string, c
 	if ttl <= 0 {
 		ttl = reasoningContentDefaultTTL
 	}
-	return c.rdb.Set(ctx, reasoningContentPrefix+itemID, content, ttl).Err()
+	return c.rdb.Set(ctx, reasoningContentPrefix+itemID, encodeReasoningContent(itemID, content), ttl).Err()
 }
 
-// GetReasoningContent 返回缓存的 reasoning 全文；未命中返回
-// service.ErrReasoningContentNotFound。
+// GetReasoningContent 返回缓存的 reasoning 全文（压缩值会被还原，与写入时逐字节相同）；
+// 未命中返回 service.ErrReasoningContentNotFound。压缩流损坏或解压超限也按未命中处理，
+// 调用方对未命中本来就是降级，不能因此多出一类错误。
 func (c *gatewayCache) GetReasoningContent(ctx context.Context, itemID string) (string, error) {
 	if c == nil || c.rdb == nil {
 		return "", errors.New("gateway cache unavailable")
@@ -339,7 +374,11 @@ func (c *gatewayCache) GetReasoningContent(ctx context.Context, itemID string) (
 		}
 		return "", err
 	}
-	return val, nil
+	content, ok := decodeReasoningContent(val)
+	if !ok {
+		return "", service.ErrReasoningContentNotFound
+	}
+	return content, nil
 }
 
 const (

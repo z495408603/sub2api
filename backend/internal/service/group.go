@@ -35,6 +35,7 @@ type Group struct {
 	DuplicateOperationID string
 
 	SubscriptionType    string
+	DailyResetMode      string
 	DailyLimitUSD       *float64
 	WeeklyLimitUSD      *float64
 	MonthlyLimitUSD     *float64
@@ -63,8 +64,17 @@ type Group struct {
 	// nil 表示使用默认价 defaultWebSearchPricePerCall（官方 $10/1000 次）。
 	WebSearchPricePerCall *float64
 
+	// 工具端点倍率配置（DeepSeek search/fetch/ocr/tts/asr 使用）：
+	// ToolRateIndependent 为 false 时跟随分组/用户有效倍率（不含高峰倍率）；
+	// 为 true 时使用 ToolRateMultiplier。
+	ToolRateIndependent bool
+	ToolRateMultiplier  float64
 	// 搜索工具显式定价（per 1k calls）。
 	SearchPricePer1k *float64
+	// 网页抓取工具显式定价（per 1k calls）；nil 时回落 SearchPricePer1k 再回落默认价，0 免费。
+	FetchPricePer1k *float64
+	// OCR 单价（每 1,000 页，计价单位与本组其它价格一致）；nil 使用默认价，0 免费。
+	OCRPricePer1kPages *float64
 	// 搜索专用凭据：分组可以单独指定一套搜索服务地址与 key，
 	// 不必与模型账号共用额度。为空时回落到账号自带值。
 	SearchProviderBaseURL *string
@@ -112,10 +122,17 @@ type Group struct {
 	CrossProtocolConversionEnabled bool
 	// ReturnRequestedModel overrides response model metadata with the requested
 	// model name, including requests that have no model mapping.
-	ReturnRequestedModel        bool `json:"return_requested_model"`
-	AllowLive                   bool
-	ForceOpenAIFast             bool // 强制 OpenAI 网关请求使用 service_tier=priority
-	FreeOpenAIFast              bool // OpenAI Fast 请求按 Standard 价格向用户计费
+	ReturnRequestedModel bool `json:"return_requested_model"`
+	// SaveResponseMsgID records Claude/Anthropic response message id (e.g. msg_...)
+	// onto usage_logs when enabled for an Anthropic group.
+	SaveResponseMsgID bool `json:"save_response_msg_id"`
+	AllowLive         bool
+	ForceOpenAIFast   bool // 强制 OpenAI 网关请求使用 service_tier=priority
+	FreeOpenAIFast    bool // OpenAI Fast 请求按 Standard 价格向用户计费
+	// OpenAIFastMultiplier / OpenAIUltrafastMultiplier 是叠加在分组倍率上的服务档位倍率：
+	// nil 沿用官方档位价（Fast 通常 2x，GPT-5.5 为 2.5x，UltraFast 6x）；1 表示不加价。
+	OpenAIFastMultiplier        *float64
+	OpenAIUltrafastMultiplier   *float64
 	RequireOAuthOnly            bool // 仅允许非 apikey 类型账号关联（OpenAI/Antigravity/Anthropic/Gemini）
 	RequirePrivacySet           bool // 调度时仅允许 privacy 已成功设置的账号（OpenAI/Antigravity/Anthropic/Gemini）
 	DefaultMappedModel          string
@@ -146,6 +163,10 @@ type Group struct {
 	ProfitMinMargin      float64 // 最低毛利率，小数存储（0.30=30%）
 	ProfitSafetyBuffer   float64 // 安全缓冲，小数，与 margin 相加后从 D 中扣除
 
+	// 分站分销白名单与 L0 平台分销底价倍率（migration 359）。
+	SubsiteDistributable     bool
+	SubsiteMinRateMultiplier *float64
+
 	CreatedAt time.Time
 	UpdatedAt time.Time
 
@@ -167,6 +188,40 @@ func (g *Group) IsActive() bool {
 
 func (g *Group) IsSubscriptionType() bool {
 	return g.SubscriptionType == SubscriptionTypeSubscription
+}
+
+// NormalizeDailyResetMode normalizes empty or unknown reset modes to calendar midnight.
+func NormalizeDailyResetMode(mode string) string {
+	switch strings.TrimSpace(mode) {
+	case DailyResetModeAnchored24h:
+		return DailyResetModeAnchored24h
+	default:
+		return DailyResetModeCalendar
+	}
+}
+
+// ValidateDailyResetMode validates a daily_reset_mode input value.
+func ValidateDailyResetMode(mode string) error {
+	switch strings.TrimSpace(mode) {
+	case "", DailyResetModeCalendar, DailyResetModeAnchored24h:
+		return nil
+	default:
+		return fmt.Errorf("daily_reset_mode must be %q or %q", DailyResetModeCalendar, DailyResetModeAnchored24h)
+	}
+}
+
+// EffectiveDailyResetMode returns the group's normalized daily quota reset mode.
+func (g *Group) EffectiveDailyResetMode() string {
+	if g == nil {
+		return DailyResetModeCalendar
+	}
+	return NormalizeDailyResetMode(g.DailyResetMode)
+}
+
+// IsAnchored24hDailyReset reports whether the group resets daily quota on a
+// fixed 24-hour cadence anchored at subscription starts_at.
+func (g *Group) IsAnchored24hDailyReset() bool {
+	return g.EffectiveDailyResetMode() == DailyResetModeAnchored24h
 }
 
 func (g *Group) HasDailyLimit() bool {
@@ -489,4 +544,12 @@ func (g *Group) GetSearchPricePer1k() *float64 {
 		return nil
 	}
 	return g.SearchPricePer1k
+}
+
+// GetFetchPricePer1k returns explicit fetch tool price per 1k calls if configured.
+func (g *Group) GetFetchPricePer1k() *float64 {
+	if g == nil {
+		return nil
+	}
+	return g.FetchPricePer1k
 }

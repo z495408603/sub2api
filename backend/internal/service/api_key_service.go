@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"html"
 	"math"
 	"sort"
 	"strconv"
@@ -19,15 +18,35 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"github.com/Wei-Shaw/sub2api/internal/util/textsanitize"
 	"github.com/dgraph-io/ristretto"
 	"golang.org/x/sync/singleflight"
 )
 
+// maxAPIKeyNameRunes 与 api_keys.name VARCHAR(100) 对齐；超长直接截断而不是让
+// PostgreSQL 抛 22001（500）。
+const maxAPIKeyNameRunes = 100
+
+// normalizeAPIKeyName 把密钥名称清洗成纯文本；用户只提交了标记时给一个可读的
+// 兜底名，避免管理面出现空白行。api_keys.name 会进列表、通知和邮件。
+func normalizeAPIKeyName(raw string) string {
+	name := textsanitize.PlainTextMax(raw, maxAPIKeyNameRunes)
+	if name == "" && strings.TrimSpace(raw) != "" {
+		return "API Key"
+	}
+	return name
+}
+
 var (
-	ErrAPIKeyNotFound       = infraerrors.NotFound("API_KEY_NOT_FOUND", "api key not found")
-	ErrGroupNotAllowed      = infraerrors.Forbidden("GROUP_NOT_ALLOWED", "user is not allowed to bind this group")
+	ErrAPIKeyNotFound  = infraerrors.NotFound("API_KEY_NOT_FOUND", "api key not found")
+	ErrGroupNotAllowed = infraerrors.Forbidden("GROUP_NOT_ALLOWED", "user is not allowed to bind this group")
+	// ErrAPIKeyGroupRequired 用于「实例里已经有可分配分组，却要建一把无分组 key」。
+	// 无分组 key 在网关侧没有路由，等于废 key，因此在创建入口直接拒绝。
+	ErrAPIKeyGroupRequired  = infraerrors.BadRequest("API_KEY_GROUP_REQUIRED", "an API key must bind an available group")
 	ErrAPIKeyExists         = infraerrors.Conflict("API_KEY_EXISTS", "api key already exists")
 	ErrAPIKeyTooShort       = infraerrors.BadRequest("API_KEY_TOO_SHORT", "api key must be at least 16 characters")
+	ErrAPIKeyTooLong        = infraerrors.BadRequest("API_KEY_TOO_LONG", fmt.Sprintf("api key must be at most %d characters", MaxAPIKeyCredentialBytes))
+	ErrAPIKeyTooPredictable = infraerrors.BadRequest("API_KEY_TOO_PREDICTABLE", "API Key 太容易猜到，请留空让系统随机生成，或使用密码管理器随机生成")
 	ErrAPIKeyInvalidChars   = infraerrors.BadRequest("API_KEY_INVALID_CHARS", "api key can only contain letters, numbers, underscores, and hyphens")
 	ErrAPIKeyRateLimited    = infraerrors.TooManyRequests("API_KEY_RATE_LIMITED", "too many failed attempts, please try again later")
 	ErrAPIKeyCreateLimited  = infraerrors.TooManyRequests("API_KEY_CREATE_RATE_LIMITED", "too many api keys created recently, please try again later")
@@ -98,8 +117,10 @@ func (f APIKeyUpdateFields) IsEmpty() bool {
 type APIKeyRepository interface {
 	Create(ctx context.Context, key *APIKey) error
 	GetByID(ctx context.Context, id int64) (*APIKey, error)
-	// GetKeyAndOwnerID 仅获取 API Key 的 key 与所有者 ID，用于删除等轻量场景
-	GetKeyAndOwnerID(ctx context.Context, id int64) (string, int64, error)
+	// GetKeyHashAndOwnerID 仅获取 API Key 的凭据标识与所有者 ID，用于删除等轻量场景。
+	// 凭据标识优先返回 key_hash（新版行为）；尚未回填哈希的历史行回退返回明文，
+	// 保证删除时认证缓存仍能即时失效。
+	GetKeyHashAndOwnerID(ctx context.Context, id int64) (string, int64, error)
 	GetByKey(ctx context.Context, key string) (*APIKey, error)
 	// GetByKeyForAuth 认证专用查询，返回最小字段集
 	GetByKeyForAuth(ctx context.Context, key string) (*APIKey, error)
@@ -121,8 +142,10 @@ type APIKeyRepository interface {
 	// UpdateGroupIDByUserAndGroup 将用户下绑定 oldGroupID 的所有 Key 迁移到 newGroupID
 	UpdateGroupIDByUserAndGroup(ctx context.Context, userID, oldGroupID, newGroupID int64) (int64, error)
 	CountByGroupID(ctx context.Context, groupID int64) (int64, error)
-	ListKeysByUserID(ctx context.Context, userID int64) ([]string, error)
-	ListKeysByGroupID(ctx context.Context, groupID int64) ([]string, error)
+	// ListKeyHashesByUserID / ListKeyHashesByGroupID 返回 key_hash（不是明文）。
+	// 认证缓存键 = sha256(明文) = key_hash，批量失效缓存只需要哈希。
+	ListKeyHashesByUserID(ctx context.Context, userID int64) ([]string, error)
+	ListKeyHashesByGroupID(ctx context.Context, groupID int64) ([]string, error)
 
 	// Quota methods
 	IncrementQuotaUsed(ctx context.Context, id int64, amount float64) (float64, error)
@@ -183,8 +206,9 @@ func (d *APIKeyRateLimitData) EffectiveUsage7d() float64 {
 type APIKeyQuotaUsageState struct {
 	QuotaUsed float64
 	Quota     float64
-	Key       string
-	Status    string
+	// KeyHash 是 sha256 摘要（不是明文）：配额打满后要用它即时失效认证缓存。
+	KeyHash string
+	Status  string
 }
 
 // APIKeyCache defines cache operations for API key service
@@ -219,9 +243,16 @@ func NotifyAuthCacheSubscriptionReady(ctx context.Context) {
 	}
 }
 
-// APIKeyAuthCacheInvalidator 提供认证缓存失效能力
+// APIKeyAuthCacheInvalidator 提供认证缓存失效能力。
+//
+// 凭据改为只落哈希之后，「手上只有库里读出来的一行 APIKey、没有明文」的调用方
+// 必须用 InvalidateAuthCacheForAPIKey：它按 KeyHash（必要时再按明文）失效，
+// 不再假设调用方手里有明文。
 type APIKeyAuthCacheInvalidator interface {
 	InvalidateAuthCacheByKey(ctx context.Context, key string)
+	// InvalidateAuthCacheByHash 按落库的 key_hash 失效缓存（批量/无明文场景）。
+	InvalidateAuthCacheByHash(ctx context.Context, keyHash string)
+	InvalidateAuthCacheForAPIKey(ctx context.Context, apiKey *APIKey)
 	InvalidateAuthCacheByUserID(ctx context.Context, userID int64)
 	InvalidateAuthCacheByGroupID(ctx context.Context, groupID int64)
 }
@@ -338,7 +369,9 @@ type APIKeyService struct {
 	userGroupRateRepo         UserGroupRateRepository
 	cache                     APIKeyCache
 	rateLimitCacheInvalid     RateLimitCacheInvalidator // optional: invalidate Redis rate limit cache
+	billingCacheService       *BillingCacheService      // optional: captured from wire rateLimitCacheInvalid
 	concurrencyService        *ConcurrencyService
+	subsiteService            *SubsiteService
 	cfg                       *config.Config
 	authCacheL1               *ristretto.Cache
 	authNegativeCacheL1       *ristretto.Cache
@@ -419,10 +452,34 @@ func NewAPIKeyService(
 // Called after construction (e.g. in wire) to avoid circular dependencies.
 func (s *APIKeyService) SetRateLimitCacheInvalidator(inv RateLimitCacheInvalidator) {
 	s.rateLimitCacheInvalid = inv
+	if bcs, ok := inv.(*BillingCacheService); ok {
+		s.billingCacheService = bcs
+	}
+}
+
+// BillingCacheService returns the wired BillingCacheService when available.
+func (s *APIKeyService) BillingCacheService() *BillingCacheService {
+	if s == nil {
+		return nil
+	}
+	return s.billingCacheService
+}
+
+// HasAuthLookup reports whether this APIKeyService instance is backed by a
+// repository or auth cache (as opposed to a bare zero-value test stub).
+func (s *APIKeyService) HasAuthLookup() bool {
+	return s != nil && (s.apiKeyRepo != nil || s.cache != nil)
 }
 
 func (s *APIKeyService) SetConcurrencyService(concurrencyService *ConcurrencyService) {
 	s.concurrencyService = concurrencyService
+}
+
+func (s *APIKeyService) SetSubsiteService(subsiteService *SubsiteService) {
+	if s == nil {
+		return
+	}
+	s.subsiteService = subsiteService
 }
 
 // SetLastUsedScheduler routes authentication activity timestamps to the
@@ -480,11 +537,14 @@ func (s *APIKeyService) regenerateAPIKeyValue(ctx context.Context) (string, erro
 	return "", fmt.Errorf("generate regenerated api key: too many collisions")
 }
 
-// ValidateCustomKey 验证自定义API Key格式
+// ValidateCustomKey validates a new user-supplied credential without changing its value.
 func (s *APIKeyService) ValidateCustomKey(key string) error {
 	// 检查长度
 	if len(key) < 16 {
 		return ErrAPIKeyTooShort
+	}
+	if len(key) > MaxAPIKeyCredentialBytes {
+		return ErrAPIKeyTooLong
 	}
 
 	// 检查字符：只允许字母、数字、下划线、连字符
@@ -498,6 +558,13 @@ func (s *APIKeyService) ValidateCustomKey(key string) error {
 		return ErrAPIKeyInvalidChars
 	}
 
+	prefix := ""
+	if s != nil && s.cfg != nil {
+		prefix = s.cfg.Default.APIKeyPrefix
+	}
+	if hasPredictableCustomKeyPattern(key, prefix) {
+		return ErrAPIKeyTooPredictable
+	}
 	return nil
 }
 
@@ -559,15 +626,21 @@ func (s *APIKeyService) incrementAPIKeyErrorCount(ctx context.Context, userID in
 
 // canUserBindGroup 检查用户是否可以绑定指定分组
 // 对于订阅类型分组：检查用户是否有有效订阅
-// 对于标准类型分组：使用原有的 AllowedGroups 和 IsExclusive 逻辑
+// 对于标准类型分组：使用原有的 AllowedGroups 和 IsExclusive 逻辑，
+// 并对分站归属用户强制叠加 subsite_distributable + subsite_group_configs.enabled 约束。
 func (s *APIKeyService) canUserBindGroup(ctx context.Context, user *User, group *Group) bool {
 	// 订阅类型分组：需要有效订阅
 	if group.IsSubscriptionType() {
 		_, err := s.userSubRepo.GetActiveByUserIDAndGroupID(ctx, user.ID, group.ID)
 		return err == nil // 有有效订阅则允许
 	}
-	// 标准类型分组：使用原有逻辑
-	return user.CanBindGroup(group.ID, group.IsExclusive)
+	if !user.CanBindGroup(group.ID, group.IsExclusive) {
+		return false
+	}
+	if s.subsiteService != nil {
+		return s.subsiteService.IsGroupAllowedForSubsiteUser(ctx, user, group)
+	}
+	return true
 }
 
 // Create 创建API Key
@@ -595,9 +668,21 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 		}
 	}
 
-	routeIDs, primaryGroupID, err := s.validateAPIKeyGroupRoutes(ctx, user, req.GroupID, req.GroupIDs)
+	routeIDs, primaryGroupID, primaryGroup, err := s.validateAPIKeyGroupRoutes(ctx, user, req.GroupID, req.GroupIDs)
 	if err != nil {
 		return nil, err
+	}
+	// 无分组 key 在网关侧没有可用路由（列表里显示「未分组」、使用向导也会卡住），
+	// 相当于一把废 key。实例里只要还有可分配的分组就拒绝创建；只有在全新实例
+	// （一个活跃分组都没有）时才放行，避免初始化阶段完全建不了 key。
+	if len(routeIDs) == 0 {
+		hasGroups, err := s.instanceHasActiveGroups(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if hasGroups {
+			return nil, ErrAPIKeyGroupRequired
+		}
 	}
 	req.GroupID = primaryGroupID
 
@@ -644,7 +729,7 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 	apiKey := &APIKey{
 		UserID:           userID,
 		Key:              key,
-		Name:             html.EscapeString(req.Name),
+		Name:             normalizeAPIKeyName(req.Name),
 		GroupID:          req.GroupID,
 		Status:           StatusActive,
 		IPWhitelist:      req.IPWhitelist,
@@ -667,6 +752,9 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 		apiKey.ExpiresAt = &expiresAt
 	}
 
+	// 写库前补哈希/前缀：仓库层也会补一次（兜底其它调用方），但服务层先补齐
+	// 能保证「交给仓库的对象一定带哈希」，也方便断言创建路径不依赖明文落库。
+	apiKey.EnsureKeyHash()
 	if err := s.apiKeyRepo.Create(ctx, apiKey); err != nil {
 		return nil, fmt.Errorf("create api key: %w", err)
 	}
@@ -677,11 +765,43 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 		return nil, err
 	}
 	apiKey.RouteGroupIDs = persistedRouteGroupIDs(routeIDs)
+	if primaryGroup != nil {
+		// 回执与列表行保持同构：列表接口用 WithGroup 预加载分组，创建回执缺 group 时，
+		// 前端乐观插入的行在「立即使用密钥」里会被误判成「尚未分配分组」。
+		apiKey.Group = primaryGroup
+	}
 
 	s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
 	s.compileAPIKeyIPRules(apiKey)
 
 	return apiKey, nil
+}
+
+// instanceHasActiveGroups 报告实例里是否已经存在可分配的分组。
+// 创建无分组 key 之前用它判断：有分组就拒绝，全新实例才放行。
+func (s *APIKeyService) instanceHasActiveGroups(ctx context.Context) (bool, error) {
+	if s == nil || s.groupRepo == nil {
+		// 裁剪装配/单测里没有分组仓储时保持旧行为，不在创建入口阻断。
+		return false, nil
+	}
+	groups, err := s.groupRepo.ListActive(ctx)
+	if err != nil {
+		return false, fmt.Errorf("list active groups: %w", err)
+	}
+	return len(groups) > 0, nil
+}
+
+// ListActiveGroups 返回全部启用中的分组（只读，不按用户过滤）。Key 自助查询接口用它把 Key 绑定的
+// 备用分组解析成名称与状态；调用方负责缓存，不要在请求热路径上逐次调用。
+func (s *APIKeyService) ListActiveGroups(ctx context.Context) ([]Group, error) {
+	if s == nil || s.groupRepo == nil {
+		return nil, nil
+	}
+	groups, err := s.groupRepo.ListActive(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list active groups: %w", err)
+	}
+	return groups, nil
 }
 
 // List 获取用户的API Key列表
@@ -696,6 +816,46 @@ func (s *APIKeyService) List(ctx context.Context, userID int64, params paginatio
 	}
 	s.fillCurrentConcurrency(ctx, keys)
 	return keys, pagination, nil
+}
+
+// ListActiveKeysByUser returns every active API key of one user without
+// pagination. It backs the key-rotation gate, which must see all enabled keys
+// (a paginated read could miss old, possibly leaked credentials).
+func (s *APIKeyService) ListActiveKeysByUser(ctx context.Context, userID int64) ([]APIKey, error) {
+	if s == nil || s.apiKeyRepo == nil {
+		return nil, nil
+	}
+	repo, ok := s.apiKeyRepo.(apiKeyAllByUserIDLister)
+	if !ok {
+		return nil, fmt.Errorf("list active api keys: repository does not support unpaginated api key listing")
+	}
+	keys, err := repo.ListAllByUserID(ctx, userID, APIKeyListFilters{Status: StatusAPIKeyActive})
+	if err != nil {
+		return nil, fmt.Errorf("list active api keys: %w", err)
+	}
+	return keys, nil
+}
+
+// AnnotateKeyRotation fills the read-time NeedsRotation / RotationReasons
+// fields from the same predicate the recharge gate uses (gate switch + cutoff +
+// creation/rotation time + IP allowlist, active keys only). Every key response
+// shown to the user must go through it so the /keys badges and the gate card
+// can never disagree.
+func (s *APIKeyService) AnnotateKeyRotation(key *APIKey) {
+	if s == nil || key == nil || s.cfg == nil {
+		return
+	}
+	enabled, cutoff := s.cfg.KeyRotationGateSettings()
+	assessment := AssessKeyRotation(*key, enabled, cutoff)
+	key.NeedsRotation = assessment.NeedsRotation
+	key.RotationReasons = assessment.Reasons
+}
+
+// AnnotateKeyRotations is the slice form of AnnotateKeyRotation.
+func (s *APIKeyService) AnnotateKeyRotations(keys []APIKey) {
+	for i := range keys {
+		s.AnnotateKeyRotation(&keys[i])
+	}
 }
 
 func (s *APIKeyService) listByCurrentConcurrency(ctx context.Context, userID int64, params pagination.PaginationParams, filters APIKeyListFilters) ([]APIKey, *pagination.PaginationResult, error) {
@@ -881,7 +1041,10 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*APIKey, erro
 	if err != nil {
 		return nil, fmt.Errorf("get api key: %w", err)
 	}
+	// 认证路径本来就有明文：回填给下游（日志/前缀/缓存失效），并保证哈希可用。
+	// 回退命中的历史行库里 key_hash 为空，这里按明文补算。
 	apiKey.Key = key
+	apiKey.EnsureKeyHash()
 	s.compileAPIKeyIPRules(apiKey)
 	return apiKey, nil
 }
@@ -925,13 +1088,20 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 	// 轮换密钥：只换凭据值，旧 key 立刻失效；key 行、分组、配额和上游账号
 	// 都不动。因风控被停用的 key 轮换后恢复可用——用户已经用新密钥自救。
 	rotatedFrom := ""
+	rotatedFromHash := ""
 	if req.RegenerateKey {
 		next, err := s.regenerateAPIKeyValue(ctx)
 		if err != nil {
 			return nil, err
 		}
+		// 旧凭据的两份标识都记下来：明文（历史行）与哈希（已回填/新版行）。
 		rotatedFrom = apiKey.Key
+		rotatedFromHash = apiKey.KeyHash
 		apiKey.Key = next
+		// 轮换后必须重算哈希/前缀，并让写库路径清空明文列。
+		apiKey.KeyHash = ""
+		apiKey.KeyPrefix = ""
+		apiKey.EnsureKeyHash()
 		fields.Key = true
 		if apiKey.Status == StatusAPIKeyInactive {
 			apiKey.Status = StatusActive
@@ -945,7 +1115,7 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 
 	// 更新字段
 	if req.Name != nil {
-		apiKey.Name = html.EscapeString(*req.Name)
+		apiKey.Name = normalizeAPIKeyName(*req.Name)
 		fields.Name = true
 	}
 
@@ -961,7 +1131,7 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		if req.GroupIDs != nil {
 			incomingIDs = *req.GroupIDs
 		}
-		routeIDs, primaryGroupID, err := s.validateAPIKeyGroupRoutes(ctx, user, req.GroupID, incomingIDs)
+		routeIDs, primaryGroupID, primaryGroup, err := s.validateAPIKeyGroupRoutes(ctx, user, req.GroupID, incomingIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -973,6 +1143,10 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 			return nil, err
 		}
 		apiKey.RouteGroupIDs = persistedRouteGroupIDs(routeIDs)
+		if primaryGroup != nil {
+			// 轮换/编辑回执也要带分组，前端才会用新分组渲染「使用密钥」向导。
+			apiKey.Group = primaryGroup
+		}
 	}
 
 	if req.Status != nil {
@@ -1073,11 +1247,14 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		return nil, fmt.Errorf("update api key: %w", err)
 	}
 
-	s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+	s.InvalidateAuthCacheForAPIKey(ctx, apiKey)
 	if rotatedFrom != "" && rotatedFrom != apiKey.Key {
 		// The old credential must stop authenticating immediately, so its
 		// cached auth entry is dropped as well.
 		s.InvalidateAuthCacheByKey(ctx, rotatedFrom)
+	}
+	if rotatedFromHash != "" && rotatedFromHash != apiKey.KeyHash {
+		s.InvalidateAuthCacheByHash(ctx, rotatedFromHash)
 	}
 	s.compileAPIKeyIPRules(apiKey)
 
@@ -1100,9 +1277,76 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 	return apiKey, nil
 }
 
+// MaxBatchRotateAPIKeys 是单次批量轮换允许的最大条数。上限同时限制
+// 单次请求的数据库事务数与响应体大小（每条都要回一次明文）。
+const MaxBatchRotateAPIKeys = 50
+
+// BatchRotateAPIKeyItem 是批量轮换中单条 Key 的结果。
+// 成功时 Key 携带本次轮换产生的新明文（唯一一次）；失败时 Err 说明原因。
+type BatchRotateAPIKeyItem struct {
+	ID  int64
+	Key string
+	Err error
+}
+
+// BatchRotate 批量轮换当前用户自己名下的 API Key。
+//
+// 安全边界：
+//   - 只轮换 userID 本人、未删除的 Key。任一 id 不属于本人/不存在时整批
+//     返回 ErrAPIKeyNotFound（404），不产生任何副作用——既避免越权，也避免
+//     “部分 id 猜中”变成可枚举的信号。
+//   - 单次上限 MaxBatchRotateAPIKeys，去重后计算。
+//   - 每条复用 Update(RegenerateKey) 的既有原子路径：新哈希、api_key_hashes、
+//     key_prefix、清空明文列、删除封存密文都在同一个数据库事务里完成。
+//   - 每条各自一个事务、单独失败：一条失败不影响其他条，结果逐条返回状态；
+//     调用方（handler）据此写审计并保证明文只出现在响应里一次。
+func (s *APIKeyService) BatchRotate(ctx context.Context, userID int64, ids []int64) ([]BatchRotateAPIKeyItem, error) {
+	unique := make([]int64, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			return nil, infraerrors.BadRequest("API_KEY_BATCH_ROTATE_INVALID_ID", "api key ids must be positive")
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil, infraerrors.BadRequest("API_KEY_BATCH_ROTATE_EMPTY", "ids is required")
+	}
+	if len(unique) > MaxBatchRotateAPIKeys {
+		return nil, infraerrors.BadRequest(
+			"API_KEY_BATCH_ROTATE_TOO_MANY",
+			fmt.Sprintf("at most %d api keys can be rotated per request", MaxBatchRotateAPIKeys),
+		)
+	}
+	owned, err := s.VerifyOwnership(ctx, userID, unique)
+	if err != nil {
+		return nil, err
+	}
+	if len(owned) != len(unique) {
+		return nil, ErrAPIKeyNotFound
+	}
+
+	results := make([]BatchRotateAPIKeyItem, 0, len(unique))
+	for _, id := range unique {
+		item := BatchRotateAPIKeyItem{ID: id}
+		key, err := s.Update(ctx, id, userID, UpdateAPIKeyRequest{RegenerateKey: true})
+		if err != nil {
+			item.Err = err
+		} else {
+			item.Key = key.Key
+		}
+		results = append(results, item)
+	}
+	return results, nil
+}
+
 // Delete 删除API Key
 func (s *APIKeyService) Delete(ctx context.Context, id int64, userID int64) error {
-	key, ownerID, err := s.apiKeyRepo.GetKeyAndOwnerID(ctx, id)
+	credential, ownerID, err := s.apiKeyRepo.GetKeyHashAndOwnerID(ctx, id)
 	if err != nil {
 		return fmt.Errorf("get api key: %w", err)
 	}
@@ -1119,7 +1363,9 @@ func (s *APIKeyService) Delete(ctx context.Context, id int64, userID int64) erro
 
 	// 删除成功后再清理缓存,避免"缓存已清但删除失败"的竞态。
 	// 注意:不清零创建相关计数,否则"删除后反复新建"即可绕过创建限流。
-	s.InvalidateAuthCacheByKey(ctx, key)
+	// credential 可能是 key_hash（新版行）或明文（尚未回填哈希的历史行），
+	// 两种形态都要能失效对应的认证缓存。
+	s.InvalidateAuthCacheByCredential(ctx, credential)
 	s.lastUsedTouchL1.Delete(id)
 
 	return nil
@@ -1249,6 +1495,12 @@ func (s *APIKeyService) GetAvailableGroups(ctx context.Context, userID int64) ([
 	availableGroups := make([]Group, 0)
 	for _, group := range allGroups {
 		if s.canUserBindGroupInternal(user, &group, subscribedGroupIDs) {
+			if !group.IsSubscriptionType() && s.subsiteService != nil && !s.subsiteService.IsGroupAllowedForSubsiteUser(ctx, user, &group) {
+				continue
+			}
+			if s.subsiteService != nil && user.SubsiteID != nil {
+				group = s.subsiteService.OverlaySubsiteGroupForUser(ctx, user, group)
+			}
 			availableGroups = append(availableGroups, group)
 		}
 	}
@@ -1301,6 +1553,15 @@ func (s *APIKeyService) GetUserGroupVisibility(ctx context.Context, userID int64
 // GetUserGroupRates 获取用户的专属分组倍率配置
 // 返回 map[groupID]rateMultiplier
 func (s *APIKeyService) GetUserGroupRates(ctx context.Context, userID int64) (map[int64]float64, error) {
+	if s.subsiteService != nil && s.userRepo != nil && s.groupRepo != nil {
+		if user, err := s.userRepo.GetByID(ctx, userID); err == nil && user != nil && user.SubsiteID != nil && *user.SubsiteID > 0 {
+			if groups, gErr := s.groupRepo.ListActive(ctx); gErr == nil {
+				if subRates := s.subsiteService.ResolveUserSubsiteGroupRates(ctx, user, groups); len(subRates) > 0 {
+					return subRates, nil
+				}
+			}
+		}
+	}
 	if s.userGroupRateRepo == nil {
 		return nil, nil
 	}
@@ -1343,8 +1604,8 @@ func (s *APIKeyService) UpdateQuotaUsed(ctx context.Context, apiKeyID int64, cos
 		if err != nil {
 			return fmt.Errorf("increment quota used: %w", err)
 		}
-		if state != nil && state.Status == StatusAPIKeyQuotaExhausted && strings.TrimSpace(state.Key) != "" {
-			s.InvalidateAuthCacheByKey(ctx, state.Key)
+		if state != nil && state.Status == StatusAPIKeyQuotaExhausted {
+			s.InvalidateAuthCacheByHash(ctx, state.KeyHash)
 		}
 		return nil
 	}
@@ -1370,7 +1631,7 @@ func (s *APIKeyService) UpdateQuotaUsed(ctx context.Context, apiKeyID int64, cos
 			return nil // Don't fail the request
 		}
 		// Invalidate cache so next request sees the new status
-		s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+		s.InvalidateAuthCacheForAPIKey(ctx, apiKey)
 	}
 
 	return nil
@@ -1400,6 +1661,17 @@ func (s *APIKeyService) GetByKeyUncached(ctx context.Context, key string) (*APIK
 		return nil, err
 	}
 	loaded.Key = key
+	loaded.EnsureKeyHash()
 	s.compileAPIKeyIPRules(loaded)
 	return loaded, nil
+}
+
+// GetGroupByIDLite loads live lightweight group metadata (status, platform,
+// subscription type, multipliers) for persistent connection turn admission
+// when the connection is bound to a secondary route group.
+func (s *APIKeyService) GetGroupByIDLite(ctx context.Context, id int64) (*Group, error) {
+	if s == nil || s.groupRepo == nil || id <= 0 {
+		return nil, nil
+	}
+	return s.groupRepo.GetByIDLite(ctx, id)
 }

@@ -26,10 +26,14 @@ var ErrMediaBillingJobNotFound = errors.New("media billing job not found")
 // MediaBillingIntent contains no credentials, request body, or media URLs.
 // Both the charge and log are frozen before any result becomes public.
 type MediaBillingIntent struct {
-	Command       UsageBillingCommand `json:"command"`
-	Usage         UsageLog            `json:"usage"`
-	QuotaPlatform string              `json:"quota_platform,omitempty"`
-	RawAmounts    [5]float64          `json:"raw_amounts"`
+	Command               UsageBillingCommand `json:"command"`
+	Usage                 UsageLog            `json:"usage"`
+	QuotaPlatform         string              `json:"quota_platform,omitempty"`
+	RawAmounts            [5]float64          `json:"raw_amounts"`
+	SubsiteHasFrozenRates bool                `json:"subsite_has_frozen_rates,omitempty"`
+	SubsiteEffectiveRate  float64             `json:"subsite_effective_rate,omitempty"`
+	SubsiteFloorRate      float64             `json:"subsite_floor_rate,omitempty"`
+	SubsiteSpreadEligible bool                `json:"subsite_spread_eligible,omitempty"`
 }
 
 type MediaBillingJob struct {
@@ -49,6 +53,10 @@ type MediaBillingJob struct {
 	UpdatedAt      time.Time           `json:"updated_at"`
 	AvailableAt    time.Time           `json:"available_at"`
 	Attempts       int                 `json:"attempts"`
+	// PreauthRequestID is a transient, non-persisted live_wallet direct-PG hold
+	// identifier passed into CreateMediaBillingJob so the PG freeze tx atomically
+	// advances the billing_balance_settlements row and suppresses the outbox.
+	PreauthRequestID string `json:"-"`
 }
 
 type MediaBillingJobRepository interface {
@@ -60,6 +68,7 @@ type MediaBillingJobRepository interface {
 	ApplyMediaBillingJob(context.Context, string) (*UsageBillingApplyResult, error)
 	FailMediaBillingJob(context.Context, string) (*UsageBillingApplyResult, error)
 	ReconcileMediaBillingJob(context.Context, string) error
+	AbandonMediaBillingJob(context.Context, string) (bool, error)
 	CompleteMediaBillingJob(context.Context, string) error
 	ListMediaBillingJobs(context.Context, int) ([]*MediaBillingJob, error)
 	RetryMediaBillingJob(context.Context, string, time.Duration) error

@@ -213,7 +213,7 @@
     <!-- Schedule Config -->
     <SettingsSection :title="t('admin.backup.schedule.title')" :description="t('admin.backup.schedule.description')">
       <template #actions>
-        <UButton :loading="savingSchedule" :disabled="savingSchedule" @click="saveSchedule">
+        <UButton :loading="savingSchedule" :disabled="savingSchedule || Boolean(ageRecipientsClientError)" @click="saveSchedule">
           {{ savingSchedule ? t('common.loading') : t('common.save') }}
         </UButton>
       </template>
@@ -225,6 +225,137 @@
           >
             <template #control>
                 <Toggle v-model="scheduleForm.enabled" />
+            </template>
+          </SettingRow>
+          <SettingRow
+            :label="t('admin.backup.schedule.criticalOnly')"
+            :hint="scheduleCriticalHints"
+            :on="effectiveScheduleCriticalOnly"
+            default-open
+            test-id="schedule-critical-only-row"
+          >
+            <template #control>
+                <Toggle
+                  :model-value="effectiveScheduleCriticalOnly"
+                  :disabled="serverCriticalForced"
+                  data-testid="schedule-critical-only-toggle"
+                  @update:model-value="onScheduleCriticalOnlyChange"
+                />
+            </template>
+          </SettingRow>
+          <SettingRow
+            :label="t('admin.backup.schedule.ageRecipients')"
+            :on="persistedAgeEncryptionEnabled"
+            default-open
+            test-id="schedule-age-recipients-row"
+          >
+            <template #title>
+              <span class="min-w-0 truncate">{{ t('admin.backup.schedule.ageRecipients') }}</span>
+              <UBadge
+                v-if="serverAgeEncryptionForced"
+                color="success"
+                variant="subtle"
+                size="sm"
+                data-testid="schedule-age-status-badge"
+              >
+                {{ t('admin.backup.schedule.ageStatusServerForced', { count: serverAgeRecipientCount || 1 }) }}
+              </UBadge>
+              <UBadge
+                v-else-if="savedAgeRecipients.length > 0"
+                color="success"
+                variant="subtle"
+                size="sm"
+                data-testid="schedule-age-status-badge"
+              >
+                {{ t('admin.backup.schedule.ageStatusEnabled', { count: savedAgeRecipients.length }) }}
+              </UBadge>
+              <UBadge
+                v-else-if="ageEncryptionEnabled"
+                color="success"
+                variant="subtle"
+                size="sm"
+                data-testid="schedule-age-status-badge"
+              >
+                {{ t('admin.backup.schedule.ageStatusEnabledLegacy') }}
+              </UBadge>
+              <UBadge
+                v-else
+                color="neutral"
+                variant="subtle"
+                size="sm"
+                data-testid="schedule-age-status-badge"
+              >
+                {{ t('admin.backup.schedule.ageStatusDisabled') }}
+              </UBadge>
+              <UBadge
+                v-if="ageRecipientsDirty && !ageRecipientsClientError"
+                color="warning"
+                variant="subtle"
+                size="sm"
+                data-testid="schedule-age-unsaved-badge"
+              >
+                {{ t('admin.backup.schedule.ageStatusUnsaved') }}
+              </UBadge>
+            </template>
+            <template #status>
+              <div v-if="ageRecipientsClientError || serverAgeEncryptionForced" class="flex flex-col gap-2 pb-2">
+                <UAlert
+                  v-if="ageRecipientsClientError"
+                  color="error"
+                  variant="subtle"
+                  icon="i-lucide-shield-alert"
+                  :description="ageRecipientsClientError"
+                  data-testid="schedule-age-error-alert"
+                />
+                <UAlert
+                  v-if="serverAgeEncryptionForced"
+                  color="info"
+                  variant="subtle"
+                  icon="i-lucide-lock"
+                  :description="t('admin.backup.schedule.ageServerForcedNotice', { count: serverAgeRecipientCount || 1 })"
+                  data-testid="schedule-age-server-forced-alert"
+                />
+              </div>
+            </template>
+            <template #hint>
+              <div class="space-y-2">
+                <p>{{ t('admin.backup.schedule.ageRecipientsHint') }}</p>
+                <div class="space-y-1 text-xs">
+                  <p class="text-toned">{{ t('admin.backup.schedule.ageKeygenHint') }}</p>
+                  <code class="block overflow-x-auto rounded bg-elevated px-2.5 py-1.5 font-mono text-xs text-highlighted">age-keygen -o backup-key.txt</code>
+                  <p class="pt-1 text-toned">{{ t('admin.backup.schedule.ageDecryptHint') }}</p>
+                  <code class="block overflow-x-auto rounded bg-elevated px-2.5 py-1.5 font-mono text-xs text-highlighted">age -d -i backup-key.txt backup.critical.sql.gz.age | gunzip | psql -v ON_ERROR_STOP=1 -1 -d &lt;empty_db&gt;</code>
+                </div>
+              </div>
+            </template>
+            <template #fields>
+              <UTextarea
+                v-model="ageRecipientsText"
+                :rows="3"
+                autocomplete="off"
+                spellcheck="false"
+                class="w-full"
+                :ui="{ base: 'font-mono text-xs' }"
+                :placeholder="t('admin.backup.schedule.ageRecipientsPlaceholder')"
+                data-testid="schedule-age-recipients-input"
+              />
+            </template>
+          </SettingRow>
+          <SettingRow
+            :label="t('admin.backup.schedule.maxRateMBps')"
+            :hint="t('admin.backup.schedule.maxRateMBpsHint')"
+            :in-summary="false"
+            test-id="schedule-max-rate-row"
+          >
+            <template #control>
+                <UInput
+                  v-model.number="scheduleForm.max_rate_mbps"
+                  type="number"
+                  min="0"
+                  :max="MAX_RATE_MBPS"
+                  class="w-32"
+                  data-testid="schedule-max-rate-input"
+                />
             </template>
           </SettingRow>
           <SettingRow
@@ -251,7 +382,7 @@
             :in-summary="false"
           >
             <template #control>
-                <UInput v-model.number="scheduleForm.retain_count" type="number" min="0" class="w-32" />
+                <UInput v-model.number="scheduleForm.retain_count" type="number" min="0" :max="MAX_RETAIN_COUNT" class="w-32" />
             </template>
           </SettingRow>
         </SettingGroup>
@@ -261,6 +392,27 @@
     <!-- Backup Operations -->
     <SettingsSection :title="t('admin.backup.operations.title')" :description="t('admin.backup.operations.description')">
       <template #actions>
+        <div
+          class="inline-flex items-center gap-2 text-xs text-toned select-none"
+          :class="serverCriticalForced ? 'cursor-not-allowed opacity-60' : ''"
+          :title="serverCriticalForced ? t('admin.backup.schedule.criticalForcedByServer') : undefined"
+        >
+          <Toggle
+            :id="manualCriticalOnlyId"
+            :model-value="effectiveManualCriticalOnly"
+            :disabled="serverCriticalForced"
+            size="sm"
+            data-testid="manual-critical-only-toggle"
+            @update:model-value="onManualCriticalOnlyChange"
+          />
+          <label
+            :for="manualCriticalOnlyId"
+            :class="serverCriticalForced ? 'cursor-not-allowed' : 'cursor-pointer'"
+            data-testid="manual-critical-only-label"
+          >
+            {{ t('admin.backup.operations.criticalOnly') }}
+          </label>
+        </div>
         <UInput v-model.number="manualExpireDays" type="number" min="0" class="w-36" :aria-label="t('admin.backup.operations.expireDays')">
           <template #trailing><span class="text-xs text-muted">{{ t('admin.backup.operations.expireDays') }}</span></template>
         </UInput>
@@ -271,24 +423,44 @@
           {{ creatingBackup ? t('admin.backup.operations.backing') : t('admin.backup.operations.createBackup') }}
         </UButton>
       </template>
-      <UTable :data="backups" :columns="backupColumns" :empty="t('admin.backup.empty')" :ui="{ base: 'min-w-[800px]', th: 'px-3 py-2 text-xs', td: 'px-3 py-2.5 text-xs align-top' }">
-        <template #id-cell="{ row }"><span class="font-mono">{{ row.original.id }}</span></template>
+      <UTable :data="backups" :columns="backupColumns" :empty="t('admin.backup.empty')" :ui="{ base: 'min-w-[800px]', th: 'whitespace-nowrap px-3 py-2 text-xs', td: 'px-3 py-2.5 text-xs align-top' }">
+        <template #id-cell="{ row }"><span class="font-mono tabular-nums">{{ row.original.id }}</span></template>
         <template #status-cell="{ row: { original: record } }">
           <UBadge :color="statusColor(record.status)" variant="subtle" size="sm">
             {{ record.status === 'running' && record.progress ? t(`admin.backup.progress.${record.progress}`) : t(`admin.backup.status.${record.status}`) }}
           </UBadge>
         </template>
-        <template #size-cell="{ row }">{{ formatSize(row.original.size_bytes) }}</template>
-        <template #parts-cell="{ row: { original: record } }">{{ record.parts?.length || (record.status === 'running' ? '-' : 1) }}</template>
-        <template #expires_at-cell="{ row: { original: record } }">{{ record.expires_at ? formatDate(record.expires_at) : t('admin.backup.neverExpire') }}</template>
+        <template #file_name-cell="{ row: { original: record } }">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-mono wrap-anywhere">{{ record.file_name }}</span>
+            <UBadge v-if="isCriticalRecord(record)" color="warning" variant="subtle" size="sm">
+              {{ t('admin.backup.scope.critical') }}
+            </UBadge>
+            <UBadge v-if="isEncryptedRecord(record)" color="neutral" variant="subtle" size="sm">
+              {{ t('admin.backup.scope.encrypted') }}
+            </UBadge>
+          </div>
+        </template>
+        <template #size-cell="{ row }"><span class="tabular-nums">{{ formatSize(row.original.size_bytes) }}</span></template>
+        <template #parts-cell="{ row: { original: record } }"><span class="tabular-nums">{{ record.parts?.length || (record.status === 'running' ? '-' : 1) }}</span></template>
+        <template #expires_at-cell="{ row: { original: record } }"><span class="tabular-nums">{{ record.expires_at ? formatDate(record.expires_at) : t('admin.backup.neverExpire') }}</span></template>
         <template #triggered_by-cell="{ row: { original: record } }">{{ record.triggered_by === 'scheduled' ? t('admin.backup.trigger.scheduled') : t('admin.backup.trigger.manual') }}</template>
-        <template #started_at-cell="{ row }">{{ formatDate(row.original.started_at) }}</template>
+        <template #started_at-cell="{ row }"><span class="tabular-nums">{{ formatDate(row.original.started_at) }}</span></template>
         <template #actions-cell="{ row: { original: record } }">
           <div class="flex flex-wrap gap-1">
             <UButton v-if="record.status === 'completed'" color="neutral" variant="outline" size="xs" @click="downloadBackup(record.id)">
               {{ t('admin.backup.actions.download') }}
             </UButton>
-            <UButton v-if="record.status === 'completed'" color="neutral" variant="outline" size="xs" :loading="restoringId === record.id" :disabled="restoringId === record.id" @click="restoreBackup(record.id)">
+            <UButton
+              v-if="record.status === 'completed'"
+              color="neutral"
+              variant="outline"
+              size="xs"
+              :loading="restoringId === record.id"
+              :disabled="restoringId === record.id || isRestoreUnsupported(record)"
+              :title="isRestoreUnsupported(record) ? t('admin.backup.actions.restoreManualOnly') : undefined"
+              @click="restoreBackup(record.id)"
+            >
               {{ restoringId === record.id ? t('common.loading') : t('admin.backup.actions.restore') }}
             </UButton>
             <UButton v-if="record.status !== 'running'" color="error" variant="ghost" size="xs" @click="removeBackup(record.id)">
@@ -364,7 +536,7 @@
       <div v-for="part in downloadParts" :key="part.index" class="flex items-center justify-between gap-3 py-2">
         <span class="text-sm text-toned">
           {{ t('admin.backup.actions.partLabel', { index: part.index }) }}
-          <span class="ml-2 text-xs text-muted">{{ formatSize(part.size_bytes) }}</span>
+          <span class="ml-2 text-xs tabular-nums text-muted">{{ formatSize(part.size_bytes) }}</span>
         </span>
         <UButton :to="part.url" rel="noopener" color="neutral" variant="outline" size="xs" icon="i-lucide-download">
           {{ t('admin.backup.actions.download') }}
@@ -381,7 +553,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api'
 import { useAppStore } from '@/stores'
@@ -453,13 +625,88 @@ const savingImageStorage = ref(false)
 const testingImageStorage = ref(false)
 
 // Schedule config
+// Must match maxBackupRetainCount in the backend: the record list holds 100 entries
+// and one slot always belongs to the backup in flight.
+const MAX_RETAIN_COUNT = 99
+const MAX_AGE_RECIPIENTS = 16
+const MAX_RATE_MBPS = 500
+const AGE_PUBLIC_KEY_RE = /^age1[02-9ac-hj-np-z]{58}$/
+
 const scheduleForm = ref<BackupScheduleConfig>({
   enabled: false,
   cron_expr: '0 2 * * *',
   retain_days: 14,
   retain_count: 10,
+  critical_only: false,
+  age_recipients: [],
+  max_rate_mbps: 0,
 })
+const ageRecipientsText = ref('')
+const serverCriticalForced = ref(false)
+const ageEncryptionEnabled = ref(false)
+const serverAgeEncryptionForced = ref(false)
+const serverAgeRecipientCount = ref(0)
 const savingSchedule = ref(false)
+
+const ageRecipientsValidation = computed(() => {
+  const lines = ageRecipientsText.value.split(/\r?\n/)
+  // 全量先扫私钥，避免整份粘贴 age-keygen 输出（前两行为 # 注释）时在第 1 行就短路。
+  for (let i = 0; i < lines.length; i++) {
+    if (/age-secret-key-/i.test(lines[i])) {
+      return { keys: [] as string[], error: t('admin.backup.schedule.agePrivateKeyForbidden') }
+    }
+  }
+  const keys: string[] = []
+  const seen = new Set<string>()
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
+    if (!trimmed) continue
+    if (!AGE_PUBLIC_KEY_RE.test(trimmed)) {
+      return { keys: [] as string[], error: t('admin.backup.schedule.ageRecipientInvalid', { line: i + 1 }) }
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed)
+      keys.push(trimmed)
+    }
+    if (keys.length > MAX_AGE_RECIPIENTS) {
+      return { keys: [] as string[], error: t('admin.backup.schedule.ageRecipientsTooMany') }
+    }
+  }
+  return { keys, error: '' }
+})
+
+const parsedAgeRecipients = computed(() => ageRecipientsValidation.value.keys)
+const ageRecipientsClientError = computed(() => ageRecipientsValidation.value.error)
+const savedAgeRecipients = computed(() => scheduleForm.value.age_recipients ?? [])
+const ageRecipientsDirty = computed(() => {
+  if (ageRecipientsClientError.value) return true
+  const draft = parsedAgeRecipients.value
+  const saved = savedAgeRecipients.value
+  return draft.length !== saved.length || draft.some((key, index) => key !== saved[index])
+})
+const persistedAgeEncryptionEnabled = computed(
+  () => serverAgeEncryptionForced.value || savedAgeRecipients.value.length > 0 || ageEncryptionEnabled.value,
+)
+
+const effectiveScheduleCriticalOnly = computed(
+  () => serverCriticalForced.value || Boolean(scheduleForm.value.critical_only),
+)
+
+const scheduleCriticalHints = computed(() => {
+  const hints = [t('admin.backup.schedule.criticalOnlyHint')]
+  if (serverCriticalForced.value) {
+    hints.push(t('admin.backup.schedule.criticalForcedByServer'))
+  }
+  if (persistedAgeEncryptionEnabled.value) {
+    hints.push(t('admin.backup.schedule.ageEncryptionActive'))
+  }
+  return hints
+})
+
+function onScheduleCriticalOnlyChange(value: boolean) {
+  if (serverCriticalForced.value) return
+  scheduleForm.value.critical_only = value
+}
 
 // Backups
 const backups = ref<BackupRecord[]>([])
@@ -467,8 +714,43 @@ const loadingBackups = ref(false)
 const creatingBackup = ref(false)
 const restoringId = ref('')
 const manualExpireDays = ref(14)
+const manualCriticalOnly = ref(false)
+const manualCriticalOnlyId = useId()
 const downloadParts = ref<BackupDownloadPart[]>([])
 const downloadPartsModalOpen = ref(false)
+
+const effectiveManualCriticalOnly = computed(
+  () => serverCriticalForced.value || manualCriticalOnly.value,
+)
+
+function onManualCriticalOnlyChange(value: boolean) {
+  if (serverCriticalForced.value) return
+  manualCriticalOnly.value = value
+}
+
+function hasCriticalArchiveSuffix(name?: string): boolean {
+  return Boolean(name && (name.endsWith('.critical.sql.gz') || name.endsWith('.critical.sql.gz.age')))
+}
+
+function isCriticalRecord(record: BackupRecord): boolean {
+  return (
+    record.scope === 'critical' ||
+    hasCriticalArchiveSuffix(record.file_name) ||
+    hasCriticalArchiveSuffix(record.s3_key)
+  )
+}
+
+function isEncryptedRecord(record: BackupRecord): boolean {
+  return (
+    Boolean(record.encrypted) ||
+    Boolean(record.file_name?.endsWith('.age')) ||
+    Boolean(record.s3_key?.endsWith('.age'))
+  )
+}
+
+function isRestoreUnsupported(record: BackupRecord): boolean {
+  return isCriticalRecord(record) || isEncryptedRecord(record)
+}
 
 // Polling
 const pollingTimer = ref<ReturnType<typeof setInterval> | null>(null)
@@ -689,23 +971,63 @@ async function testS3() {
 async function loadSchedule() {
   try {
     const cfg = await adminAPI.backup.getSchedule()
+    const recipients = Array.isArray(cfg.age_recipients) ? cfg.age_recipients : []
     scheduleForm.value = {
       enabled: cfg.enabled,
       cron_expr: cfg.cron_expr || '0 2 * * *',
       retain_days: cfg.retain_days || 14,
       retain_count: cfg.retain_count || 10,
+      critical_only: Boolean(cfg.critical_only),
+      age_recipients: recipients,
+      max_rate_mbps: Number(cfg.max_rate_mbps || 0),
     }
+    ageRecipientsText.value = recipients.join('\n')
+    serverCriticalForced.value = Boolean(cfg.server_critical_forced)
+    ageEncryptionEnabled.value = Boolean(cfg.age_encryption_enabled)
+    serverAgeEncryptionForced.value = Boolean(cfg.server_age_encryption_forced)
+    serverAgeRecipientCount.value = Number(cfg.server_age_recipient_count || 0)
+    manualCriticalOnly.value = Boolean(cfg.server_critical_forced || cfg.critical_only)
   } catch (error) {
     appStore.showError((error as { message?: string })?.message || t('errors.networkError'))
   }
 }
 
 async function saveSchedule() {
+  if (ageRecipientsClientError.value) {
+    appStore.showError(ageRecipientsClientError.value)
+    return
+  }
+  const rawRate = Number(scheduleForm.value.max_rate_mbps || 0)
+  const normalizedRate = Math.max(0, Math.min(MAX_RATE_MBPS, Math.trunc(Number.isFinite(rawRate) ? rawRate : 0)))
   savingSchedule.value = true
   try {
-    await adminAPI.backup.updateSchedule(scheduleForm.value)
+    const saved = await backupStepUp.run(() =>
+      adminAPI.backup.updateSchedule({
+        enabled: scheduleForm.value.enabled,
+        cron_expr: scheduleForm.value.cron_expr,
+        retain_days: scheduleForm.value.retain_days,
+        retain_count: scheduleForm.value.retain_count,
+        critical_only: Boolean(scheduleForm.value.critical_only),
+        age_recipients: parsedAgeRecipients.value,
+        max_rate_mbps: normalizedRate,
+      }),
+    )
+    if (saved) {
+      const savedRecipients = Array.isArray(saved.age_recipients) ? saved.age_recipients : []
+      serverCriticalForced.value = Boolean(saved.server_critical_forced)
+      ageEncryptionEnabled.value = Boolean(saved.age_encryption_enabled)
+      serverAgeEncryptionForced.value = Boolean(saved.server_age_encryption_forced)
+      serverAgeRecipientCount.value = Number(saved.server_age_recipient_count || 0)
+      scheduleForm.value.critical_only = Boolean(saved.critical_only)
+      scheduleForm.value.age_recipients = savedRecipients
+      scheduleForm.value.max_rate_mbps = Number(saved.max_rate_mbps || 0)
+      ageRecipientsText.value = savedRecipients.join('\n')
+    }
+    manualCriticalOnly.value = Boolean(serverCriticalForced.value || scheduleForm.value.critical_only)
     appStore.showSuccess(t('admin.backup.schedule.saved'))
   } catch (error) {
+    if (isStepUpCancelled(error)) return
+    if (reportStepUpBlocked(error)) return
     appStore.showError((error as { message?: string })?.message || t('errors.networkError'))
   } finally {
     savingSchedule.value = false
@@ -727,7 +1049,12 @@ async function loadBackups() {
 async function createBackup() {
   creatingBackup.value = true
   try {
-    const record = await backupStepUp.run(() => adminAPI.backup.createBackup({ expire_days: manualExpireDays.value }))
+    const record = await backupStepUp.run(() =>
+      adminAPI.backup.createBackup({
+        expire_days: manualExpireDays.value,
+        critical_only: effectiveManualCriticalOnly.value,
+      }),
+    )
     // 插入到列表顶部
     backups.value.unshift(record)
     startPolling(record.id)
@@ -779,6 +1106,11 @@ function closeDownloadParts() {
 }
 
 async function restoreBackup(id: string) {
+  const target = backups.value.find(r => r.id === id)
+  if (target && isRestoreUnsupported(target)) {
+    appStore.showWarning(t('admin.backup.actions.restoreManualOnly'))
+    return
+  }
   if (!(await confirm(t('admin.backup.actions.restoreConfirm')))) return
   const password = window.prompt(t('admin.backup.actions.restorePasswordPrompt'))
   if (!password) return
@@ -867,14 +1199,3 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 </script>
-
-<style scoped>
-.modal-enter-active,
-.modal-leave-active {
-  transition: opacity 0.2s ease;
-}
-.modal-enter-from,
-.modal-leave-to {
-  opacity: 0;
-}
-</style>

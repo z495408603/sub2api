@@ -68,9 +68,14 @@ const (
 	// RedeemTypePaymentBalance is reserved for server-side payment fulfillment.
 	// Public redemption must never allow users to claim these deterministic codes.
 	RedeemTypePaymentBalance = "payment_balance"
-	RedeemTypeConcurrency    = "concurrency"
-	RedeemTypeSubscription   = "subscription"
-	RedeemTypeInvitation     = "invitation"
+	// RedeemTypeCryptoRevoke is the negative balance-ledger row written when an
+	// instant (provisional) crypto deposit credit is clawed back after a chain
+	// reorg/revert. It is server-written only, never redeemable, and carries a
+	// negative value so it can never be counted as a recharge.
+	RedeemTypeCryptoRevoke = "crypto_revoke"
+	RedeemTypeConcurrency  = "concurrency"
+	RedeemTypeSubscription = "subscription"
+	RedeemTypeInvitation   = "invitation"
 )
 
 // PromoCode status constants
@@ -89,6 +94,12 @@ const (
 const (
 	SubscriptionTypeStandard     = "standard"     // 标准计费模式（按余额扣费）
 	SubscriptionTypeSubscription = "subscription" // 订阅模式（按限额控制）
+)
+
+// Subscription daily quota reset mode constants
+const (
+	DailyResetModeCalendar    = "calendar"     // 配置时区自然日 0 点刷新（默认）
+	DailyResetModeAnchored24h = "anchored_24h" // 按订阅开通时刻 starts_at 每 24 小时刷新
 )
 
 // Subscription status constants
@@ -165,6 +176,11 @@ var DefaultAntigravityModelMapping = map[string]string{
 	"gemini-3.8-flash-low":    "gemini-3.8-flash-low",
 	"gemini-3.8-flash-medium": "gemini-3.8-flash-medium",
 	"gemini-3.8-flash-tiered": "gemini-3.8-flash-tiered",
+	// Gemini 4 Argon thinking tiers（与 3.8 同一套 tier 语义）
+	"gemini-4-argon":        "gemini-4-argon",
+	"gemini-4-argon-high":   "gemini-4-argon-high",
+	"gemini-4-argon-low":    "gemini-4-argon-low",
+	"gemini-4-argon-medium": "gemini-4-argon-medium",
 	// Gemini 3 image 兼容映射（向 3.1 image 迁移）
 	"gemini-3-pro-image":         "gemini-3.1-flash-image",
 	"gemini-3-pro-image-preview": "gemini-3.1-flash-image",
@@ -178,9 +194,11 @@ var DefaultAntigravityModelMapping = map[string]string{
 // 注意：此处的 "us." 前缀仅为默认值，ResolveBedrockModelID 会根据账号配置的
 // aws_region 自动调整为匹配的区域前缀（如 eu.、apac.、jp. 等）
 var DefaultBedrockModelMapping = map[string]string{
-	// Claude Fable
-	"claude-fable-5-1": "anthropic.claude-fable-5-1",
-	"claude-fable-5":   "anthropic.claude-fable-5",
+	// Claude Fable / Mythos
+	"claude-fable-5-2":  "anthropic.claude-fable-5-2",
+	"claude-mythos-5-2": "anthropic.claude-mythos-5-2",
+	"claude-fable-5-1":  "anthropic.claude-fable-5-1",
+	"claude-fable-5":    "anthropic.claude-fable-5",
 	// Claude Opus
 	"claude-opus-5":            "us.anthropic.claude-opus-5-v1",
 	"claude-opus-4-8":          "us.anthropic.claude-opus-4-8-v1",

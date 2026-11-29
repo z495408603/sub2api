@@ -35,6 +35,7 @@ type userRepository struct {
 var _ service.RedeemUserAdjustmentRepository = (*userRepository)(nil)
 var _ service.TotpRoleConditionalDisabler = (*userRepository)(nil)
 var _ service.TotpAtomicBinder = (*userRepository)(nil)
+var _ service.UserMaxIDReader = (*userRepository)(nil)
 
 func NewUserRepository(client *dbent.Client, sqlDB *sql.DB) service.UserRepository {
 	return newUserRepositoryWithSQL(client, sqlDB)
@@ -156,6 +157,7 @@ func (r *userRepository) create(ctx context.Context, userIn *service.User, guard
 		SetNillableLastActiveAt(userIn.LastActiveAt).
 		SetRpmLimit(userIn.RPMLimit).
 		SetRestrictPublicGroups(userIn.RestrictPublicGroups).
+		SetNillableSubsiteID(userIn.SubsiteID).
 		Save(txCtx)
 	if err != nil {
 		return translatePersistenceError(err, nil, service.ErrEmailExists)
@@ -179,7 +181,7 @@ func (r *userRepository) create(ctx context.Context, userIn *service.User, guard
 }
 
 func (r *userRepository) GetByID(ctx context.Context, id int64) (*service.User, error) {
-	m, err := r.client.User.Query().Where(dbuser.IDEQ(id)).Only(ctx)
+	m, err := clientFromContext(ctx, r.client).User.Query().Where(dbuser.IDEQ(id)).Only(ctx)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
@@ -389,42 +391,7 @@ func ensureEmailAuthIdentityWithClient(ctx context.Context, client *dbent.Client
 		return nil
 	}
 
-	if err := client.AuthIdentity.Create().
-		SetUserID(userID).
-		SetProviderType("email").
-		SetProviderKey("email").
-		SetProviderSubject(subject).
-		SetVerifiedAt(time.Now().UTC()).
-		SetMetadata(map[string]any{"source": source}).
-		OnConflictColumns(
-			authidentity.FieldProviderType,
-			authidentity.FieldProviderKey,
-			authidentity.FieldProviderSubject,
-		).
-		DoNothing().
-		Exec(ctx); err != nil {
-		if !isSQLNoRowsError(err) {
-			return err
-		}
-	}
-
-	identity, err := client.AuthIdentity.Query().
-		Where(
-			authidentity.ProviderTypeEQ("email"),
-			authidentity.ProviderKeyEQ("email"),
-			authidentity.ProviderSubjectEQ(subject),
-		).
-		Only(ctx)
-	if err != nil {
-		if dbent.IsNotFound(err) {
-			return nil
-		}
-		return err
-	}
-	if identity.UserID != userID {
-		return ErrAuthIdentityOwnershipConflict
-	}
-	return nil
+	return service.EnsureEmailAuthIdentityWithClient(ctx, client, userID, subject, source)
 }
 
 func replaceEmailAuthIdentityWithClient(ctx context.Context, client *dbent.Client, userID int64, oldEmail, newEmail string, source string) error {
@@ -443,7 +410,7 @@ func replaceEmailAuthIdentityWithClient(ctx context.Context, client *dbent.Clien
 			authidentity.UserIDEQ(userID),
 			authidentity.ProviderTypeEQ("email"),
 			authidentity.ProviderKeyEQ("email"),
-			authidentity.ProviderSubjectEQ(oldSubject),
+			service.AuthIdentitySubjectLookupPredicate("email", oldSubject),
 		).
 		Exec(ctx)
 	return err
@@ -555,7 +522,12 @@ func (r *userRepository) ListWithFilters(ctx context.Context, params pagination.
 				dbuser.EmailContainsFold(filters.Search),
 				dbuser.UsernameContainsFold(filters.Search),
 				dbuser.NotesContainsFold(filters.Search),
-				dbuser.HasAPIKeysWith(apikey.KeyContainsFold(filters.Search)),
+				// 明文列在阶段 B 清理后为 NULL：按 key 搜索必须同时命中 key_prefix，
+				// 否则新版上「用 key 搜用户」会静默搜不到。
+				dbuser.HasAPIKeysWith(apikey.Or(
+					apikey.KeyContainsFold(filters.Search),
+					apikey.KeyPrefixContainsFold(filters.Search),
+				)),
 			),
 		)
 	}
@@ -1434,6 +1406,20 @@ func (r *userRepository) RemoveGroupFromUserAllowedGroups(ctx context.Context, u
 	return err
 }
 
+// MaxUserID 返回当前最大的用户 ID（没有用户时为 0），走主键倒序取第一条。
+// 只用来估算登录首步伪造 passkey_session_token 里用户 ID 段的取值范围（service.UserMaxIDReader），
+// 调用方做了进程内缓存，不在登录热路径上逐次查询。
+func (r *userRepository) MaxUserID(ctx context.Context) (int64, error) {
+	id, err := r.client.User.Query().Order(dbent.Desc(dbuser.FieldID)).FirstID(ctx)
+	if dbent.IsNotFound(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return int64(id), nil
+}
+
 func (r *userRepository) GetFirstAdmin(ctx context.Context) (*service.User, error) {
 	m, err := r.client.User.Query().
 		Where(
@@ -1463,7 +1449,7 @@ func (r *userRepository) loadAllowedGroups(ctx context.Context, userIDs []int64)
 		return out, nil
 	}
 
-	rows, err := r.client.UserAllowedGroup.Query().
+	rows, err := clientFromContext(ctx, r.client).UserAllowedGroup.Query().
 		Where(userallowedgroup.UserIDIn(userIDs...)).
 		All(ctx)
 	if err != nil {
@@ -1547,6 +1533,7 @@ func applyUserEntityToService(dst *service.User, src *dbent.User) {
 	}
 	dst.ID = src.ID
 	dst.SignupSource = src.SignupSource
+	dst.SubsiteID = src.SubsiteID
 	dst.LastLoginAt = src.LastLoginAt
 	dst.LastActiveAt = src.LastActiveAt
 	dst.CreatedAt = src.CreatedAt
@@ -1630,6 +1617,39 @@ func (r *userRepository) DisableTotp(ctx context.Context, userID int64) error {
 		Save(ctx)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, nil)
+	}
+	return nil
+}
+
+// ResetTotpForAdmin 是管理端破玻璃重置的写库入口：把 totp_enabled 置 false，
+// 并清空 totp_secret_encrypted / totp_enabled_at。
+//
+// 与 DisableTotpWithExpectedRole 的区别：管理员没有用户的动态码可验证，因此
+// 不绑定角色/密文前置条件；但 UPDATE 仍然带 totp_enabled = true，这样：
+//   - 目标用户本来就没开 2FA（并发关闭或误判）→ 影响 0 行 → ErrUserSecurityStateChanged；
+//   - 目标用户在此期间重绑了新密钥 → 仍然被同一条件覆盖（重置语义是「清掉」），
+//     不会残留一把用户以为还生效、实际已失效的密钥。
+//
+// Passkey 凭据、登录会话、step-up 授权都不由本方法处理：Passkey 刻意保留，
+// step-up 授权由服务层按因子枚举撤销（repository.TotpStepUpGrantKeys）。
+func (r *userRepository) ResetTotpForAdmin(ctx context.Context, userID int64) error {
+	if userID <= 0 {
+		return service.ErrUserNotFound
+	}
+	client := clientFromContext(ctx, r.client)
+	affected, err := client.User.Update().
+		Where(dbuser.IDEQ(userID), dbuser.TotpEnabledEQ(true), dbuser.DeletedAtIsNil()).
+		SetTotpEnabled(false).
+		ClearTotpEnabledAt().
+		ClearTotpSecretEncrypted().
+		Save(ctx)
+	if err != nil {
+		return translatePersistenceError(err, service.ErrUserNotFound, nil)
+	}
+	if affected == 0 {
+		// 乐观条件不成立：期间被关掉/删掉/重绑到另一个版本。让服务层回 400/409，
+		// 而不是假装成功（审计要写真实结果）。
+		return service.ErrUserSecurityStateChanged
 	}
 	return nil
 }

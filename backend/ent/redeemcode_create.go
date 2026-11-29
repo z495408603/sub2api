@@ -30,6 +30,42 @@ func (_c *RedeemCodeCreate) SetCode(v string) *RedeemCodeCreate {
 	return _c
 }
 
+// SetNillableCode sets the "code" field if the given value is not nil.
+func (_c *RedeemCodeCreate) SetNillableCode(v *string) *RedeemCodeCreate {
+	if v != nil {
+		_c.SetCode(*v)
+	}
+	return _c
+}
+
+// SetCodeHash sets the "code_hash" field.
+func (_c *RedeemCodeCreate) SetCodeHash(v string) *RedeemCodeCreate {
+	_c.mutation.SetCodeHash(v)
+	return _c
+}
+
+// SetNillableCodeHash sets the "code_hash" field if the given value is not nil.
+func (_c *RedeemCodeCreate) SetNillableCodeHash(v *string) *RedeemCodeCreate {
+	if v != nil {
+		_c.SetCodeHash(*v)
+	}
+	return _c
+}
+
+// SetCodePrefix sets the "code_prefix" field.
+func (_c *RedeemCodeCreate) SetCodePrefix(v string) *RedeemCodeCreate {
+	_c.mutation.SetCodePrefix(v)
+	return _c
+}
+
+// SetNillableCodePrefix sets the "code_prefix" field if the given value is not nil.
+func (_c *RedeemCodeCreate) SetNillableCodePrefix(v *string) *RedeemCodeCreate {
+	if v != nil {
+		_c.SetCodePrefix(*v)
+	}
+	return _c
+}
+
 // SetType sets the "type" field.
 func (_c *RedeemCodeCreate) SetType(v string) *RedeemCodeCreate {
 	_c.mutation.SetType(v)
@@ -114,6 +150,20 @@ func (_c *RedeemCodeCreate) SetNillableNotes(v *string) *RedeemCodeCreate {
 	return _c
 }
 
+// SetSourceRef sets the "source_ref" field.
+func (_c *RedeemCodeCreate) SetSourceRef(v string) *RedeemCodeCreate {
+	_c.mutation.SetSourceRef(v)
+	return _c
+}
+
+// SetNillableSourceRef sets the "source_ref" field if the given value is not nil.
+func (_c *RedeemCodeCreate) SetNillableSourceRef(v *string) *RedeemCodeCreate {
+	if v != nil {
+		_c.SetSourceRef(*v)
+	}
+	return _c
+}
+
 // SetCreatedAt sets the "created_at" field.
 func (_c *RedeemCodeCreate) SetCreatedAt(v time.Time) *RedeemCodeCreate {
 	_c.mutation.SetCreatedAt(v)
@@ -166,6 +216,20 @@ func (_c *RedeemCodeCreate) SetValidityDays(v int) *RedeemCodeCreate {
 func (_c *RedeemCodeCreate) SetNillableValidityDays(v *int) *RedeemCodeCreate {
 	if v != nil {
 		_c.SetValidityDays(*v)
+	}
+	return _c
+}
+
+// SetSubsiteID sets the "subsite_id" field.
+func (_c *RedeemCodeCreate) SetSubsiteID(v int64) *RedeemCodeCreate {
+	_c.mutation.SetSubsiteID(v)
+	return _c
+}
+
+// SetNillableSubsiteID sets the "subsite_id" field if the given value is not nil.
+func (_c *RedeemCodeCreate) SetNillableSubsiteID(v *int64) *RedeemCodeCreate {
+	if v != nil {
+		_c.SetSubsiteID(*v)
 	}
 	return _c
 }
@@ -253,12 +317,19 @@ func (_c *RedeemCodeCreate) defaults() {
 
 // check runs all checks and user-defined validators on the builder.
 func (_c *RedeemCodeCreate) check() error {
-	if _, ok := _c.mutation.Code(); !ok {
-		return &ValidationError{Name: "code", err: errors.New(`ent: missing required field "RedeemCode.code"`)}
-	}
 	if v, ok := _c.mutation.Code(); ok {
 		if err := redeemcode.CodeValidator(v); err != nil {
 			return &ValidationError{Name: "code", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.code": %w`, err)}
+		}
+	}
+	if v, ok := _c.mutation.CodeHash(); ok {
+		if err := redeemcode.CodeHashValidator(v); err != nil {
+			return &ValidationError{Name: "code_hash", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.code_hash": %w`, err)}
+		}
+	}
+	if v, ok := _c.mutation.CodePrefix(); ok {
+		if err := redeemcode.CodePrefixValidator(v); err != nil {
+			return &ValidationError{Name: "code_prefix", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.code_prefix": %w`, err)}
 		}
 	}
 	if _, ok := _c.mutation.GetType(); !ok {
@@ -278,6 +349,11 @@ func (_c *RedeemCodeCreate) check() error {
 	if v, ok := _c.mutation.Status(); ok {
 		if err := redeemcode.StatusValidator(v); err != nil {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.status": %w`, err)}
+		}
+	}
+	if v, ok := _c.mutation.SourceRef(); ok {
+		if err := redeemcode.SourceRefValidator(v); err != nil {
+			return &ValidationError{Name: "source_ref", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.source_ref": %w`, err)}
 		}
 	}
 	if _, ok := _c.mutation.CreatedAt(); !ok {
@@ -317,6 +393,14 @@ func (_c *RedeemCodeCreate) createSpec() (*RedeemCode, *sqlgraph.CreateSpec) {
 		_spec.SetField(redeemcode.FieldCode, field.TypeString, value)
 		_node.Code = value
 	}
+	if value, ok := _c.mutation.CodeHash(); ok {
+		_spec.SetField(redeemcode.FieldCodeHash, field.TypeString, value)
+		_node.CodeHash = value
+	}
+	if value, ok := _c.mutation.CodePrefix(); ok {
+		_spec.SetField(redeemcode.FieldCodePrefix, field.TypeString, value)
+		_node.CodePrefix = value
+	}
 	if value, ok := _c.mutation.GetType(); ok {
 		_spec.SetField(redeemcode.FieldType, field.TypeString, value)
 		_node.Type = value
@@ -337,6 +421,10 @@ func (_c *RedeemCodeCreate) createSpec() (*RedeemCode, *sqlgraph.CreateSpec) {
 		_spec.SetField(redeemcode.FieldNotes, field.TypeString, value)
 		_node.Notes = &value
 	}
+	if value, ok := _c.mutation.SourceRef(); ok {
+		_spec.SetField(redeemcode.FieldSourceRef, field.TypeString, value)
+		_node.SourceRef = value
+	}
 	if value, ok := _c.mutation.CreatedAt(); ok {
 		_spec.SetField(redeemcode.FieldCreatedAt, field.TypeTime, value)
 		_node.CreatedAt = value
@@ -348,6 +436,10 @@ func (_c *RedeemCodeCreate) createSpec() (*RedeemCode, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ValidityDays(); ok {
 		_spec.SetField(redeemcode.FieldValidityDays, field.TypeInt, value)
 		_node.ValidityDays = value
+	}
+	if value, ok := _c.mutation.SubsiteID(); ok {
+		_spec.SetField(redeemcode.FieldSubsiteID, field.TypeInt64, value)
+		_node.SubsiteID = &value
 	}
 	if nodes := _c.mutation.UserIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -447,6 +539,48 @@ func (u *RedeemCodeUpsert) UpdateCode() *RedeemCodeUpsert {
 	return u
 }
 
+// ClearCode clears the value of the "code" field.
+func (u *RedeemCodeUpsert) ClearCode() *RedeemCodeUpsert {
+	u.SetNull(redeemcode.FieldCode)
+	return u
+}
+
+// SetCodeHash sets the "code_hash" field.
+func (u *RedeemCodeUpsert) SetCodeHash(v string) *RedeemCodeUpsert {
+	u.Set(redeemcode.FieldCodeHash, v)
+	return u
+}
+
+// UpdateCodeHash sets the "code_hash" field to the value that was provided on create.
+func (u *RedeemCodeUpsert) UpdateCodeHash() *RedeemCodeUpsert {
+	u.SetExcluded(redeemcode.FieldCodeHash)
+	return u
+}
+
+// ClearCodeHash clears the value of the "code_hash" field.
+func (u *RedeemCodeUpsert) ClearCodeHash() *RedeemCodeUpsert {
+	u.SetNull(redeemcode.FieldCodeHash)
+	return u
+}
+
+// SetCodePrefix sets the "code_prefix" field.
+func (u *RedeemCodeUpsert) SetCodePrefix(v string) *RedeemCodeUpsert {
+	u.Set(redeemcode.FieldCodePrefix, v)
+	return u
+}
+
+// UpdateCodePrefix sets the "code_prefix" field to the value that was provided on create.
+func (u *RedeemCodeUpsert) UpdateCodePrefix() *RedeemCodeUpsert {
+	u.SetExcluded(redeemcode.FieldCodePrefix)
+	return u
+}
+
+// ClearCodePrefix clears the value of the "code_prefix" field.
+func (u *RedeemCodeUpsert) ClearCodePrefix() *RedeemCodeUpsert {
+	u.SetNull(redeemcode.FieldCodePrefix)
+	return u
+}
+
 // SetType sets the "type" field.
 func (u *RedeemCodeUpsert) SetType(v string) *RedeemCodeUpsert {
 	u.Set(redeemcode.FieldType, v)
@@ -543,6 +677,24 @@ func (u *RedeemCodeUpsert) ClearNotes() *RedeemCodeUpsert {
 	return u
 }
 
+// SetSourceRef sets the "source_ref" field.
+func (u *RedeemCodeUpsert) SetSourceRef(v string) *RedeemCodeUpsert {
+	u.Set(redeemcode.FieldSourceRef, v)
+	return u
+}
+
+// UpdateSourceRef sets the "source_ref" field to the value that was provided on create.
+func (u *RedeemCodeUpsert) UpdateSourceRef() *RedeemCodeUpsert {
+	u.SetExcluded(redeemcode.FieldSourceRef)
+	return u
+}
+
+// ClearSourceRef clears the value of the "source_ref" field.
+func (u *RedeemCodeUpsert) ClearSourceRef() *RedeemCodeUpsert {
+	u.SetNull(redeemcode.FieldSourceRef)
+	return u
+}
+
 // SetExpiresAt sets the "expires_at" field.
 func (u *RedeemCodeUpsert) SetExpiresAt(v time.Time) *RedeemCodeUpsert {
 	u.Set(redeemcode.FieldExpiresAt, v)
@@ -594,6 +746,30 @@ func (u *RedeemCodeUpsert) UpdateValidityDays() *RedeemCodeUpsert {
 // AddValidityDays adds v to the "validity_days" field.
 func (u *RedeemCodeUpsert) AddValidityDays(v int) *RedeemCodeUpsert {
 	u.Add(redeemcode.FieldValidityDays, v)
+	return u
+}
+
+// SetSubsiteID sets the "subsite_id" field.
+func (u *RedeemCodeUpsert) SetSubsiteID(v int64) *RedeemCodeUpsert {
+	u.Set(redeemcode.FieldSubsiteID, v)
+	return u
+}
+
+// UpdateSubsiteID sets the "subsite_id" field to the value that was provided on create.
+func (u *RedeemCodeUpsert) UpdateSubsiteID() *RedeemCodeUpsert {
+	u.SetExcluded(redeemcode.FieldSubsiteID)
+	return u
+}
+
+// AddSubsiteID adds v to the "subsite_id" field.
+func (u *RedeemCodeUpsert) AddSubsiteID(v int64) *RedeemCodeUpsert {
+	u.Add(redeemcode.FieldSubsiteID, v)
+	return u
+}
+
+// ClearSubsiteID clears the value of the "subsite_id" field.
+func (u *RedeemCodeUpsert) ClearSubsiteID() *RedeemCodeUpsert {
+	u.SetNull(redeemcode.FieldSubsiteID)
 	return u
 }
 
@@ -653,6 +829,55 @@ func (u *RedeemCodeUpsertOne) SetCode(v string) *RedeemCodeUpsertOne {
 func (u *RedeemCodeUpsertOne) UpdateCode() *RedeemCodeUpsertOne {
 	return u.Update(func(s *RedeemCodeUpsert) {
 		s.UpdateCode()
+	})
+}
+
+// ClearCode clears the value of the "code" field.
+func (u *RedeemCodeUpsertOne) ClearCode() *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearCode()
+	})
+}
+
+// SetCodeHash sets the "code_hash" field.
+func (u *RedeemCodeUpsertOne) SetCodeHash(v string) *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.SetCodeHash(v)
+	})
+}
+
+// UpdateCodeHash sets the "code_hash" field to the value that was provided on create.
+func (u *RedeemCodeUpsertOne) UpdateCodeHash() *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.UpdateCodeHash()
+	})
+}
+
+// ClearCodeHash clears the value of the "code_hash" field.
+func (u *RedeemCodeUpsertOne) ClearCodeHash() *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearCodeHash()
+	})
+}
+
+// SetCodePrefix sets the "code_prefix" field.
+func (u *RedeemCodeUpsertOne) SetCodePrefix(v string) *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.SetCodePrefix(v)
+	})
+}
+
+// UpdateCodePrefix sets the "code_prefix" field to the value that was provided on create.
+func (u *RedeemCodeUpsertOne) UpdateCodePrefix() *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.UpdateCodePrefix()
+	})
+}
+
+// ClearCodePrefix clears the value of the "code_prefix" field.
+func (u *RedeemCodeUpsertOne) ClearCodePrefix() *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearCodePrefix()
 	})
 }
 
@@ -768,6 +993,27 @@ func (u *RedeemCodeUpsertOne) ClearNotes() *RedeemCodeUpsertOne {
 	})
 }
 
+// SetSourceRef sets the "source_ref" field.
+func (u *RedeemCodeUpsertOne) SetSourceRef(v string) *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.SetSourceRef(v)
+	})
+}
+
+// UpdateSourceRef sets the "source_ref" field to the value that was provided on create.
+func (u *RedeemCodeUpsertOne) UpdateSourceRef() *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.UpdateSourceRef()
+	})
+}
+
+// ClearSourceRef clears the value of the "source_ref" field.
+func (u *RedeemCodeUpsertOne) ClearSourceRef() *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearSourceRef()
+	})
+}
+
 // SetExpiresAt sets the "expires_at" field.
 func (u *RedeemCodeUpsertOne) SetExpiresAt(v time.Time) *RedeemCodeUpsertOne {
 	return u.Update(func(s *RedeemCodeUpsert) {
@@ -828,6 +1074,34 @@ func (u *RedeemCodeUpsertOne) AddValidityDays(v int) *RedeemCodeUpsertOne {
 func (u *RedeemCodeUpsertOne) UpdateValidityDays() *RedeemCodeUpsertOne {
 	return u.Update(func(s *RedeemCodeUpsert) {
 		s.UpdateValidityDays()
+	})
+}
+
+// SetSubsiteID sets the "subsite_id" field.
+func (u *RedeemCodeUpsertOne) SetSubsiteID(v int64) *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.SetSubsiteID(v)
+	})
+}
+
+// AddSubsiteID adds v to the "subsite_id" field.
+func (u *RedeemCodeUpsertOne) AddSubsiteID(v int64) *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.AddSubsiteID(v)
+	})
+}
+
+// UpdateSubsiteID sets the "subsite_id" field to the value that was provided on create.
+func (u *RedeemCodeUpsertOne) UpdateSubsiteID() *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.UpdateSubsiteID()
+	})
+}
+
+// ClearSubsiteID clears the value of the "subsite_id" field.
+func (u *RedeemCodeUpsertOne) ClearSubsiteID() *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearSubsiteID()
 	})
 }
 
@@ -1056,6 +1330,55 @@ func (u *RedeemCodeUpsertBulk) UpdateCode() *RedeemCodeUpsertBulk {
 	})
 }
 
+// ClearCode clears the value of the "code" field.
+func (u *RedeemCodeUpsertBulk) ClearCode() *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearCode()
+	})
+}
+
+// SetCodeHash sets the "code_hash" field.
+func (u *RedeemCodeUpsertBulk) SetCodeHash(v string) *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.SetCodeHash(v)
+	})
+}
+
+// UpdateCodeHash sets the "code_hash" field to the value that was provided on create.
+func (u *RedeemCodeUpsertBulk) UpdateCodeHash() *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.UpdateCodeHash()
+	})
+}
+
+// ClearCodeHash clears the value of the "code_hash" field.
+func (u *RedeemCodeUpsertBulk) ClearCodeHash() *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearCodeHash()
+	})
+}
+
+// SetCodePrefix sets the "code_prefix" field.
+func (u *RedeemCodeUpsertBulk) SetCodePrefix(v string) *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.SetCodePrefix(v)
+	})
+}
+
+// UpdateCodePrefix sets the "code_prefix" field to the value that was provided on create.
+func (u *RedeemCodeUpsertBulk) UpdateCodePrefix() *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.UpdateCodePrefix()
+	})
+}
+
+// ClearCodePrefix clears the value of the "code_prefix" field.
+func (u *RedeemCodeUpsertBulk) ClearCodePrefix() *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearCodePrefix()
+	})
+}
+
 // SetType sets the "type" field.
 func (u *RedeemCodeUpsertBulk) SetType(v string) *RedeemCodeUpsertBulk {
 	return u.Update(func(s *RedeemCodeUpsert) {
@@ -1168,6 +1491,27 @@ func (u *RedeemCodeUpsertBulk) ClearNotes() *RedeemCodeUpsertBulk {
 	})
 }
 
+// SetSourceRef sets the "source_ref" field.
+func (u *RedeemCodeUpsertBulk) SetSourceRef(v string) *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.SetSourceRef(v)
+	})
+}
+
+// UpdateSourceRef sets the "source_ref" field to the value that was provided on create.
+func (u *RedeemCodeUpsertBulk) UpdateSourceRef() *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.UpdateSourceRef()
+	})
+}
+
+// ClearSourceRef clears the value of the "source_ref" field.
+func (u *RedeemCodeUpsertBulk) ClearSourceRef() *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearSourceRef()
+	})
+}
+
 // SetExpiresAt sets the "expires_at" field.
 func (u *RedeemCodeUpsertBulk) SetExpiresAt(v time.Time) *RedeemCodeUpsertBulk {
 	return u.Update(func(s *RedeemCodeUpsert) {
@@ -1228,6 +1572,34 @@ func (u *RedeemCodeUpsertBulk) AddValidityDays(v int) *RedeemCodeUpsertBulk {
 func (u *RedeemCodeUpsertBulk) UpdateValidityDays() *RedeemCodeUpsertBulk {
 	return u.Update(func(s *RedeemCodeUpsert) {
 		s.UpdateValidityDays()
+	})
+}
+
+// SetSubsiteID sets the "subsite_id" field.
+func (u *RedeemCodeUpsertBulk) SetSubsiteID(v int64) *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.SetSubsiteID(v)
+	})
+}
+
+// AddSubsiteID adds v to the "subsite_id" field.
+func (u *RedeemCodeUpsertBulk) AddSubsiteID(v int64) *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.AddSubsiteID(v)
+	})
+}
+
+// UpdateSubsiteID sets the "subsite_id" field to the value that was provided on create.
+func (u *RedeemCodeUpsertBulk) UpdateSubsiteID() *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.UpdateSubsiteID()
+	})
+}
+
+// ClearSubsiteID clears the value of the "subsite_id" field.
+func (u *RedeemCodeUpsertBulk) ClearSubsiteID() *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearSubsiteID()
 	})
 }
 

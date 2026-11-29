@@ -33,11 +33,12 @@ type UpdateSettingsRequest struct {
 	PasswordResetEnabled                bool                         `json:"password_reset_enabled"`
 	FrontendURL                         string                       `json:"frontend_url"`
 	InvitationCodeEnabled               bool                         `json:"invitation_code_enabled"`
-	TotpEnabled                         bool                         `json:"totp_enabled"`             // TOTP 双因素认证
-	PasskeyEnabled                      *bool                        `json:"passkey_enabled"`          // Passkey 登录（省略=保持现值）
-	SessionBindingEnabled               *bool                        `json:"session_binding_enabled"`  // 会话 IP/UA 绑定（省略=保持现值）
-	StepUpEnabled                       *bool                        `json:"step_up_enabled"`          // 敏感操作 step-up 2FA（省略=保持现值）
-	AuditLogRetentionDays               int                          `json:"audit_log_retention_days"` // 审计日志保留天数
+	TotpEnabled                         bool                         `json:"totp_enabled"`                 // TOTP 双因素认证
+	PasskeyEnabled                      *bool                        `json:"passkey_enabled"`              // Passkey 登录（省略=保持现值）
+	SessionBindingEnabled               *bool                        `json:"session_binding_enabled"`      // 会话 IP/UA 绑定（省略=保持现值）
+	StepUpEnabled                       *bool                        `json:"step_up_enabled"`              // 敏感操作 step-up 2FA（省略=保持现值）
+	LoginShapeDisguiseEnabled           *bool                        `json:"login_shape_disguise_enabled"` // 登录首步凭据无效挑战稳定伪装（省略=保持现值，默认关闭）
+	AuditLogRetentionDays               int                          `json:"audit_log_retention_days"`     // 审计日志保留天数
 	LoginAgreementEnabled               bool                         `json:"login_agreement_enabled"`
 	LoginAgreementMode                  string                       `json:"login_agreement_mode"`
 	LoginAgreementUpdatedAt             string                       `json:"login_agreement_updated_at"`
@@ -530,6 +531,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if req.StepUpEnabled != nil {
 		stepUpEnabled = *req.StepUpEnabled
 	}
+	loginShapeDisguiseEnabled := previousSettings.LoginShapeDisguiseEnabled
+	if req.LoginShapeDisguiseEnabled != nil {
+		loginShapeDisguiseEnabled = *req.LoginShapeDisguiseEnabled
+	}
 	_, totpSent := sentFields["totp_enabled"]
 	if !totpSent {
 		req.TotpEnabled = previousSettings.TotpEnabled
@@ -647,12 +652,16 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	req.SMTPPassword = strings.TrimSpace(req.SMTPPassword)
 	req.SMTPFrom = strings.TrimSpace(req.SMTPFrom)
 	req.SMTPFromName = strings.TrimSpace(req.SMTPFromName)
-	req.TicketAdminEmail = strings.TrimSpace(req.TicketAdminEmail)
-	if req.TicketAdminEmail != "" {
-		address, err := mail.ParseAddress(req.TicketAdminEmail)
-		if err != nil || !strings.EqualFold(address.Address, req.TicketAdminEmail) {
-			response.BadRequest(c, "ticket_admin_email must be a plain email address")
-			return
+	if _, sent := sentFields[service.SettingKeyTicketAdminEmail]; !sent {
+		req.TicketAdminEmail = previousSettings.TicketAdminEmail
+	} else {
+		req.TicketAdminEmail = strings.TrimSpace(req.TicketAdminEmail)
+		if req.TicketAdminEmail != "" {
+			address, err := mail.ParseAddress(req.TicketAdminEmail)
+			if err != nil || !strings.EqualFold(address.Address, req.TicketAdminEmail) {
+				response.BadRequest(c, "ticket_admin_email must be a plain email address")
+				return
+			}
 		}
 	}
 	req.TencentCaptchaAppID = strings.TrimSpace(req.TencentCaptchaAppID)
@@ -669,15 +678,37 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	req.AuthSourceDefaultWeChatSubscriptions = normalizeOptionalDefaultSubscriptions(req.AuthSourceDefaultWeChatSubscriptions)
 	req.AuthSourceDefaultDingTalkSubscriptions = normalizeOptionalDefaultSubscriptions(req.AuthSourceDefaultDingTalkSubscriptions)
 
-	// SMTP 配置保护：如果请求中 smtp_host 为空但数据库中已有配置，则保留已有 SMTP 配置
-	// 防止前端加载设置失败时空表单覆盖已保存的 SMTP 配置
+	// SMTP 配置保护：
+	// 1. 增量保存（未传 smtp_host）时仅用旧值补齐未提交的 SMTP 字段，避免覆盖本次显式修改的端口/发件人/TLS；
+	// 2. 显式传入空 smtp_host 且数据库中已有配置时保留已有 SMTP 配置，防止加载失败时空表单清空配置。
 	if req.SMTPHost == "" && previousSettings.SMTPHost != "" {
+		_, hostSent := sentFields[service.SettingKeySMTPHost]
 		req.SMTPHost = previousSettings.SMTPHost
-		req.SMTPPort = previousSettings.SMTPPort
-		req.SMTPUsername = previousSettings.SMTPUsername
-		req.SMTPFrom = previousSettings.SMTPFrom
-		req.SMTPFromName = previousSettings.SMTPFromName
-		req.SMTPUseTLS = previousSettings.SMTPUseTLS
+		if hostSent {
+			req.SMTPPort = previousSettings.SMTPPort
+			req.SMTPUsername = previousSettings.SMTPUsername
+			req.SMTPFrom = previousSettings.SMTPFrom
+			req.SMTPFromName = previousSettings.SMTPFromName
+			req.SMTPUseTLS = previousSettings.SMTPUseTLS
+		} else {
+			if _, sent := sentFields[service.SettingKeySMTPPort]; !sent {
+				req.SMTPPort = previousSettings.SMTPPort
+			}
+			if _, sent := sentFields[service.SettingKeySMTPUsername]; !sent {
+				req.SMTPUsername = previousSettings.SMTPUsername
+			}
+			_, fromEmailSent := sentFields["smtp_from_email"]
+			_, fromKeySent := sentFields[service.SettingKeySMTPFrom]
+			if !fromEmailSent && !fromKeySent {
+				req.SMTPFrom = previousSettings.SMTPFrom
+			}
+			if _, sent := sentFields[service.SettingKeySMTPFromName]; !sent {
+				req.SMTPFromName = previousSettings.SMTPFromName
+			}
+			if _, sent := sentFields[service.SettingKeySMTPUseTLS]; !sent {
+				req.SMTPUseTLS = previousSettings.SMTPUseTLS
+			}
+		}
 	}
 
 	turnstileEnabled := req.TurnstileEnabled
@@ -717,23 +748,28 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		req.TencentCaptchaRegion = service.TencentCaptchaRegionCN
 	}
 
-	// Turnstile 参数验证
-	if req.TurnstileEnabled {
-		// 检查必填字段
+	// Turnstile 参数验证：site key 与 secret key 语义一致——只有「本次请求显式提交了
+	// 空值（清空意图）」或「未提交且库里也没有」才算缺失；未提交但库里已有值则回退
+	// 到 previousSettings 并继续使用。管理后台读取设置时不回显 secret key，site key
+	// 也可能在部分保存请求里被省略，两者都不能因此被误判为「未配置」而拒绝整次保存。
+	if turnstileEnabled {
+		if _, sent := sentFields["turnstile_site_key"]; !sent {
+			req.TurnstileSiteKey = previousSettings.TurnstileSiteKey
+		}
+		if _, sent := sentFields["turnstile_secret_key"]; !sent {
+			req.TurnstileSecretKey = previousSettings.TurnstileSecretKey
+		}
 		if req.TurnstileSiteKey == "" {
 			response.BadRequest(c, "Turnstile Site Key is required when enabled")
 			return
 		}
-		// 如果未提供 secret key，使用已保存的值（留空保留当前值）
 		if req.TurnstileSecretKey == "" {
-			if previousSettings.TurnstileSecretKey == "" {
-				response.BadRequest(c, "Turnstile Secret Key is required when enabled")
-				return
-			}
-			req.TurnstileSecretKey = previousSettings.TurnstileSecretKey
+			response.BadRequest(c, "Turnstile Secret Key is required when enabled")
+			return
 		}
 
-		// 当 site_key 或 secret_key 任一变化时验证（避免配置错误导致无法登录）
+		// 当 site_key 或 secret_key 实际发生变化（回退后再比较）时验证，
+		// 避免每次保存都打 Cloudflare 校验接口。
 		siteKeyChanged := previousSettings.TurnstileSiteKey != req.TurnstileSiteKey
 		secretKeyChanged := previousSettings.TurnstileSecretKey != req.TurnstileSecretKey
 		if siteKeyChanged || secretKeyChanged {
@@ -1182,13 +1218,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			response.BadRequest(c, "OIDC Issuer URL is required when enabled")
 			return
 		}
-		if err := config.ValidateAbsoluteHTTPURL(req.OIDCConnectIssuerURL); err != nil {
-			response.BadRequest(c, "OIDC Issuer URL must be an absolute http(s) URL")
+		if _, err := service.ValidateOIDCOutboundURL(c.Request.Context(), req.OIDCConnectIssuerURL); err != nil {
+			response.BadRequest(c, "OIDC Issuer URL is not allowed")
 			return
 		}
 		if req.OIDCConnectDiscoveryURL != "" {
-			if err := config.ValidateAbsoluteHTTPURL(req.OIDCConnectDiscoveryURL); err != nil {
-				response.BadRequest(c, "OIDC Discovery URL must be an absolute http(s) URL")
+			if _, err := service.ValidateOIDCOutboundURL(c.Request.Context(), req.OIDCConnectDiscoveryURL); err != nil {
+				response.BadRequest(c, "OIDC Discovery URL is not allowed")
 				return
 			}
 		}
@@ -1199,14 +1235,14 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 		}
 		if req.OIDCConnectTokenURL != "" {
-			if err := config.ValidateAbsoluteHTTPURL(req.OIDCConnectTokenURL); err != nil {
-				response.BadRequest(c, "OIDC Token URL must be an absolute http(s) URL")
+			if _, err := service.ValidateOIDCOutboundURL(c.Request.Context(), req.OIDCConnectTokenURL); err != nil {
+				response.BadRequest(c, "OIDC Token URL is not allowed")
 				return
 			}
 		}
 		if req.OIDCConnectUserInfoURL != "" {
-			if err := config.ValidateAbsoluteHTTPURL(req.OIDCConnectUserInfoURL); err != nil {
-				response.BadRequest(c, "OIDC UserInfo URL must be an absolute http(s) URL")
+			if _, err := service.ValidateOIDCOutboundURL(c.Request.Context(), req.OIDCConnectUserInfoURL); err != nil {
+				response.BadRequest(c, "OIDC UserInfo URL is not allowed")
 				return
 			}
 		}
@@ -1245,8 +1281,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			return
 		}
 		if req.OIDCConnectJWKSURL != "" {
-			if err := config.ValidateAbsoluteHTTPURL(req.OIDCConnectJWKSURL); err != nil {
-				response.BadRequest(c, "OIDC JWKS URL must be an absolute http(s) URL")
+			if _, err := service.ValidateOIDCOutboundURL(c.Request.Context(), req.OIDCConnectJWKSURL); err != nil {
+				response.BadRequest(c, "OIDC JWKS URL is not allowed")
 				return
 			}
 		}
@@ -1294,6 +1330,15 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if req.FrontendURL != "" {
 		if err := config.ValidateAbsoluteHTTPURL(req.FrontendURL); err != nil {
 			response.BadRequest(c, "Frontend URL must be an absolute http(s) URL")
+			return
+		}
+	}
+
+	// API Base URL 验证
+	req.APIBaseURL = strings.TrimSpace(req.APIBaseURL)
+	if req.APIBaseURL != "" {
+		if err := config.ValidateAbsoluteHTTPURL(req.APIBaseURL); err != nil {
+			response.BadRequest(c, "API Base URL must be an absolute http(s) URL")
 			return
 		}
 	}
@@ -1560,6 +1605,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PasskeyEnabled:                      passkeyEnabled,
 		SessionBindingEnabled:               sessionBindingEnabled,
 		StepUpEnabled:                       stepUpEnabled,
+		LoginShapeDisguiseEnabled:           loginShapeDisguiseEnabled,
 		AuditLogRetentionDays:               req.AuditLogRetentionDays,
 		LoginAgreementEnabled:               req.LoginAgreementEnabled,
 		LoginAgreementMode:                  loginAgreementMode,
@@ -2242,6 +2288,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PasskeyRPOrigins:                                       passkeyRPOrigins,
 		SessionBindingEnabled:                                  updatedSettings.SessionBindingEnabled,
 		StepUpEnabled:                                          updatedSettings.StepUpEnabled,
+		LoginShapeDisguiseEnabled:                              updatedSettings.LoginShapeDisguiseEnabled,
 		AuditLogRetentionDays:                                  updatedSettings.AuditLogRetentionDays,
 		LoginAgreementEnabled:                                  updatedSettings.LoginAgreementEnabled,
 		LoginAgreementMode:                                     updatedSettings.LoginAgreementMode,
@@ -2354,6 +2401,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TablePageSizeOptions:                                   updatedSettings.TablePageSizeOptions,
 		CustomMenuItems:                                        dto.ParseCustomMenuItems(updatedSettings.CustomMenuItems),
 		CustomEndpoints:                                        dto.ParseCustomEndpoints(updatedSettings.CustomEndpoints),
+		TicketAdminEmail:                                       updatedSettings.TicketAdminEmail,
 		DefaultConcurrency:                                     updatedSettings.DefaultConcurrency,
 		DefaultBalance:                                         updatedSettings.DefaultBalance,
 		AffiliateRebateRate:                                    updatedSettings.AffiliateRebateRate,

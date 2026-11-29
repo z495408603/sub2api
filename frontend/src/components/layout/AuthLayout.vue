@@ -1,15 +1,22 @@
 <template>
-  <div class="auth-paper relative flex min-h-screen items-center justify-center overflow-hidden p-4">
+  <!--
+    min-h-svh: `100vh` is the tallest viewport (browser chrome collapsed), so on a phone
+    the page is taller than the visible area before any content loads.
+    overflow-x-hidden + top alignment: a login card with OAuth buttons can be taller than
+    the viewport; `overflow-hidden` + `items-center` used to clip its top edge and make it
+    unreachable. Vertical scrolling stays available, horizontal stays clipped for the art.
+  -->
+  <div class="auth-paper relative flex min-h-svh items-start justify-center overflow-x-hidden p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:items-center">
     <!-- Background: plain white paper by day; the night background and grid are unchanged -->
     <div
       class="absolute inset-0 hidden bg-linear-to-br/srgb dark:block dark:from-dark-950 dark:via-dark-900 dark:to-dark-950"
     ></div>
     <div class="pointer-events-none absolute inset-0 hidden overflow-hidden dark:block">
-      <div class="auth-grid absolute inset-0"></div>
+      <!-- The mask stays still; the grid inside is one tile (3rem) larger than the screen on every side so it can slide. -->
+      <div class="auth-grid-mask absolute inset-0">
+        <div class="auth-grid absolute -inset-12"></div>
+      </div>
     </div>
-
-    <!-- Ink-wash sakura on the right, above the background and below the form -->
-    <InkSakura front />
 
     <!-- Content: brand above a centred card, as in Nuxt UI's auth pages -->
     <div class="relative z-10 w-full max-w-md">
@@ -22,10 +29,14 @@
           >
             <img :src="siteLogo || '/logo.svg'" alt="Logo" class="h-full w-full object-contain" />
           </div>
-          <h1 class="text-gradient text-2xl font-semibold">
+          <!-- Brand text must stay readable in both themes: use the semantic text
+               tokens instead of a hardcoded colour. The old scoped title style
+               painted the site name transparent and it could vanish on the dark
+               auth background. -->
+          <h1 class="text-2xl font-semibold text-highlighted">
             {{ siteName }}
           </h1>
-          <p class="mt-1 text-sm text-gray-500 dark:text-dark-400">
+          <p class="mt-1 text-sm text-muted">
             {{ siteSubtitle }}
           </p>
         </template>
@@ -41,13 +52,26 @@
         <slot name="footer" />
       </div>
 
-      <div class="mt-5 text-gray-400 dark:text-dark-500">
+      <div class="mt-5 text-muted">
         <LegalFooterLinks />
       </div>
 
       <!-- Copyright -->
-      <div class="mt-8 text-center text-xs text-gray-400 dark:text-dark-500">
-        &copy; {{ currentYear }} {{ siteName }}. All rights reserved.
+      <div class="mt-8 text-center text-xs text-muted">
+        <div class="space-y-1.5">
+          <p v-if="subsiteFooterText" class="wrap-anywhere">{{ subsiteFooterText }}</p>
+          <p v-if="subsiteContactUrl">
+            <a
+              :href="subsiteContactUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="font-medium text-primary transition-colors hover:text-primary/80"
+            >
+              {{ t('common.contactSupport') }}
+            </a>
+          </p>
+          <p>&copy; {{ currentYear }} {{ siteName }}. All rights reserved.</p>
+        </div>
       </div>
     </div>
   </div>
@@ -55,18 +79,21 @@
 
 <script setup lang="ts">
 import { computed, onMounted } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores'
 import LegalFooterLinks from '@/components/legal/LegalFooterLinks.vue'
-import InkSakura from './InkSakura.vue'
 import '@/styles/console-elevation.css'
 import '@/styles/auth-quiet.css'
-import { sanitizeUrl } from '@/utils/url'
+import { sanitizeHttpsUrl, sanitizeUrl } from '@/utils/url'
 
+const { t } = useI18n()
 const appStore = useAppStore()
 
 const siteName = computed(() => appStore.siteName || 'Sub2API')
 const siteLogo = computed(() => sanitizeUrl(appStore.siteLogo || '', { allowRelative: true, allowDataUrl: true }))
 const siteSubtitle = computed(() => appStore.cachedPublicSettings?.site_subtitle || 'Subscription to API Conversion Platform')
+const subsiteFooterText = computed(() => (appStore.subsiteFooterText || '').trim())
+const subsiteContactUrl = computed(() => sanitizeHttpsUrl(appStore.subsiteContactUrl))
 const settingsLoaded = computed(() => appStore.publicSettingsLoaded)
 
 const currentYear = computed(() => new Date().getFullYear())
@@ -78,13 +105,12 @@ onMounted(() => {
 
 <style scoped>
 @reference "../../style.css";
-/* Plain ink title by day; the night keeps its rose gradient. */
-.text-gradient {
-  color: #171717;
-}
-
-:global(html.dark) .text-gradient {
-  @apply bg-linear-to-r/srgb from-primary-600 to-primary-500 bg-clip-text text-transparent;
+/* The grid used to move by animating `background-position` under a mask: the browser had to repaint the whole masked
+   screen on every frame for as long as the page stayed open (measured on a phone-sized viewport: about 100 repaints a
+   second while the page was idle, none in light mode). Now the mask sits on a still parent and the grid slides by exactly
+   one tile with `transform`, which is composited and repaints nothing. Touch devices get no drift at all. */
+.auth-grid-mask {
+  mask-image: radial-gradient(circle at center, black 0%, transparent 78%);
 }
 
 .auth-grid {
@@ -92,23 +118,26 @@ onMounted(() => {
     linear-gradient(rgba(58, 83, 117, 0.07) 1px, transparent 1px),
     linear-gradient(90deg, rgba(58, 83, 117, 0.07) 1px, transparent 1px);
   background-size: 48px 48px;
-  mask-image: radial-gradient(circle at center, black 0%, transparent 78%);
   animation: auth-grid-drift 28s linear infinite;
+  will-change: transform;
 }
 
-:global(html.dark) .auth-grid {
+html.dark .auth-grid {
   background-image:
     linear-gradient(rgba(145, 169, 201, 0.11) 1px, transparent 1px),
     linear-gradient(90deg, rgba(145, 169, 201, 0.11) 1px, transparent 1px);
 }
 
 @keyframes auth-grid-drift {
-  from { background-position: 0 0; }
-  to { background-position: 48px 48px; }
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(48px, 48px, 0); }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .auth-grid { animation: none; }
+@media (prefers-reduced-motion: reduce), (pointer: coarse) {
+  .auth-grid {
+    animation: none;
+    will-change: auto;
+  }
 }
 </style>
 

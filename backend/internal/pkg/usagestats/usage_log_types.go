@@ -1,7 +1,10 @@
 // Package usagestats provides types for usage statistics and reporting.
 package usagestats
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 const (
 	ModelSourceRequested = "requested"
@@ -31,6 +34,9 @@ type DashboardStats struct {
 	TotalUsers    int64 `json:"total_users"`
 	TodayNewUsers int64 `json:"today_new_users"` // 今日新增用户数
 	ActiveUsers   int64 `json:"active_users"`    // 今日有请求的用户数
+	// 有余额的用户数与他们的余额合计（只统计 balance > 0 的账号）。
+	UsersWithBalance      int64   `json:"users_with_balance"`
+	UsersWithBalanceTotal float64 `json:"users_with_balance_total"`
 	// 小时活跃用户数（UTC 当前小时）
 	HourlyActiveUsers int64 `json:"hourly_active_users"`
 
@@ -132,6 +138,10 @@ type GroupStat struct {
 	Cost        float64 `json:"cost"`         // 标准计费
 	ActualCost  float64 `json:"actual_cost"`  // 实际扣除
 	AccountCost float64 `json:"account_cost"` // 账号成本
+	// Deleted marks usage that belongs to a group that no longer exists. The
+	// rows must stay visible (otherwise totals stop reconciling) but need to be
+	// distinguishable from live groups in the UI.
+	Deleted bool `json:"deleted"`
 }
 
 // UserUsageTrendPoint represents user usage trend data point
@@ -294,7 +304,11 @@ type UsageLogFilters struct {
 	AccountID int64
 	GroupID   int64
 	RequestID string
-	Model     string
+	// ExcludeUpstreamRequestIDSearch restricts RequestID filtering to user-visible
+	// identifiers (request_id, response_request_id, client_request_id, response_msg_id)
+	// and skips admin-only upstream_request_id.
+	ExcludeUpstreamRequestIDSearch bool
+	Model                          string
 	// ModelFilterSource controls how Model is matched. Empty preserves raw usage_logs.model semantics.
 	ModelFilterSource     string
 	RequestType           *int16
@@ -307,11 +321,40 @@ type UsageLogFilters struct {
 	EndTime               *time.Time
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
+	// OmitAccountCost leaves the account-cost expressions out of aggregate queries. User-facing endpoints never
+	// show account cost, and without those columns the user/group/time aggregates can be answered from the
+	// covering index idx_usage_logs_user_created_dims instead of visiting the table row by row.
+	OmitAccountCost bool
+	// StatsScope narrows GetStatsWithFilters: "" keeps the full answer (totals and endpoint breakdowns),
+	// StatsScopeSummary returns the totals only and StatsScopeEndpoints the inbound endpoint breakdown only.
+	// The two halves cost very different amounts (the totals can come from an index, the endpoint names cannot),
+	// so a page that wants both asks for them separately and shows the cheap one first.
+	StatsScope string
 	// CompactAssociations loads only display summaries for user/api key/account/group
 	// and skips subscriptions. Admin list endpoints should set this; user-facing
 	// endpoints keep the full association objects.
 	CompactAssociations bool
 	AccountNameOnly     bool
+}
+
+// Values of UsageLogFilters.StatsScope.
+const (
+	StatsScopeSummary   = "summary"
+	StatsScopeEndpoints = "endpoints"
+)
+
+// ParseStatsScope validates a client-supplied scope. The empty string is the default (everything).
+func ParseStatsScope(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", true
+	case StatsScopeSummary:
+		return StatsScopeSummary, true
+	case StatsScopeEndpoints:
+		return StatsScopeEndpoints, true
+	default:
+		return "", false
+	}
 }
 
 // UsageStats represents usage statistics
@@ -353,6 +396,14 @@ type BatchAPIKeyUsageStats struct {
 	APIKeyID        int64   `json:"api_key_id"`
 	TodayActualCost float64 `json:"today_actual_cost"`
 	TotalActualCost float64 `json:"total_actual_cost"`
+}
+
+// APIKeyUsage24h is the rolling 24-hour overview for one API key.
+// It is produced by a single grouped query over usage_logs (no per-key N+1)
+// and is only exposed to the key's owner.
+type APIKeyUsage24h struct {
+	Requests int64   `json:"requests"`
+	Cost     float64 `json:"cost"`
 }
 
 // AccountUsageHistory represents daily usage history for an account

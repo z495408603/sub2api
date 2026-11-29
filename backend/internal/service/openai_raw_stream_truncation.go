@@ -48,17 +48,48 @@ func (t *openAIRawStreamTerminalState) ObserveDataLine(payload string) {
 		t.sawDone = true
 		return
 	}
-	if usage := gjson.Get(payload, "usage"); usage.Exists() && usage.IsObject() {
-		t.sawUsage = true
+	t.ObserveRoot(gjson.Parse(payload), payload)
+}
+
+// ObserveRoot reuses an already-parsed SSE data root to avoid re-scanning the
+// chunk payload on every token delta. When root is empty (e.g. a leading junk
+// byte that gjson.Get skips but gjson.Parse stops on), it falls back to
+// gjson.Get so behavior stays identical to ObserveDataLine.
+func (t *openAIRawStreamTerminalState) ObserveRoot(root gjson.Result, payload string) {
+	if t == nil {
+		return
+	}
+	t.sawDataLine = true
+	lookup := func(path string) gjson.Result {
+		if root.IsObject() {
+			return root.Get(path)
+		}
+		return gjson.Get(payload, path)
+	}
+	if !t.sawUsage && jsonMayContainText(payload, "usage") {
+		if usage := lookup("usage"); usage.Exists() && usage.IsObject() {
+			t.sawUsage = true
+		}
 	}
 	if t.sawFinishReason {
 		return
 	}
-	for _, choice := range gjson.Get(payload, "choices").Array() {
-		// finish_reason 为 null 时 String() 返回空串，不算终止。
-		if strings.TrimSpace(choice.Get("finish_reason").String()) != "" {
+	if !jsonMayContainText(payload, "finish_reason") {
+		return
+	}
+	choices := lookup("choices")
+	if choices.IsArray() {
+		choices.ForEach(func(_, choice gjson.Result) bool {
+			// finish_reason 为 null 时 String() 返回空串，不算终止。
+			if strings.TrimSpace(choice.Get("finish_reason").String()) != "" {
+				t.sawFinishReason = true
+				return false
+			}
+			return true
+		})
+	} else if choices.Exists() {
+		if strings.TrimSpace(choices.Get("finish_reason").String()) != "" {
 			t.sawFinishReason = true
-			return
 		}
 	}
 }
@@ -96,6 +127,10 @@ func newOpenAIRawStreamTruncatedFailoverError(
 		StatusCode:      http.StatusBadGateway,
 		ResponseBody:    openAIRawStreamTruncatedErrorBody(cause),
 		ResponseHeaders: headers,
+		// The upstream accepted the request and then ended the stream without any
+		// terminal chunk. It may already have billed the prompt, so the handler keeps
+		// this attempt's estimate and settles it only when no retry succeeds (#456).
+		StreamEndedWithoutTerminal: true,
 	}
 }
 

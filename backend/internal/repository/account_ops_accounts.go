@@ -21,13 +21,22 @@ func (r *accountRepository) ListAccountOpsSnapshots(ctx context.Context, ids []i
 	}
 	rows, err := query.Select(dbaccount.FieldID, dbaccount.FieldName,
 		dbaccount.FieldPlatform, dbaccount.FieldType, dbaccount.FieldCredentials,
-		dbaccount.FieldExtra, dbaccount.FieldSessionWindowEnd).All(ctx)
+		dbaccount.FieldCredentialsCipher,
+		dbaccount.FieldExtra, dbaccount.FieldSessionWindowEnd,
+		dbaccount.FieldStatus, dbaccount.FieldSchedulable).All(ctx)
 	if err != nil {
 		return nil, err
 	}
 	accounts := make([]service.Account, 0, len(rows))
 	for _, row := range rows {
-		accounts = append(accounts, *accountEntityToService(row))
+		account, convErr := accountEntityToService(row)
+		if convErr != nil {
+			return nil, convErr
+		}
+		if account == nil {
+			continue
+		}
+		accounts = append(accounts, *account)
 	}
 	return accounts, nil
 }

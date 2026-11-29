@@ -24,7 +24,9 @@ import type { CommandPaletteGroup, CommandPaletteItem } from '@nuxt/ui'
 import { useLocale } from '@nuxt/ui/composables/useLocale'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
+import { useSubsiteOwnerAccess } from '@/composables/useSubsiteOwnerAccess'
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
+import { getOperationsPages, useOperationsNavigation } from '@/components/admin/operations/opsNavigation'
 import { THEME_MODE_OPTIONS, useSiteColorMode, type ThemeMode } from '@/composables/useSiteTheme'
 
 const { t } = useI18n()
@@ -32,6 +34,8 @@ const { t: uiT } = useLocale()
 const router = useRouter()
 const auth = useAuthStore()
 const app = useAppStore()
+const { ownsSubsite } = useSubsiteOwnerAccess()
+const operationsNavigation = useOperationsNavigation()
 const colorMode = useSiteColorMode()
 const open = ref(false)
 const query = ref('')
@@ -54,6 +58,7 @@ const destinations = computed((): Destination[] => {
     ...(!auth.isSimpleMode ? [{ path: '/redeem', label: t('nav.redeem'), icon: 'i-lucide-gift', group: 'personal' } as const] : []),
     { path: '/profile', label: t('nav.profile'), icon: 'i-lucide-user', group: 'personal' },
     { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle', group: 'personal' },
+    ...(!auth.isSimpleMode && ownsSubsite.value ? [{ path: '/subsite-admin', label: t('nav.subsiteAdmin'), icon: 'i-lucide-store', group: 'personal' as const, keywords: ['subsite', '分站', '分站后台'] }] : []),
     ...(isFeatureFlagEnabled(FeatureFlags.channelMonitor) ? [{ path: '/monitor', label: t('nav.channelStatus'), icon: 'i-lucide-activity', group: 'personal' } as const] : []),
     ...(!auth.isSimpleMode && isFeatureFlagEnabled(FeatureFlags.payment) ? [{ path: '/purchase', label: t('nav.buySubscription'), icon: 'i-lucide-credit-card', group: 'personal' } as const] : []),
   ]
@@ -62,11 +67,16 @@ const destinations = computed((): Destination[] => {
     return [{ path: '/admin/usage', label: t('admin.usage.title'), icon: 'i-lucide-chart-column', group: 'admin' }, ...personal]
   }
   const admin: Destination[] = [
+    ...operationsNavigation.value.flatMap(area => getOperationsPages([area]).map(item => ({
+      path: item.path, label: t(item.labelKey), icon: area.icon, group: 'admin' as const,
+      keywords: [t('opsCenter.title'), t(area.labelKey)],
+    }))),
     { path: '/admin/dashboard', label: t('admin.dashboard.title'), icon: 'i-lucide-layout-dashboard', group: 'admin' },
     { path: '/admin/accounts', label: t('admin.accounts.title'), icon: 'i-lucide-server', group: 'admin' },
     { path: '/admin/users', label: t('admin.users.title'), icon: 'i-lucide-users', group: 'admin' },
     { path: '/admin/tickets', label: t('tickets.adminTitle'), icon: 'i-lucide-message-circle', group: 'admin' },
     { path: '/admin/groups', label: t('admin.groups.title'), icon: 'i-lucide-layout-grid', group: 'admin' },
+    ...(!auth.isSimpleMode ? [{ path: '/admin/subsites', label: t('nav.subsiteManagement'), icon: 'i-lucide-network', group: 'admin' as const, keywords: ['subsite', '分站', '分销', '域名'] }] : []),
     { path: '/admin/usage', label: t('admin.usage.title'), icon: 'i-lucide-chart-column', group: 'admin' },
     { path: '/admin/settings', label: t('admin.settings.title'), icon: 'i-lucide-settings', group: 'admin' },
   ]

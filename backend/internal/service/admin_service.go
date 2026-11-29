@@ -22,6 +22,10 @@ type AdminService interface {
 	UpdateUserBalance(ctx context.Context, userID int64, balance float64, operation string, notes string) (*User, error)
 	BatchUpdateConcurrency(ctx context.Context, userIDs []int64, value int, mode string) (int, error)
 	BatchUpdateLimits(ctx context.Context, userIDs []int64, concurrency, rpmLimit *int) (int, error)
+	// FindActiveUsersByBlacklistedEmails 按收件箱身份查找命中给定邮箱的未禁用普通用户。
+	FindActiveUsersByBlacklistedEmails(ctx context.Context, emails []string) ([]User, error)
+	// BatchDisableUsers 批量禁用普通用户，返回实际禁用的人数。
+	BatchDisableUsers(ctx context.Context, userIDs []int64) (int, error)
 	GetUserAPIKeys(ctx context.Context, userID int64, page, pageSize int, sortBy, sortOrder string) ([]APIKey, int64, error)
 	GetUserUsageStats(ctx context.Context, userID int64, period string) (any, error)
 	GetUserRPMStatus(ctx context.Context, userID int64) (*UserRPMStatus, error)
@@ -213,25 +217,30 @@ type AdminBindAuthIdentityChannelInput struct {
 }
 
 type AdminBoundAuthIdentity struct {
-	UserID          int64                          `json:"user_id"`
-	ProviderType    string                         `json:"provider_type"`
-	ProviderKey     string                         `json:"provider_key"`
-	ProviderSubject string                         `json:"provider_subject"`
-	VerifiedAt      *time.Time                     `json:"verified_at,omitempty"`
-	Issuer          *string                        `json:"issuer,omitempty"`
-	Metadata        map[string]any                 `json:"metadata"`
-	CreatedAt       time.Time                      `json:"created_at"`
-	UpdatedAt       time.Time                      `json:"updated_at"`
-	Channel         *AdminBoundAuthIdentityChannel `json:"channel,omitempty"`
+	UserID       int64  `json:"user_id"`
+	ProviderType string `json:"provider_type"`
+	ProviderKey  string `json:"provider_key"`
+	// ProviderSubjectPrefix / ProviderSubjectMasked 是唯一可回显的 subject 信息；
+	// 完整 provider_subject 已哈希化，管理端不再返回原文。
+	ProviderSubjectPrefix string                         `json:"provider_subject_prefix,omitempty"`
+	ProviderSubjectMasked string                         `json:"provider_subject_masked"`
+	VerifiedAt            *time.Time                     `json:"verified_at,omitempty"`
+	Issuer                *string                        `json:"issuer,omitempty"`
+	Metadata              map[string]any                 `json:"metadata"`
+	CreatedAt             time.Time                      `json:"created_at"`
+	UpdatedAt             time.Time                      `json:"updated_at"`
+	Channel               *AdminBoundAuthIdentityChannel `json:"channel,omitempty"`
 }
 
 type AdminBoundAuthIdentityChannel struct {
-	Channel        string         `json:"channel"`
-	ChannelAppID   string         `json:"channel_app_id"`
-	ChannelSubject string         `json:"channel_subject"`
-	Metadata       map[string]any `json:"metadata"`
-	CreatedAt      time.Time      `json:"created_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
+	Channel      string `json:"channel"`
+	ChannelAppID string `json:"channel_app_id"`
+	// ChannelSubject 已 keyed 哈希化：只回显前缀 + 掩码，不再返回原文。
+	ChannelSubjectPrefix string         `json:"channel_subject_prefix,omitempty"`
+	ChannelSubjectMasked string         `json:"channel_subject_masked"`
+	Metadata             map[string]any `json:"metadata"`
+	CreatedAt            time.Time      `json:"created_at"`
+	UpdatedAt            time.Time      `json:"updated_at"`
 }
 
 type CreateGroupInput struct {
@@ -241,6 +250,7 @@ type CreateGroupInput struct {
 	RateMultiplier            float64
 	IsExclusive               bool
 	SubscriptionType          string   // standard/subscription
+	DailyResetMode            string   // calendar/anchored_24h
 	DailyLimitUSD             *float64 // 日限额 (USD)
 	WeeklyLimitUSD            *float64 // 周限额 (USD)
 	MonthlyLimitUSD           *float64 // 月限额 (USD)
@@ -270,8 +280,13 @@ type CreateGroupInput struct {
 	VideoModelPrices map[string]map[string]float64
 	// Codex alpha/search 网页搜索单次价格（USD/次，仅 openai 平台使用）；nil/负数按默认价 0.01 处理
 	WebSearchPricePerCall *float64
-	// 搜索工具单价 per 1k
-	SearchPricePer1k *float64
+	// 工具端点独立倍率与单价配置
+	ToolRateIndependent bool
+	ToolRateMultiplier  *float64
+	// 搜索/抓取/OCR 工具单价 per 1k
+	SearchPricePer1k   *float64
+	FetchPricePer1k    *float64
+	OCRPricePer1kPages *float64
 	// 搜索专用凭据；空表示回落到账号自带值
 	SearchProviderBaseURL *string
 	SearchProviderAPIKey  *string
@@ -293,9 +308,12 @@ type CreateGroupInput struct {
 	AllowMessagesDispatch          bool
 	CrossProtocolConversionEnabled bool
 	ReturnRequestedModel           bool
+	SaveResponseMsgID              bool
 	AllowLive                      bool
 	ForceOpenAIFast                bool
 	FreeOpenAIFast                 bool
+	OpenAIFastMultiplier           *float64 // 0 或 nil = 官方档位价；(0,100] = 叠加在分组倍率上的倍率
+	OpenAIUltrafastMultiplier      *float64
 	DefaultMappedModel             string
 	RequireOAuthOnly               bool
 	RequirePrivacySet              bool
@@ -330,6 +348,7 @@ type UpdateGroupInput struct {
 	IsExclusive               *bool
 	Status                    string
 	SubscriptionType          string   // standard/subscription
+	DailyResetMode            *string  // calendar/anchored_24h
 	DailyLimitUSD             *float64 // 日限额 (USD)
 	WeeklyLimitUSD            *float64 // 周限额 (USD)
 	MonthlyLimitUSD           *float64 // 月限额 (USD)
@@ -359,11 +378,23 @@ type UpdateGroupInput struct {
 	VideoModelPrices map[string]map[string]float64
 	// Codex alpha/search 网页搜索单次价格（USD/次）；nil 表示不修改，负数表示清除回默认价 0.01
 	WebSearchPricePerCall *float64
-	// 搜索工具单价；nil 不修改，负数清除
-	SearchPricePer1k *float64
+	// 工具端点独立倍率；nil 表示不修改
+	ToolRateIndependent *bool
+	ToolRateMultiplier  *float64
+	// 搜索/抓取/OCR 工具单价；nil 且 Set=false 不修改，显式 null 或负数清除
+	SearchPricePer1k      *float64
+	SearchPricePer1kSet   bool
+	FetchPricePer1k       *float64
+	FetchPricePer1kSet    bool
+	OCRPricePer1kPages    *float64
+	OCRPricePer1kPagesSet bool
 	// 搜索专用凭据；nil 不修改，空字符串清除
 	SearchProviderBaseURL *string
 	SearchProviderAPIKey  *string
+	// DeepSeek groups also accept an explicit null as "reset"; a negative value
+	// resets on every platform (the existing convention of the admin form).
+	AudioTTSPricePerMillionCharsSet bool
+	AudioSTTPricePerHourSet         bool
 	// Grok Voice 显式定价；nil 表示不修改，负数表示清除
 	AudioRealtimePricePerMin     *float64
 	AudioTTSPricePerMillionChars *float64
@@ -382,9 +413,12 @@ type UpdateGroupInput struct {
 	AllowMessagesDispatch          *bool
 	CrossProtocolConversionEnabled *bool
 	ReturnRequestedModel           *bool
+	SaveResponseMsgID              *bool
 	AllowLive                      *bool
 	ForceOpenAIFast                *bool
 	FreeOpenAIFast                 *bool
+	OpenAIFastMultiplier           *float64 // 省略=不改；0=清除回官方档位价；(0,100]=设置
+	OpenAIUltrafastMultiplier      *float64
 	DefaultMappedModel             *string
 	RequireOAuthOnly               *bool
 	RequirePrivacySet              *bool
@@ -411,6 +445,7 @@ type UpdateGroupInput struct {
 }
 
 type CreateAccountInput struct {
+	ProxyMode          string // 受限写入在验权后选择代理。
 	Name               string
 	Notes              *string
 	Platform           string
@@ -443,6 +478,7 @@ type ShadowOptions struct {
 }
 
 type UpdateAccountInput struct {
+	ProxyMode             string // 受限写入在验权后选择代理。
 	Name                  string
 	Notes                 *string
 	Type                  string // Account type: oauth, setup-token, apikey
@@ -728,6 +764,16 @@ type adminServiceImpl struct {
 	compositeResolver    *CompositeRouteResolver
 	// 分组平台变更后用来失效渠道缓存；可为 nil（缓存会在 TTL 到期后自然重建）
 	channelCacheInvalidator ChannelCacheInvalidator
+	// 分组改价后异步通知订阅该分组的用户；可为 nil
+	groupPriceChangeNotifier GroupPriceChangeNotifier
+}
+
+// SetGroupPriceChangeNotifier wires optional group price-change watch notifications.
+func (s *adminServiceImpl) SetGroupPriceChangeNotifier(n GroupPriceChangeNotifier) {
+	if s == nil {
+		return
+	}
+	s.groupPriceChangeNotifier = n
 }
 
 // ChannelCacheInvalidator 失效渠道缓存。

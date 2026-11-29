@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -67,6 +68,22 @@ const usageLogsGroupRollupCoveringIndexRepairMigration = "237_repair_usage_logs_
 const usageLogsGroupRollupCoveringIndex = "idx_usage_logs_rollup_created_group_cost"
 const usageLogsUpstreamRequestIDIndexMigration = "233_add_usage_log_upstream_request_id_index_notx.sql"
 const usageLogsUpstreamRequestIDIndex = "idx_usage_logs_upstream_request_id"
+const usageLogsDashboardCoveringIndexesMigration = "317_usage_logs_dashboard_covering_indexes_notx.sql"
+const usageLogsUserCreatedDimsIndex = "idx_usage_logs_user_created_dims"
+const usageLogsAPIKeyCreatedStatsIndex = "idx_usage_logs_api_key_created_stats"
+const opsErrorLogs5xxTimeSourceIndexMigration = "338_ops_error_logs_5xx_time_index_notx.sql"
+const opsErrorLogs5xxTimeSourceIndex = "idx_ops_error_logs_5xx_time_source"
+const usageLogsResponseIDsIndexesMigration = "348_usage_log_response_ids_indexes_notx.sql"
+const usageLogsResponseRequestIDIndex = "idx_usage_logs_response_request_id"
+const usageLogsClientRequestIDIndex = "idx_usage_logs_client_request_id"
+const usageLogsResponseMsgIDIndex = "idx_usage_logs_response_msg_id"
+const usageLogsResponseRequestIDTrgmIndex = "idx_usage_logs_response_request_id_trgm"
+const usageLogsClientRequestIDTrgmIndex = "idx_usage_logs_client_request_id_trgm"
+const usageLogsResponseMsgIDTrgmIndex = "idx_usage_logs_response_msg_id_trgm"
+const billingSettlementsUserUnsettledIndexMigration = "354_billing_settlements_user_unsettled_index_notx.sql"
+const billingSettlementsUserUnsettledIndex = "idx_billing_balance_settlements_user_unsettled"
+const cmv2HistRollupGlobalBucketIndexMigration = "355_cmv2_hist_rollup_global_bucket_index_notx.sql"
+const cmv2HistRollupGlobalBucketIndex = "idx_cmv2_hist_rollup_global_bucket"
 
 type migrationChecksumCompatibilityRule struct {
 	fileChecksum       string
@@ -104,6 +121,66 @@ var migrationChecksumCompatibilityRules = map[string]migrationChecksumCompatibil
 	"242_ops_error_logs_client_errors_time_index_notx.sql": newMigrationChecksumCompatibilityRule("50bb0d4e2c67de882e6b2817110025e5bccd9c9699f00166265e584b11b82b8e", "71055c38b036d9a6e7de26fd6eb463969ead3d8cf3e159be17258e6b9cf5dad0"),
 }
 
+// These files shipped under their previous names before e73536827 renumbered
+// them without changing their SQL. Only that exact content may reuse history.
+type renamedMigration struct {
+	previousName string
+	fileChecksum string
+	checksum     string
+}
+
+var renamedMigrations = map[string]renamedMigration{
+	"324_user_debt.sql": {
+		previousName: "323_user_debt.sql",
+		checksum:     "bb2d856401ce96be65bd7e98051e5d5d50e7b09cca2058b2d236a32afb311235",
+		fileChecksum: "0170c304bb4b2a3845a183c0e6339da8dc30d2899b13d6fd1cf7de3e088199d2",
+	},
+	"325_crypto_signer_audit_actor.sql": {
+		previousName: "323_crypto_signer_audit_actor.sql",
+		checksum:     "2676ba9f5647644f4888dbf7d34c9124cd9a972077544014898995268b3db326",
+		fileChecksum: "74d96335e1360f846ecd758b51223e770fe74dd3b65aeae308fce1022a5537ad",
+	},
+	// 337 已随 #564 发版并在现网执行过。随后发现它不处理「本来就叫
+	// gateway_5xx」的标准名存量规则（网关告警会静默），修法、种子改名与
+	// 会话级超时统一放进 339_ops_error_5xx_rule_reconcile.sql，337 本身只改名
+	// 不改内容：内容未变，已执行过 337 的库按历史名字核对 checksum 后直接跳过。
+	// 之后 339（新文件名）自动补跑，两边都执行也不会重复处置同一批规则。
+	"337_ops_error_5xx_split_v2.sql": {
+		previousName: "337_ops_error_5xx_split.sql",
+		checksum:     "41921cc53bf2184206a6aaedf20e2d8a7ae64b3eafcef75d1ff1a609d1bfa090",
+		fileChecksum: "1391ceeae4f3a7a26754b1ae6d7ea037e65fba7484e83c89c57c8b793727a7cb",
+	},
+}
+
+func (r renamedMigration) checkHistory(name, recordedChecksum string) error {
+	if recordedChecksum != r.checksum {
+		return fmt.Errorf("migration %s checksum mismatch for previous name %s (db=%s expected=%s)",
+			name, r.previousName, recordedChecksum, r.checksum)
+	}
+	return nil
+}
+
+// readMigrationSQL preserves the journal's TrimSpace checksum convention.
+// A known rename must still match its original SQL, even if the new file
+// was accidentally left empty or the database has no record yet.
+func readMigrationSQL(fsys fs.FS, name string) (content, checksum string, err error) {
+	data, err := fs.ReadFile(fsys, name)
+	if err != nil {
+		return "", "", fmt.Errorf("read migration %s: %w", name, err)
+	}
+	content = strings.TrimSpace(string(data))
+	sum := sha256.Sum256([]byte(content))
+	checksum = hex.EncodeToString(sum[:])
+	if rename, known := renamedMigrations[name]; known {
+		fileSum := sha256.Sum256(data)
+		fileChecksum := hex.EncodeToString(fileSum[:])
+		if fileChecksum != rename.fileChecksum {
+			return "", "", fmt.Errorf("migration %s checksum mismatch for renamed file (file=%s expected=%s)", name, fileChecksum, rename.fileChecksum)
+		}
+	}
+	return content, checksum, nil
+}
+
 // ApplyMigrations 将嵌入的 SQL 迁移文件应用到指定的数据库。
 //
 // 该函数可以在每次应用启动时安全调用：
@@ -126,7 +203,8 @@ func ApplyMigrations(ctx context.Context, db *sql.DB) error {
 
 // CheckMigrations performs a read-only comparison between the embedded
 // migration set and schema_migrations. Extra historical rows are allowed, but
-// every embedded non-empty migration must be present with a compatible checksum.
+// every embedded non-empty migration must have a compatible record under its
+// current name or a verified previous name.
 func CheckMigrations(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return errors.New("nil sql db")
@@ -165,19 +243,23 @@ func checkMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 
 	var pending []string
 	for _, name := range files {
-		contentBytes, err := fs.ReadFile(fsys, name)
+		content, fileChecksum, err := readMigrationSQL(fsys, name)
 		if err != nil {
-			return fmt.Errorf("read migration %s: %w", name, err)
+			return err
 		}
-		content := strings.TrimSpace(string(contentBytes))
 		if content == "" {
 			continue
 		}
-
-		sum := sha256.Sum256([]byte(content))
-		fileChecksum := hex.EncodeToString(sum[:])
 		dbChecksum, ok := applied[name]
 		if !ok {
+			if rename, known := renamedMigrations[name]; known {
+				if previous, found := applied[rename.previousName]; found {
+					if err := rename.checkHistory(name, previous); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			pending = append(pending, name)
 			continue
 		}
@@ -254,21 +336,13 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 	sort.Strings(files) // 确保按文件名顺序执行迁移
 
 	for _, name := range files {
-		// 读取迁移文件内容
-		contentBytes, err := fs.ReadFile(fsys, name)
+		content, checksum, err := readMigrationSQL(fsys, name)
 		if err != nil {
-			return fmt.Errorf("read migration %s: %w", name, err)
+			return err
 		}
-
-		content := strings.TrimSpace(string(contentBytes))
 		if content == "" {
 			continue // 跳过空文件
 		}
-
-		// 计算文件内容的 SHA256 校验和，用于检测文件是否被修改。
-		// 这是一种防篡改机制：如果有人修改了已应用的迁移文件，系统会拒绝启动。
-		sum := sha256.Sum256([]byte(content))
-		checksum := hex.EncodeToString(sum[:])
 
 		// 检查该迁移是否已经应用
 		var existing string
@@ -297,6 +371,18 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 		if !errors.Is(rowErr, sql.ErrNoRows) {
 			return fmt.Errorf("check migration %s: %w", name, rowErr)
 		}
+		if rename, known := renamedMigrations[name]; known {
+			err := lockConn.QueryRowContext(ctx, "SELECT checksum FROM schema_migrations WHERE filename = $1", rename.previousName).Scan(&existing)
+			switch {
+			case err == nil:
+				if err := rename.checkHistory(name, existing); err != nil {
+					return err
+				}
+				continue // Keep the verified history as-is and do not execute the SQL again.
+			case !errors.Is(err, sql.ErrNoRows):
+				return fmt.Errorf("check previous migration %s for %s: %w", rename.previousName, name, err)
+			}
+		}
 
 		nonTx, err := validateMigrationExecutionMode(name, content)
 		if err != nil {
@@ -304,24 +390,8 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 		}
 
 		if nonTx {
-			if err := prepareNonTransactionalMigration(ctx, lockConn, name); err != nil {
-				return fmt.Errorf("prepare migration %s: %w", name, err)
-			}
-
-			// *_notx.sql：用于 CREATE/DROP INDEX CONCURRENTLY 场景，必须非事务执行。
-			// 逐条语句执行，避免将多条 CONCURRENTLY 语句放入同一个隐式事务块。
-			statements := splitSQLStatements(content)
-			for i, stmt := range statements {
-				trimmed := strings.TrimSpace(stmt)
-				if trimmed == "" {
-					continue
-				}
-				if stripSQLLineComment(trimmed) == "" {
-					continue
-				}
-				if _, err := lockConn.ExecContext(ctx, trimmed); err != nil {
-					return fmt.Errorf("apply migration %s (non-tx statement %d): %w", name, i+1, err)
-				}
+			if err := applyNonTransactionalMigration(ctx, lockConn, name, content); err != nil {
+				return err
 			}
 			if _, err := lockConn.ExecContext(ctx, "INSERT INTO schema_migrations (filename, checksum) VALUES ($1, $2)", name, checksum); err != nil {
 				return fmt.Errorf("record migration %s (non-tx): %w", name, err)
@@ -357,6 +427,48 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 	return nil
 }
 
+func applyNonTransactionalMigration(ctx context.Context, lockConn *sql.Conn, name, content string) (err error) {
+	// Large concurrent builds (including invalid-index cleanup) must not inherit
+	// the application's short query/lock timeouts. Keep this on the lock session.
+	defer func() {
+		resetCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var resetErr error
+		for _, setting := range []string{"statement_timeout", "lock_timeout"} {
+			if _, reset := lockConn.ExecContext(resetCtx, "RESET "+setting); reset != nil {
+				resetErr = errors.Join(resetErr, fmt.Errorf("reset %s after migration %s: %w", setting, name, reset))
+			}
+		}
+		if resetErr != nil {
+			err = errors.Join(err, resetErr)
+			// A session whose settings could not be restored must not reenter the
+			// application pool. ErrBadConn closes it, also releasing its advisory lock.
+			_ = lockConn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+	for _, setting := range []string{"statement_timeout", "lock_timeout"} {
+		if _, err := lockConn.ExecContext(ctx, "SET "+setting+" = 0"); err != nil {
+			return fmt.Errorf("set %s for migration %s: %w", setting, name, err)
+		}
+	}
+	if err := prepareNonTransactionalMigration(ctx, lockConn, name); err != nil {
+		return fmt.Errorf("prepare migration %s: %w", name, err)
+	}
+
+	// Execute separately: multiple CONCURRENTLY statements in one Exec would
+	// share an implicit transaction and PostgreSQL would reject them.
+	for i, stmt := range splitSQLStatements(content) {
+		trimmed := strings.TrimSpace(stmt)
+		if stripSQLLineComment(trimmed) == "" {
+			continue
+		}
+		if _, err := lockConn.ExecContext(ctx, trimmed); err != nil {
+			return fmt.Errorf("apply migration %s (non-tx statement %d): %w", name, i+1, err)
+		}
+	}
+	return nil
+}
+
 type migrationConnection interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
@@ -385,6 +497,35 @@ func prepareNonTransactionalMigration(ctx context.Context, db migrationConnectio
 		return dropInvalidIndexIfPresent(ctx, db, usageLogsGroupRollupCoveringIndex)
 	case usageLogsUpstreamRequestIDIndexMigration:
 		return dropInvalidIndexIfPresent(ctx, db, usageLogsUpstreamRequestIDIndex)
+	case usageLogsDashboardCoveringIndexesMigration:
+		for _, indexName := range []string{usageLogsUserCreatedDimsIndex, usageLogsAPIKeyCreatedStatsIndex} {
+			if err := dropInvalidIndexIfPresent(ctx, db, indexName); err != nil {
+				return err
+			}
+		}
+		return nil
+	case opsErrorLogs5xxTimeSourceIndexMigration:
+		// CONCURRENTLY 建索引中断会留下 invalid index，重跑前先清掉，
+		// 否则 IF NOT EXISTS 会跳过、索引永远不可用。
+		return dropInvalidIndexIfPresent(ctx, db, opsErrorLogs5xxTimeSourceIndex)
+	case usageLogsResponseIDsIndexesMigration:
+		for _, indexName := range []string{
+			usageLogsResponseRequestIDIndex,
+			usageLogsClientRequestIDIndex,
+			usageLogsResponseMsgIDIndex,
+			usageLogsResponseRequestIDTrgmIndex,
+			usageLogsClientRequestIDTrgmIndex,
+			usageLogsResponseMsgIDTrgmIndex,
+		} {
+			if err := dropInvalidIndexIfPresent(ctx, db, indexName); err != nil {
+				return err
+			}
+		}
+		return nil
+	case billingSettlementsUserUnsettledIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, billingSettlementsUserUnsettledIndex)
+	case cmv2HistRollupGlobalBucketIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, cmv2HistRollupGlobalBucketIndex)
 	default:
 		return nil
 	}

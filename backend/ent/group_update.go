@@ -237,6 +237,20 @@ func (_u *GroupUpdate) SetNillableSubscriptionType(v *string) *GroupUpdate {
 	return _u
 }
 
+// SetDailyResetMode sets the "daily_reset_mode" field.
+func (_u *GroupUpdate) SetDailyResetMode(v string) *GroupUpdate {
+	_u.mutation.SetDailyResetMode(v)
+	return _u
+}
+
+// SetNillableDailyResetMode sets the "daily_reset_mode" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableDailyResetMode(v *string) *GroupUpdate {
+	if v != nil {
+		_u.SetDailyResetMode(*v)
+	}
+	return _u
+}
+
 // SetDailyLimitUsd sets the "daily_limit_usd" field.
 func (_u *GroupUpdate) SetDailyLimitUsd(v float64) *GroupUpdate {
 	_u.mutation.ResetDailyLimitUsd()
@@ -680,6 +694,41 @@ func (_u *GroupUpdate) ClearWebSearchPricePerCall() *GroupUpdate {
 	return _u
 }
 
+// SetToolRateIndependent sets the "tool_rate_independent" field.
+func (_u *GroupUpdate) SetToolRateIndependent(v bool) *GroupUpdate {
+	_u.mutation.SetToolRateIndependent(v)
+	return _u
+}
+
+// SetNillableToolRateIndependent sets the "tool_rate_independent" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableToolRateIndependent(v *bool) *GroupUpdate {
+	if v != nil {
+		_u.SetToolRateIndependent(*v)
+	}
+	return _u
+}
+
+// SetToolRateMultiplier sets the "tool_rate_multiplier" field.
+func (_u *GroupUpdate) SetToolRateMultiplier(v float64) *GroupUpdate {
+	_u.mutation.ResetToolRateMultiplier()
+	_u.mutation.SetToolRateMultiplier(v)
+	return _u
+}
+
+// SetNillableToolRateMultiplier sets the "tool_rate_multiplier" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableToolRateMultiplier(v *float64) *GroupUpdate {
+	if v != nil {
+		_u.SetToolRateMultiplier(*v)
+	}
+	return _u
+}
+
+// AddToolRateMultiplier adds value to the "tool_rate_multiplier" field.
+func (_u *GroupUpdate) AddToolRateMultiplier(v float64) *GroupUpdate {
+	_u.mutation.AddToolRateMultiplier(v)
+	return _u
+}
+
 // SetSearchPricePer1k sets the "search_price_per_1k" field.
 func (_u *GroupUpdate) SetSearchPricePer1k(v float64) *GroupUpdate {
 	_u.mutation.ResetSearchPricePer1k()
@@ -704,6 +753,60 @@ func (_u *GroupUpdate) AddSearchPricePer1k(v float64) *GroupUpdate {
 // ClearSearchPricePer1k clears the value of the "search_price_per_1k" field.
 func (_u *GroupUpdate) ClearSearchPricePer1k() *GroupUpdate {
 	_u.mutation.ClearSearchPricePer1k()
+	return _u
+}
+
+// SetFetchPricePer1k sets the "fetch_price_per_1k" field.
+func (_u *GroupUpdate) SetFetchPricePer1k(v float64) *GroupUpdate {
+	_u.mutation.ResetFetchPricePer1k()
+	_u.mutation.SetFetchPricePer1k(v)
+	return _u
+}
+
+// SetNillableFetchPricePer1k sets the "fetch_price_per_1k" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableFetchPricePer1k(v *float64) *GroupUpdate {
+	if v != nil {
+		_u.SetFetchPricePer1k(*v)
+	}
+	return _u
+}
+
+// AddFetchPricePer1k adds value to the "fetch_price_per_1k" field.
+func (_u *GroupUpdate) AddFetchPricePer1k(v float64) *GroupUpdate {
+	_u.mutation.AddFetchPricePer1k(v)
+	return _u
+}
+
+// ClearFetchPricePer1k clears the value of the "fetch_price_per_1k" field.
+func (_u *GroupUpdate) ClearFetchPricePer1k() *GroupUpdate {
+	_u.mutation.ClearFetchPricePer1k()
+	return _u
+}
+
+// SetOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdate) SetOcrPricePer1kPages(v float64) *GroupUpdate {
+	_u.mutation.ResetOcrPricePer1kPages()
+	_u.mutation.SetOcrPricePer1kPages(v)
+	return _u
+}
+
+// SetNillableOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableOcrPricePer1kPages(v *float64) *GroupUpdate {
+	if v != nil {
+		_u.SetOcrPricePer1kPages(*v)
+	}
+	return _u
+}
+
+// AddOcrPricePer1kPages adds value to the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdate) AddOcrPricePer1kPages(v float64) *GroupUpdate {
+	_u.mutation.AddOcrPricePer1kPages(v)
+	return _u
+}
+
+// ClearOcrPricePer1kPages clears the value of the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdate) ClearOcrPricePer1kPages() *GroupUpdate {
+	_u.mutation.ClearOcrPricePer1kPages()
 	return _u
 }
 
@@ -1070,6 +1173,20 @@ func (_u *GroupUpdate) SetNillableReturnRequestedModel(v *bool) *GroupUpdate {
 	return _u
 }
 
+// SetSaveResponseMsgID sets the "save_response_msg_id" field.
+func (_u *GroupUpdate) SetSaveResponseMsgID(v bool) *GroupUpdate {
+	_u.mutation.SetSaveResponseMsgID(v)
+	return _u
+}
+
+// SetNillableSaveResponseMsgID sets the "save_response_msg_id" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableSaveResponseMsgID(v *bool) *GroupUpdate {
+	if v != nil {
+		_u.SetSaveResponseMsgID(*v)
+	}
+	return _u
+}
+
 // SetAllowLive sets the "allow_live" field.
 func (_u *GroupUpdate) SetAllowLive(v bool) *GroupUpdate {
 	_u.mutation.SetAllowLive(v)
@@ -1109,6 +1226,60 @@ func (_u *GroupUpdate) SetNillableFreeOpenaiFast(v *bool) *GroupUpdate {
 	if v != nil {
 		_u.SetFreeOpenaiFast(*v)
 	}
+	return _u
+}
+
+// SetOpenaiFastMultiplier sets the "openai_fast_multiplier" field.
+func (_u *GroupUpdate) SetOpenaiFastMultiplier(v float64) *GroupUpdate {
+	_u.mutation.ResetOpenaiFastMultiplier()
+	_u.mutation.SetOpenaiFastMultiplier(v)
+	return _u
+}
+
+// SetNillableOpenaiFastMultiplier sets the "openai_fast_multiplier" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableOpenaiFastMultiplier(v *float64) *GroupUpdate {
+	if v != nil {
+		_u.SetOpenaiFastMultiplier(*v)
+	}
+	return _u
+}
+
+// AddOpenaiFastMultiplier adds value to the "openai_fast_multiplier" field.
+func (_u *GroupUpdate) AddOpenaiFastMultiplier(v float64) *GroupUpdate {
+	_u.mutation.AddOpenaiFastMultiplier(v)
+	return _u
+}
+
+// ClearOpenaiFastMultiplier clears the value of the "openai_fast_multiplier" field.
+func (_u *GroupUpdate) ClearOpenaiFastMultiplier() *GroupUpdate {
+	_u.mutation.ClearOpenaiFastMultiplier()
+	return _u
+}
+
+// SetOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field.
+func (_u *GroupUpdate) SetOpenaiUltrafastMultiplier(v float64) *GroupUpdate {
+	_u.mutation.ResetOpenaiUltrafastMultiplier()
+	_u.mutation.SetOpenaiUltrafastMultiplier(v)
+	return _u
+}
+
+// SetNillableOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableOpenaiUltrafastMultiplier(v *float64) *GroupUpdate {
+	if v != nil {
+		_u.SetOpenaiUltrafastMultiplier(*v)
+	}
+	return _u
+}
+
+// AddOpenaiUltrafastMultiplier adds value to the "openai_ultrafast_multiplier" field.
+func (_u *GroupUpdate) AddOpenaiUltrafastMultiplier(v float64) *GroupUpdate {
+	_u.mutation.AddOpenaiUltrafastMultiplier(v)
+	return _u
+}
+
+// ClearOpenaiUltrafastMultiplier clears the value of the "openai_ultrafast_multiplier" field.
+func (_u *GroupUpdate) ClearOpenaiUltrafastMultiplier() *GroupUpdate {
+	_u.mutation.ClearOpenaiUltrafastMultiplier()
 	return _u
 }
 
@@ -1310,6 +1481,47 @@ func (_u *GroupUpdate) SetNillableProfitSafetyBuffer(v *float64) *GroupUpdate {
 // AddProfitSafetyBuffer adds value to the "profit_safety_buffer" field.
 func (_u *GroupUpdate) AddProfitSafetyBuffer(v float64) *GroupUpdate {
 	_u.mutation.AddProfitSafetyBuffer(v)
+	return _u
+}
+
+// SetSubsiteDistributable sets the "subsite_distributable" field.
+func (_u *GroupUpdate) SetSubsiteDistributable(v bool) *GroupUpdate {
+	_u.mutation.SetSubsiteDistributable(v)
+	return _u
+}
+
+// SetNillableSubsiteDistributable sets the "subsite_distributable" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableSubsiteDistributable(v *bool) *GroupUpdate {
+	if v != nil {
+		_u.SetSubsiteDistributable(*v)
+	}
+	return _u
+}
+
+// SetSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field.
+func (_u *GroupUpdate) SetSubsiteMinRateMultiplier(v float64) *GroupUpdate {
+	_u.mutation.ResetSubsiteMinRateMultiplier()
+	_u.mutation.SetSubsiteMinRateMultiplier(v)
+	return _u
+}
+
+// SetNillableSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableSubsiteMinRateMultiplier(v *float64) *GroupUpdate {
+	if v != nil {
+		_u.SetSubsiteMinRateMultiplier(*v)
+	}
+	return _u
+}
+
+// AddSubsiteMinRateMultiplier adds value to the "subsite_min_rate_multiplier" field.
+func (_u *GroupUpdate) AddSubsiteMinRateMultiplier(v float64) *GroupUpdate {
+	_u.mutation.AddSubsiteMinRateMultiplier(v)
+	return _u
+}
+
+// ClearSubsiteMinRateMultiplier clears the value of the "subsite_min_rate_multiplier" field.
+func (_u *GroupUpdate) ClearSubsiteMinRateMultiplier() *GroupUpdate {
+	_u.mutation.ClearSubsiteMinRateMultiplier()
 	return _u
 }
 
@@ -1608,9 +1820,24 @@ func (_u *GroupUpdate) check() error {
 			return &ValidationError{Name: "subscription_type", err: fmt.Errorf(`ent: validator failed for field "Group.subscription_type": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.DailyResetMode(); ok {
+		if err := group.DailyResetModeValidator(v); err != nil {
+			return &ValidationError{Name: "daily_reset_mode", err: fmt.Errorf(`ent: validator failed for field "Group.daily_reset_mode": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.SearchPricePer1k(); ok {
 		if err := group.SearchPricePer1kValidator(v); err != nil {
 			return &ValidationError{Name: "search_price_per_1k", err: fmt.Errorf(`ent: validator failed for field "Group.search_price_per_1k": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.FetchPricePer1k(); ok {
+		if err := group.FetchPricePer1kValidator(v); err != nil {
+			return &ValidationError{Name: "fetch_price_per_1k", err: fmt.Errorf(`ent: validator failed for field "Group.fetch_price_per_1k": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.OcrPricePer1kPages(); ok {
+		if err := group.OcrPricePer1kPagesValidator(v); err != nil {
+			return &ValidationError{Name: "ocr_price_per_1k_pages", err: fmt.Errorf(`ent: validator failed for field "Group.ocr_price_per_1k_pages": %w`, err)}
 		}
 	}
 	if v, ok := _u.mutation.GrokModerationRefusalPrice(); ok {
@@ -1716,6 +1943,9 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.SubscriptionType(); ok {
 		_spec.SetField(group.FieldSubscriptionType, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.DailyResetMode(); ok {
+		_spec.SetField(group.FieldDailyResetMode, field.TypeString, value)
 	}
 	if value, ok := _u.mutation.DailyLimitUsd(); ok {
 		_spec.SetField(group.FieldDailyLimitUsd, field.TypeFloat64, value)
@@ -1855,6 +2085,15 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.WebSearchPricePerCallCleared() {
 		_spec.ClearField(group.FieldWebSearchPricePerCall, field.TypeFloat64)
 	}
+	if value, ok := _u.mutation.ToolRateIndependent(); ok {
+		_spec.SetField(group.FieldToolRateIndependent, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.ToolRateMultiplier(); ok {
+		_spec.SetField(group.FieldToolRateMultiplier, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedToolRateMultiplier(); ok {
+		_spec.AddField(group.FieldToolRateMultiplier, field.TypeFloat64, value)
+	}
 	if value, ok := _u.mutation.SearchPricePer1k(); ok {
 		_spec.SetField(group.FieldSearchPricePer1k, field.TypeFloat64, value)
 	}
@@ -1863,6 +2102,24 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.SearchPricePer1kCleared() {
 		_spec.ClearField(group.FieldSearchPricePer1k, field.TypeFloat64)
+	}
+	if value, ok := _u.mutation.FetchPricePer1k(); ok {
+		_spec.SetField(group.FieldFetchPricePer1k, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedFetchPricePer1k(); ok {
+		_spec.AddField(group.FieldFetchPricePer1k, field.TypeFloat64, value)
+	}
+	if _u.mutation.FetchPricePer1kCleared() {
+		_spec.ClearField(group.FieldFetchPricePer1k, field.TypeFloat64)
+	}
+	if value, ok := _u.mutation.OcrPricePer1kPages(); ok {
+		_spec.SetField(group.FieldOcrPricePer1kPages, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedOcrPricePer1kPages(); ok {
+		_spec.AddField(group.FieldOcrPricePer1kPages, field.TypeFloat64, value)
+	}
+	if _u.mutation.OcrPricePer1kPagesCleared() {
+		_spec.ClearField(group.FieldOcrPricePer1kPages, field.TypeFloat64)
 	}
 	if value, ok := _u.mutation.SearchProviderBaseURL(); ok {
 		_spec.SetField(group.FieldSearchProviderBaseURL, field.TypeString, value)
@@ -1982,6 +2239,9 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if value, ok := _u.mutation.ReturnRequestedModel(); ok {
 		_spec.SetField(group.FieldReturnRequestedModel, field.TypeBool, value)
 	}
+	if value, ok := _u.mutation.SaveResponseMsgID(); ok {
+		_spec.SetField(group.FieldSaveResponseMsgID, field.TypeBool, value)
+	}
 	if value, ok := _u.mutation.AllowLive(); ok {
 		_spec.SetField(group.FieldAllowLive, field.TypeBool, value)
 	}
@@ -1990,6 +2250,24 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.FreeOpenaiFast(); ok {
 		_spec.SetField(group.FieldFreeOpenaiFast, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.OpenaiFastMultiplier(); ok {
+		_spec.SetField(group.FieldOpenaiFastMultiplier, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedOpenaiFastMultiplier(); ok {
+		_spec.AddField(group.FieldOpenaiFastMultiplier, field.TypeFloat64, value)
+	}
+	if _u.mutation.OpenaiFastMultiplierCleared() {
+		_spec.ClearField(group.FieldOpenaiFastMultiplier, field.TypeFloat64)
+	}
+	if value, ok := _u.mutation.OpenaiUltrafastMultiplier(); ok {
+		_spec.SetField(group.FieldOpenaiUltrafastMultiplier, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedOpenaiUltrafastMultiplier(); ok {
+		_spec.AddField(group.FieldOpenaiUltrafastMultiplier, field.TypeFloat64, value)
+	}
+	if _u.mutation.OpenaiUltrafastMultiplierCleared() {
+		_spec.ClearField(group.FieldOpenaiUltrafastMultiplier, field.TypeFloat64)
 	}
 	if value, ok := _u.mutation.RequireOauthOnly(); ok {
 		_spec.SetField(group.FieldRequireOauthOnly, field.TypeBool, value)
@@ -2043,6 +2321,18 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.AddedProfitSafetyBuffer(); ok {
 		_spec.AddField(group.FieldProfitSafetyBuffer, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.SubsiteDistributable(); ok {
+		_spec.SetField(group.FieldSubsiteDistributable, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.SubsiteMinRateMultiplier(); ok {
+		_spec.SetField(group.FieldSubsiteMinRateMultiplier, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedSubsiteMinRateMultiplier(); ok {
+		_spec.AddField(group.FieldSubsiteMinRateMultiplier, field.TypeFloat64, value)
+	}
+	if _u.mutation.SubsiteMinRateMultiplierCleared() {
+		_spec.ClearField(group.FieldSubsiteMinRateMultiplier, field.TypeFloat64)
 	}
 	if _u.mutation.APIKeysCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -2558,6 +2848,20 @@ func (_u *GroupUpdateOne) SetNillableSubscriptionType(v *string) *GroupUpdateOne
 	return _u
 }
 
+// SetDailyResetMode sets the "daily_reset_mode" field.
+func (_u *GroupUpdateOne) SetDailyResetMode(v string) *GroupUpdateOne {
+	_u.mutation.SetDailyResetMode(v)
+	return _u
+}
+
+// SetNillableDailyResetMode sets the "daily_reset_mode" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableDailyResetMode(v *string) *GroupUpdateOne {
+	if v != nil {
+		_u.SetDailyResetMode(*v)
+	}
+	return _u
+}
+
 // SetDailyLimitUsd sets the "daily_limit_usd" field.
 func (_u *GroupUpdateOne) SetDailyLimitUsd(v float64) *GroupUpdateOne {
 	_u.mutation.ResetDailyLimitUsd()
@@ -3001,6 +3305,41 @@ func (_u *GroupUpdateOne) ClearWebSearchPricePerCall() *GroupUpdateOne {
 	return _u
 }
 
+// SetToolRateIndependent sets the "tool_rate_independent" field.
+func (_u *GroupUpdateOne) SetToolRateIndependent(v bool) *GroupUpdateOne {
+	_u.mutation.SetToolRateIndependent(v)
+	return _u
+}
+
+// SetNillableToolRateIndependent sets the "tool_rate_independent" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableToolRateIndependent(v *bool) *GroupUpdateOne {
+	if v != nil {
+		_u.SetToolRateIndependent(*v)
+	}
+	return _u
+}
+
+// SetToolRateMultiplier sets the "tool_rate_multiplier" field.
+func (_u *GroupUpdateOne) SetToolRateMultiplier(v float64) *GroupUpdateOne {
+	_u.mutation.ResetToolRateMultiplier()
+	_u.mutation.SetToolRateMultiplier(v)
+	return _u
+}
+
+// SetNillableToolRateMultiplier sets the "tool_rate_multiplier" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableToolRateMultiplier(v *float64) *GroupUpdateOne {
+	if v != nil {
+		_u.SetToolRateMultiplier(*v)
+	}
+	return _u
+}
+
+// AddToolRateMultiplier adds value to the "tool_rate_multiplier" field.
+func (_u *GroupUpdateOne) AddToolRateMultiplier(v float64) *GroupUpdateOne {
+	_u.mutation.AddToolRateMultiplier(v)
+	return _u
+}
+
 // SetSearchPricePer1k sets the "search_price_per_1k" field.
 func (_u *GroupUpdateOne) SetSearchPricePer1k(v float64) *GroupUpdateOne {
 	_u.mutation.ResetSearchPricePer1k()
@@ -3025,6 +3364,60 @@ func (_u *GroupUpdateOne) AddSearchPricePer1k(v float64) *GroupUpdateOne {
 // ClearSearchPricePer1k clears the value of the "search_price_per_1k" field.
 func (_u *GroupUpdateOne) ClearSearchPricePer1k() *GroupUpdateOne {
 	_u.mutation.ClearSearchPricePer1k()
+	return _u
+}
+
+// SetFetchPricePer1k sets the "fetch_price_per_1k" field.
+func (_u *GroupUpdateOne) SetFetchPricePer1k(v float64) *GroupUpdateOne {
+	_u.mutation.ResetFetchPricePer1k()
+	_u.mutation.SetFetchPricePer1k(v)
+	return _u
+}
+
+// SetNillableFetchPricePer1k sets the "fetch_price_per_1k" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableFetchPricePer1k(v *float64) *GroupUpdateOne {
+	if v != nil {
+		_u.SetFetchPricePer1k(*v)
+	}
+	return _u
+}
+
+// AddFetchPricePer1k adds value to the "fetch_price_per_1k" field.
+func (_u *GroupUpdateOne) AddFetchPricePer1k(v float64) *GroupUpdateOne {
+	_u.mutation.AddFetchPricePer1k(v)
+	return _u
+}
+
+// ClearFetchPricePer1k clears the value of the "fetch_price_per_1k" field.
+func (_u *GroupUpdateOne) ClearFetchPricePer1k() *GroupUpdateOne {
+	_u.mutation.ClearFetchPricePer1k()
+	return _u
+}
+
+// SetOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdateOne) SetOcrPricePer1kPages(v float64) *GroupUpdateOne {
+	_u.mutation.ResetOcrPricePer1kPages()
+	_u.mutation.SetOcrPricePer1kPages(v)
+	return _u
+}
+
+// SetNillableOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableOcrPricePer1kPages(v *float64) *GroupUpdateOne {
+	if v != nil {
+		_u.SetOcrPricePer1kPages(*v)
+	}
+	return _u
+}
+
+// AddOcrPricePer1kPages adds value to the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdateOne) AddOcrPricePer1kPages(v float64) *GroupUpdateOne {
+	_u.mutation.AddOcrPricePer1kPages(v)
+	return _u
+}
+
+// ClearOcrPricePer1kPages clears the value of the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdateOne) ClearOcrPricePer1kPages() *GroupUpdateOne {
+	_u.mutation.ClearOcrPricePer1kPages()
 	return _u
 }
 
@@ -3391,6 +3784,20 @@ func (_u *GroupUpdateOne) SetNillableReturnRequestedModel(v *bool) *GroupUpdateO
 	return _u
 }
 
+// SetSaveResponseMsgID sets the "save_response_msg_id" field.
+func (_u *GroupUpdateOne) SetSaveResponseMsgID(v bool) *GroupUpdateOne {
+	_u.mutation.SetSaveResponseMsgID(v)
+	return _u
+}
+
+// SetNillableSaveResponseMsgID sets the "save_response_msg_id" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableSaveResponseMsgID(v *bool) *GroupUpdateOne {
+	if v != nil {
+		_u.SetSaveResponseMsgID(*v)
+	}
+	return _u
+}
+
 // SetAllowLive sets the "allow_live" field.
 func (_u *GroupUpdateOne) SetAllowLive(v bool) *GroupUpdateOne {
 	_u.mutation.SetAllowLive(v)
@@ -3430,6 +3837,60 @@ func (_u *GroupUpdateOne) SetNillableFreeOpenaiFast(v *bool) *GroupUpdateOne {
 	if v != nil {
 		_u.SetFreeOpenaiFast(*v)
 	}
+	return _u
+}
+
+// SetOpenaiFastMultiplier sets the "openai_fast_multiplier" field.
+func (_u *GroupUpdateOne) SetOpenaiFastMultiplier(v float64) *GroupUpdateOne {
+	_u.mutation.ResetOpenaiFastMultiplier()
+	_u.mutation.SetOpenaiFastMultiplier(v)
+	return _u
+}
+
+// SetNillableOpenaiFastMultiplier sets the "openai_fast_multiplier" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableOpenaiFastMultiplier(v *float64) *GroupUpdateOne {
+	if v != nil {
+		_u.SetOpenaiFastMultiplier(*v)
+	}
+	return _u
+}
+
+// AddOpenaiFastMultiplier adds value to the "openai_fast_multiplier" field.
+func (_u *GroupUpdateOne) AddOpenaiFastMultiplier(v float64) *GroupUpdateOne {
+	_u.mutation.AddOpenaiFastMultiplier(v)
+	return _u
+}
+
+// ClearOpenaiFastMultiplier clears the value of the "openai_fast_multiplier" field.
+func (_u *GroupUpdateOne) ClearOpenaiFastMultiplier() *GroupUpdateOne {
+	_u.mutation.ClearOpenaiFastMultiplier()
+	return _u
+}
+
+// SetOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field.
+func (_u *GroupUpdateOne) SetOpenaiUltrafastMultiplier(v float64) *GroupUpdateOne {
+	_u.mutation.ResetOpenaiUltrafastMultiplier()
+	_u.mutation.SetOpenaiUltrafastMultiplier(v)
+	return _u
+}
+
+// SetNillableOpenaiUltrafastMultiplier sets the "openai_ultrafast_multiplier" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableOpenaiUltrafastMultiplier(v *float64) *GroupUpdateOne {
+	if v != nil {
+		_u.SetOpenaiUltrafastMultiplier(*v)
+	}
+	return _u
+}
+
+// AddOpenaiUltrafastMultiplier adds value to the "openai_ultrafast_multiplier" field.
+func (_u *GroupUpdateOne) AddOpenaiUltrafastMultiplier(v float64) *GroupUpdateOne {
+	_u.mutation.AddOpenaiUltrafastMultiplier(v)
+	return _u
+}
+
+// ClearOpenaiUltrafastMultiplier clears the value of the "openai_ultrafast_multiplier" field.
+func (_u *GroupUpdateOne) ClearOpenaiUltrafastMultiplier() *GroupUpdateOne {
+	_u.mutation.ClearOpenaiUltrafastMultiplier()
 	return _u
 }
 
@@ -3631,6 +4092,47 @@ func (_u *GroupUpdateOne) SetNillableProfitSafetyBuffer(v *float64) *GroupUpdate
 // AddProfitSafetyBuffer adds value to the "profit_safety_buffer" field.
 func (_u *GroupUpdateOne) AddProfitSafetyBuffer(v float64) *GroupUpdateOne {
 	_u.mutation.AddProfitSafetyBuffer(v)
+	return _u
+}
+
+// SetSubsiteDistributable sets the "subsite_distributable" field.
+func (_u *GroupUpdateOne) SetSubsiteDistributable(v bool) *GroupUpdateOne {
+	_u.mutation.SetSubsiteDistributable(v)
+	return _u
+}
+
+// SetNillableSubsiteDistributable sets the "subsite_distributable" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableSubsiteDistributable(v *bool) *GroupUpdateOne {
+	if v != nil {
+		_u.SetSubsiteDistributable(*v)
+	}
+	return _u
+}
+
+// SetSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field.
+func (_u *GroupUpdateOne) SetSubsiteMinRateMultiplier(v float64) *GroupUpdateOne {
+	_u.mutation.ResetSubsiteMinRateMultiplier()
+	_u.mutation.SetSubsiteMinRateMultiplier(v)
+	return _u
+}
+
+// SetNillableSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableSubsiteMinRateMultiplier(v *float64) *GroupUpdateOne {
+	if v != nil {
+		_u.SetSubsiteMinRateMultiplier(*v)
+	}
+	return _u
+}
+
+// AddSubsiteMinRateMultiplier adds value to the "subsite_min_rate_multiplier" field.
+func (_u *GroupUpdateOne) AddSubsiteMinRateMultiplier(v float64) *GroupUpdateOne {
+	_u.mutation.AddSubsiteMinRateMultiplier(v)
+	return _u
+}
+
+// ClearSubsiteMinRateMultiplier clears the value of the "subsite_min_rate_multiplier" field.
+func (_u *GroupUpdateOne) ClearSubsiteMinRateMultiplier() *GroupUpdateOne {
+	_u.mutation.ClearSubsiteMinRateMultiplier()
 	return _u
 }
 
@@ -3942,9 +4444,24 @@ func (_u *GroupUpdateOne) check() error {
 			return &ValidationError{Name: "subscription_type", err: fmt.Errorf(`ent: validator failed for field "Group.subscription_type": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.DailyResetMode(); ok {
+		if err := group.DailyResetModeValidator(v); err != nil {
+			return &ValidationError{Name: "daily_reset_mode", err: fmt.Errorf(`ent: validator failed for field "Group.daily_reset_mode": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.SearchPricePer1k(); ok {
 		if err := group.SearchPricePer1kValidator(v); err != nil {
 			return &ValidationError{Name: "search_price_per_1k", err: fmt.Errorf(`ent: validator failed for field "Group.search_price_per_1k": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.FetchPricePer1k(); ok {
+		if err := group.FetchPricePer1kValidator(v); err != nil {
+			return &ValidationError{Name: "fetch_price_per_1k", err: fmt.Errorf(`ent: validator failed for field "Group.fetch_price_per_1k": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.OcrPricePer1kPages(); ok {
+		if err := group.OcrPricePer1kPagesValidator(v); err != nil {
+			return &ValidationError{Name: "ocr_price_per_1k_pages", err: fmt.Errorf(`ent: validator failed for field "Group.ocr_price_per_1k_pages": %w`, err)}
 		}
 	}
 	if v, ok := _u.mutation.GrokModerationRefusalPrice(); ok {
@@ -4067,6 +4584,9 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	}
 	if value, ok := _u.mutation.SubscriptionType(); ok {
 		_spec.SetField(group.FieldSubscriptionType, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.DailyResetMode(); ok {
+		_spec.SetField(group.FieldDailyResetMode, field.TypeString, value)
 	}
 	if value, ok := _u.mutation.DailyLimitUsd(); ok {
 		_spec.SetField(group.FieldDailyLimitUsd, field.TypeFloat64, value)
@@ -4206,6 +4726,15 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	if _u.mutation.WebSearchPricePerCallCleared() {
 		_spec.ClearField(group.FieldWebSearchPricePerCall, field.TypeFloat64)
 	}
+	if value, ok := _u.mutation.ToolRateIndependent(); ok {
+		_spec.SetField(group.FieldToolRateIndependent, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.ToolRateMultiplier(); ok {
+		_spec.SetField(group.FieldToolRateMultiplier, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedToolRateMultiplier(); ok {
+		_spec.AddField(group.FieldToolRateMultiplier, field.TypeFloat64, value)
+	}
 	if value, ok := _u.mutation.SearchPricePer1k(); ok {
 		_spec.SetField(group.FieldSearchPricePer1k, field.TypeFloat64, value)
 	}
@@ -4214,6 +4743,24 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	}
 	if _u.mutation.SearchPricePer1kCleared() {
 		_spec.ClearField(group.FieldSearchPricePer1k, field.TypeFloat64)
+	}
+	if value, ok := _u.mutation.FetchPricePer1k(); ok {
+		_spec.SetField(group.FieldFetchPricePer1k, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedFetchPricePer1k(); ok {
+		_spec.AddField(group.FieldFetchPricePer1k, field.TypeFloat64, value)
+	}
+	if _u.mutation.FetchPricePer1kCleared() {
+		_spec.ClearField(group.FieldFetchPricePer1k, field.TypeFloat64)
+	}
+	if value, ok := _u.mutation.OcrPricePer1kPages(); ok {
+		_spec.SetField(group.FieldOcrPricePer1kPages, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedOcrPricePer1kPages(); ok {
+		_spec.AddField(group.FieldOcrPricePer1kPages, field.TypeFloat64, value)
+	}
+	if _u.mutation.OcrPricePer1kPagesCleared() {
+		_spec.ClearField(group.FieldOcrPricePer1kPages, field.TypeFloat64)
 	}
 	if value, ok := _u.mutation.SearchProviderBaseURL(); ok {
 		_spec.SetField(group.FieldSearchProviderBaseURL, field.TypeString, value)
@@ -4333,6 +4880,9 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	if value, ok := _u.mutation.ReturnRequestedModel(); ok {
 		_spec.SetField(group.FieldReturnRequestedModel, field.TypeBool, value)
 	}
+	if value, ok := _u.mutation.SaveResponseMsgID(); ok {
+		_spec.SetField(group.FieldSaveResponseMsgID, field.TypeBool, value)
+	}
 	if value, ok := _u.mutation.AllowLive(); ok {
 		_spec.SetField(group.FieldAllowLive, field.TypeBool, value)
 	}
@@ -4341,6 +4891,24 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	}
 	if value, ok := _u.mutation.FreeOpenaiFast(); ok {
 		_spec.SetField(group.FieldFreeOpenaiFast, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.OpenaiFastMultiplier(); ok {
+		_spec.SetField(group.FieldOpenaiFastMultiplier, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedOpenaiFastMultiplier(); ok {
+		_spec.AddField(group.FieldOpenaiFastMultiplier, field.TypeFloat64, value)
+	}
+	if _u.mutation.OpenaiFastMultiplierCleared() {
+		_spec.ClearField(group.FieldOpenaiFastMultiplier, field.TypeFloat64)
+	}
+	if value, ok := _u.mutation.OpenaiUltrafastMultiplier(); ok {
+		_spec.SetField(group.FieldOpenaiUltrafastMultiplier, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedOpenaiUltrafastMultiplier(); ok {
+		_spec.AddField(group.FieldOpenaiUltrafastMultiplier, field.TypeFloat64, value)
+	}
+	if _u.mutation.OpenaiUltrafastMultiplierCleared() {
+		_spec.ClearField(group.FieldOpenaiUltrafastMultiplier, field.TypeFloat64)
 	}
 	if value, ok := _u.mutation.RequireOauthOnly(); ok {
 		_spec.SetField(group.FieldRequireOauthOnly, field.TypeBool, value)
@@ -4394,6 +4962,18 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	}
 	if value, ok := _u.mutation.AddedProfitSafetyBuffer(); ok {
 		_spec.AddField(group.FieldProfitSafetyBuffer, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.SubsiteDistributable(); ok {
+		_spec.SetField(group.FieldSubsiteDistributable, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.SubsiteMinRateMultiplier(); ok {
+		_spec.SetField(group.FieldSubsiteMinRateMultiplier, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedSubsiteMinRateMultiplier(); ok {
+		_spec.AddField(group.FieldSubsiteMinRateMultiplier, field.TypeFloat64, value)
+	}
+	if _u.mutation.SubsiteMinRateMultiplierCleared() {
+		_spec.ClearField(group.FieldSubsiteMinRateMultiplier, field.TypeFloat64)
 	}
 	if _u.mutation.APIKeysCleared() {
 		edge := &sqlgraph.EdgeSpec{

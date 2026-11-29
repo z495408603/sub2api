@@ -13,7 +13,7 @@
         the content used to slice the cache-detail popover that opens out of the 总 Token cell.
       -->
       <div class="usage-stats-strip rounded-lg shadow-xs ring ring-default dark:shadow-none">
-        <UsageStatsCards class="signal-usage-metrics" :stats="usageStats" :show-account-cost="false" :strike-standard-cost="true" />
+        <UsageStatsCards class="signal-usage-metrics" :stats="usageStats" :loading="statsLoading" :show-account-cost="false" :strike-standard-cost="true" />
       </div>
 
       <UCard class="shadow-xs dark:shadow-none" :ui="{ root: 'overflow-visible', body: 'p-3 sm:px-4 sm:py-3' }">
@@ -29,12 +29,22 @@
           </div>
           <div class="ml-auto flex items-center gap-2">
             <span class="text-sm font-medium text-muted">{{ t('admin.dashboard.granularity') }}</span>
-            <div class="w-28">
+            <div class="min-w-28 w-auto sm:w-32">
               <Select v-model="granularity" :options="granularityOptions" @change="loadChartData" />
             </div>
           </div>
         </div>
       </UCard>
+
+      <p
+        v-if="statsBusyNotice"
+        class="flex items-center gap-1.5 text-sm text-muted"
+        role="status"
+        data-testid="usage-stats-busy"
+      >
+        <UIcon name="i-lucide-clock" class="size-4 shrink-0" />
+        {{ t(statsBusyNotice === 'retrying' ? 'usage.statsBusy' : 'usage.statsBusyGaveUp') }}
+      </p>
 
       <div class="usage-charts grid grid-cols-1 gap-4 lg:grid-cols-2">
         <ModelDistributionChart
@@ -81,7 +91,7 @@
       <UCard class="shadow-xs dark:shadow-none" :ui="{ root: 'overflow-visible', body: 'p-4 sm:p-5' }">
         <div v-if="activeTab === 'errors'" class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2 xl:grid-cols-5">
           <UFormField :label="t('admin.usage.requestId')">
-            <UInput v-model="errorFilter.request_id" type="text" size="lg" class="w-full" :ui="{ base: 'py-[11px]' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyErrorFilters" @keyup.enter="applyErrorFilters" />
+            <UInput v-model="errorFilter.request_id" type="text" name="usage-error-request-id" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" size="lg" class="w-full" :ui="{ base: 'py-[11px]' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyErrorFilters" @keyup.enter="applyErrorFilters" />
           </UFormField>
           <UFormField :label="t('usage.errors.keyName')">
             <Select v-model="errorFilter.api_key_id" :options="errorKeyOptions" @change="applyErrorFilters" />
@@ -106,7 +116,7 @@
         </div>
         <div v-else class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           <UFormField :label="t('admin.usage.requestId')">
-            <UInput v-model="filters.request_id" type="text" size="lg" class="w-full" :ui="{ base: 'py-[11px]' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyFilters" @keyup.enter="applyFilters" />
+            <UInput v-model="filters.request_id" type="text" name="usage-request-id" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" size="lg" class="w-full" :ui="{ base: 'py-[11px]' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyRequestIdFilter" @keyup.enter="applyRequestIdFilter" />
           </UFormField>
           <UFormField :label="t('usage.apiKeyFilter')">
             <Select v-model="filters.api_key_id" :options="apiKeyOptions" @change="applyFilters" />
@@ -133,11 +143,11 @@
       </UCard>
 
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <div v-if="errorViewEnabled" class="usage-tabs" role="tablist">
-          <button type="button" role="tab" class="usage-tab" :aria-selected="activeTab === 'usage'" @click="activeTab = 'usage'">
+        <div v-if="errorViewEnabled" class="usage-tabs rounded-lg" role="tablist">
+          <button type="button" role="tab" class="usage-tab rounded-md" :aria-selected="activeTab === 'usage'" @click="activeTab = 'usage'">
             {{ t('usage.tabs.usage') }}
           </button>
-          <button type="button" role="tab" class="usage-tab" :aria-selected="activeTab === 'errors'" @click="switchToErrors">
+          <button type="button" role="tab" class="usage-tab rounded-md" :aria-selected="activeTab === 'errors'" @click="switchToErrors">
             {{ t('usage.tabs.errors') }}
           </button>
         </div>
@@ -146,7 +156,8 @@
             color="neutral"
             variant="outline"
             icon="i-lucide-refresh-cw"
-            :ui="{ leadingIcon: (activeTab === 'errors' ? errorLoading : loading) ? 'animate-spin' : '' }"
+            class="min-h-11 min-w-11 sm:min-h-0 sm:min-w-0"
+            :ui="{ leadingIcon: (activeTab === 'errors' ? errorLoading : loading) ? 'animate-spin motion-reduce:animate-none' : '' }"
             :disabled="activeTab === 'errors' ? errorLoading : loading"
             :title="t('common.refresh')"
             :aria-label="t('common.refresh')"
@@ -156,6 +167,7 @@
             color="neutral"
             variant="outline"
             icon="i-lucide-filter-x"
+            class="min-h-11 min-w-11 sm:min-h-0 sm:min-w-0"
             :title="t('common.reset')"
             :aria-label="t('common.reset')"
             @click="resetFilters"
@@ -165,30 +177,39 @@
               color="neutral"
               variant="outline"
               icon="i-lucide-columns-3"
+              class="min-h-11 min-w-11 sm:min-h-0 sm:min-w-0"
               data-testid="usage-column-settings"
               :title="t('admin.users.columnSettings')"
               :aria-label="t('admin.users.columnSettings')"
               :aria-expanded="showColumnDropdown"
-              @click="showColumnDropdown = !showColumnDropdown"
+              @click="toggleColumnDropdown"
             />
-            <div
-              v-if="showColumnDropdown"
-              class="absolute right-0 top-full z-50 mt-1 max-h-80 w-52 overflow-y-auto rounded-lg bg-default p-1 shadow-lg ring ring-default"
-            >
-              <button
-                v-for="col in currentToggleableColumns"
-                :key="col.key"
-                type="button"
-                :data-testid="`usage-column-toggle-${col.key}`"
-                @click="toggleCurrentColumn(col.key)"
-                class="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-sm text-default transition-colors hover:bg-elevated"
+            <Teleport to="body">
+              <div
+                v-if="showColumnDropdown"
+                ref="columnDropdownMenuRef"
+                :style="columnDropdownStyle"
+                data-testid="usage-column-dropdown"
+                :class="[
+                  'fixed z-50 max-h-[min(20rem,calc(100dvh-16px))] w-52 overflow-y-auto rounded-lg bg-default p-1 shadow-(--app-shadow-popover) ring ring-default',
+                  columnDropdownPlacement === 'top' ? 'origin-bottom' : 'origin-top'
+                ]"
               >
-                <span>{{ col.label }}</span>
-                <UIcon v-if="isCurrentColumnVisible(col.key)" name="i-lucide-check" class="size-4 text-highlighted" />
-              </button>
-            </div>
+                <button
+                  v-for="col in currentToggleableColumns"
+                  :key="col.key"
+                  type="button"
+                  :data-testid="`usage-column-toggle-${col.key}`"
+                  @click="toggleCurrentColumn(col.key)"
+                  class="flex min-h-11 w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-sm text-default transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary sm:min-h-0 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-elevated"
+                >
+                  <span>{{ col.label }}</span>
+                  <UIcon v-if="isCurrentColumnVisible(col.key)" name="i-lucide-check" class="size-4 text-highlighted" />
+                </button>
+              </div>
+            </Teleport>
           </div>
-          <UButton v-if="activeTab !== 'errors'" icon="i-lucide-download" :disabled="exporting" @click="exportToCSV">{{ exporting ? t('usage.exporting') : t('usage.exportCsv') }}</UButton>
+          <UButton v-if="activeTab !== 'errors'" icon="i-lucide-download" class="min-h-11 sm:min-h-0" :disabled="exporting" @click="exportToCSV">{{ t(exportWaiting ? 'usage.exportWaiting' : exporting ? 'usage.exporting' : 'usage.exportCsv') }}</UButton>
         </div>
       </div>
 
@@ -212,6 +233,7 @@
             :columns="inflightColumns"
             :show-account-billing="false"
             :show-upstream-endpoint="false"
+            @requestIdClick="handleRequestIdClick"
           />
         </InflightUsagePanel>
         <UsageTable
@@ -223,6 +245,7 @@
           :show-upstream-endpoint="false"
           default-sort-key="created_at"
           default-sort-order="desc"
+          @requestIdClick="handleRequestIdClick"
           @sort="handleSort"
           @ipGeoBatchFailed="handleIpGeoBatchFailed"
         />
@@ -259,7 +282,6 @@
 <script setup lang="ts">
 import '@/styles/console-workspace.css'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { usePreferredReducedMotion } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { keysAPI, usageAPI, userGroupsAPI } from '@/api'
@@ -278,7 +300,8 @@ import UserErrorRequestsTable from '@/components/user/UserErrorRequestsTable.vue
 import UserPageHeader from '@/components/user/UserPageHeader.vue'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { formatReasoningEffort } from '@/utils/format'
-import { fetchPaginatedItems } from '@/utils/paginatedItems'
+import { collectUsageForExport, isUsageExportRateLimited, UsageExportChangedError } from '@/utils/usageExport'
+import { isUsageStatsBusyError, usageStatsBusyRetryDelayMs } from '@/utils/usageStatsBusy'
 import { getBillingModeLabel, getDisplayBillingMode as resolveDisplayBillingMode } from '@/utils/billingMode'
 import { resolveUsageRequestType, requestTypeToLegacyStream } from '@/utils/usageRequestType'
 import type {
@@ -298,8 +321,7 @@ import { COMMON_ERROR_STATUS_CODES } from '@/utils/errorBadges'
 
 const { t } = useI18n()
 const appStore = useAppStore()
-const reducedMotion = usePreferredReducedMotion()
-const chartAnimationDuration = computed(() => reducedMotion.value === 'reduce' ? 0 : 180)
+const chartAnimationDuration = 0
 
 type DistributionMetric = 'tokens' | 'actual_cost'
 type EndpointSource = 'inbound' | 'upstream' | 'path'
@@ -316,8 +338,11 @@ const endpointPathStats = ref<EndpointStat[]>([])
 const loading = ref(false)
 const chartsLoading = ref(false)
 const modelStatsLoading = ref(false)
+const statsLoading = ref(false)
 const endpointStatsLoading = ref(false)
 const exporting = ref(false)
+const exportWaiting = ref(false)
+let exportController: AbortController | undefined
 const errorRows = ref<UserErrorRequest[]>([])
 const errorLoading = ref(false)
 const errorPage = ref(1)
@@ -372,8 +397,51 @@ const applyErrorFilters = () => {
 
 let abortController: AbortController | null = null
 let chartReqSeq = 0
+let summaryReqSeq = 0
 let statsReqSeq = 0
 let modelStatsReqSeq = 0
+
+// 统计繁忙：后端并发闸把某个聚合挡在了库外（429 USAGE_STATS_BUSY，带 Retry-After）。这不是故障：
+// 保留屏幕上已有的数据（不清图表、不弹错误），显示一条不打断的提示，按 Retry-After 自动重试一次，
+// 重试仍繁忙就只改提示、不再重试（别循环打一个已经饱和的库）。
+type BusyLoader = 'logs' | 'summary' | 'endpoints' | 'models' | 'charts'
+const statsBusyNotice = ref<'' | 'retrying' | 'failed'>('')
+const busyRetries = new Map<BusyLoader, () => Promise<void>>() // 等着自动重试的加载，同一个加载只排一次
+const busyRetried = new Set<BusyLoader>() // 正在跑的那一次自动重试：再繁忙就不再重试
+let busyRetryTimer: ReturnType<typeof setTimeout> | undefined
+
+const clearStatsBusy = () => {
+  if (busyRetryTimer !== undefined) clearTimeout(busyRetryTimer)
+  busyRetryTimer = undefined
+  busyRetries.clear()
+  busyRetried.clear()
+  statsBusyNotice.value = ''
+}
+
+const runBusyRetries = async () => {
+  busyRetryTimer = undefined
+  const queued = [...busyRetries]
+  busyRetries.clear()
+  queued.forEach(([key]) => busyRetried.add(key))
+  await Promise.allSettled(queued.map(([, reload]) => reload()))
+  busyRetried.clear()
+  if (statsBusyNotice.value === 'retrying') statsBusyNotice.value = ''
+}
+
+// 返回 true 表示这个错误是「统计繁忙」：调用方保留已有数据、不报错，其余交给这里排重试。
+const deferWhenStatsBusy = (error: unknown, loader: BusyLoader, reload: () => Promise<void>): boolean => {
+  if (!isUsageStatsBusyError(error)) return false
+  if (busyRetried.has(loader)) {
+    statsBusyNotice.value = 'failed'
+    return true
+  }
+  statsBusyNotice.value = 'retrying'
+  busyRetries.set(loader, reload)
+  if (busyRetryTimer === undefined) {
+    busyRetryTimer = setTimeout(() => void runBusyRetries(), usageStatsBusyRetryDelayMs(error))
+  }
+  return true
+}
 
 const formatLocalDate = (date: Date): string =>
   `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
@@ -470,8 +538,9 @@ const modelOptions = computed<SelectOption[]>(() => [
 const normalizedFilters = computed<UsageQueryParams>(() => {
   const requestType = filters.value.request_type
   const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
+  const { request_id: _ignoredRequestId, ...rest } = filters.value
   return {
-    ...filters.value,
+    ...rest,
     start_date: startDate.value,
     end_date: endDate.value,
     stream: legacyStream === null ? undefined : legacyStream,
@@ -552,32 +621,57 @@ const loadLogs = async (silent = false) => {
       if (inflightOpen.value) void loadInflight(false)
     }
   } catch (error: any) {
+    // 列表总数（COUNT）也走后端并发闸：繁忙时保留当前这页、不弹错误，稍后自动重试一次。
+    if (generation === logsGeneration && deferWhenStatsBusy(error, 'logs', () => loadLogs(silent))) return
     if (!silent && error?.name !== 'AbortError' && error?.code !== 'ERR_CANCELED') {
-      appStore.showError(t('usage.failedToLoad'))
+      appStore.showError(error?.response?.data?.message || error?.message || t('usage.failedToLoad'))
     }
   } finally {
     if (!silent && abortController === controller) loading.value = false
   }
 }
-const loadStats = async () => {
+// The cards only need the totals, the endpoint chart needs the endpoint text of every row. Asking for them
+// separately lets the cards show up without waiting for the slow half.
+const loadSummary = async () => {
+  const seq = ++summaryReqSeq
+  statsLoading.value = true
+  try {
+    const stats = await usageAPI.getStats({ ...normalizedFilters.value, scope: 'summary' })
+    if (seq !== summaryReqSeq) return
+    usageStats.value = stats
+  } catch (error) {
+    if (seq !== summaryReqSeq) return
+    if (deferWhenStatsBusy(error, 'summary', loadSummary)) return
+    console.error('Failed to load usage summary:', error)
+  } finally {
+    if (seq === summaryReqSeq) statsLoading.value = false
+  }
+}
+
+const loadEndpointStats = async () => {
   const seq = ++statsReqSeq
   endpointStatsLoading.value = true
   try {
-    const stats = await usageAPI.getStats(normalizedFilters.value)
+    const stats = await usageAPI.getStats({ ...normalizedFilters.value, scope: 'endpoints' })
     if (seq !== statsReqSeq) return
-    usageStats.value = stats
     inboundEndpointStats.value = stats.endpoints || []
     upstreamEndpointStats.value = []
     endpointPathStats.value = []
   } catch (error) {
     if (seq !== statsReqSeq) return
-    console.error('Failed to load usage stats:', error)
+    if (deferWhenStatsBusy(error, 'endpoints', loadEndpointStats)) return
+    console.error('Failed to load endpoint stats:', error)
     inboundEndpointStats.value = []
     upstreamEndpointStats.value = []
     endpointPathStats.value = []
   } finally {
     if (seq === statsReqSeq) endpointStatsLoading.value = false
   }
+}
+
+const loadStats = () => {
+  void loadSummary()
+  void loadEndpointStats()
 }
 
 const loadModelStats = async () => {
@@ -593,6 +687,7 @@ const loadModelStats = async () => {
     refreshModelOptions(response.models || [])
   } catch (error) {
     if (seq !== modelStatsReqSeq) return
+    if (deferWhenStatsBusy(error, 'models', loadModelStats)) return
     console.error('Failed to load model stats:', error)
     requestedModelStats.value = []
   } finally {
@@ -616,6 +711,7 @@ const loadChartData = async () => {
     groupStats.value = snapshot.groups || []
   } catch (error) {
     if (seq !== chartReqSeq) return
+    if (deferWhenStatsBusy(error, 'charts', loadChartData)) return
     console.error('Failed to load chart data:', error)
     trendData.value = []
     groupStats.value = []
@@ -635,15 +731,17 @@ const refreshModelOptions = (models: ModelStat[]) => {
 }
 
 const applyFilters = () => {
+  clearStatsBusy()
   pagination.page = 1
   void loadLogs()
-  void loadStats()
+  loadStats()
   void loadModelStats()
   void loadChartData()
   resetErrorRows()
 }
 
 const refreshData = () => {
+  clearStatsBusy()
   // 刷新时先把还在使用中的快捷时间窗（近24小时等）滑到当前时刻，
   // 不然加载时算出来的窗口把刷新后产生的记录挡在外面，看起来像没刷新。
   const presetRange = dateRangeRef.value?.refreshActivePreset?.() ?? null
@@ -655,7 +753,7 @@ const refreshData = () => {
   }
   void loadLogs()
   if (inflightOpen.value) void loadInflight(false)
-  void loadStats()
+  loadStats()
   void loadModelStats()
   void loadChartData()
   if (activeTab.value === 'errors') void loadErrors()
@@ -708,6 +806,18 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
   void loadLogs()
 }
 
+const applyRequestIdFilter = () => {
+  pagination.page = 1
+  void loadLogs()
+}
+
+const handleRequestIdClick = (requestId: string) => {
+  const trimmed = requestId.trim()
+  if (!trimmed) return
+  filters.value.request_id = `=${trimmed}`
+  applyRequestIdFilter()
+}
+
 const handleIpGeoBatchFailed = () => {
   appStore.showError(t('usage.ipGeo.batchFailed'))
 }
@@ -715,6 +825,7 @@ const handleIpGeoBatchFailed = () => {
 const getRequestTypeExportText = (log: UsageLog): string => {
   const requestType = resolveUsageRequestType(log)
   if (requestType === 'cyber') return 'Cyber'
+  if (requestType === 'claude_refusal') return 'Claude policy refusal'
   if (requestType === 'live') return 'Live'
   if (requestType === 'ws_v2') return 'WS'
   if (requestType === 'stream') return 'Stream'
@@ -736,17 +847,24 @@ const escapeCSVValue = (value: unknown): string => {
 }
 
 const exportToCSV = async () => {
+  if (exporting.value) return
   if (pagination.total === 0) {
     appStore.showWarning(t('usage.noDataToExport'))
     return
   }
+  const controller = new AbortController()
+  exportController = controller
   exporting.value = true
   appStore.showInfo(t('usage.preparingExport'))
   try {
-    const exportParams = { ...buildUsageListParams(1, 100), include_inflight: false }
-    const allLogs = await fetchPaginatedItems(
-      (page, pageSize) => usageAPI.query({ ...exportParams, page, page_size: pageSize }), 100
+    const { signal } = controller
+    const exportParams = buildUsageListParams(1, 100)
+    const allLogs = await collectUsageForExport(
+      (page, pageSize) => usageAPI.query({ ...exportParams, page, page_size: pageSize }, { signal }),
+      signal,
+      (waiting) => { exportWaiting.value = waiting },
     )
+    signal.throwIfAborted()
     if (allLogs.length === 0) {
       appStore.showWarning(t('usage.noDataToExport'))
       return
@@ -769,6 +887,9 @@ const exportToCSV = async () => {
       'Original Cost',
       'First Token (ms)',
       'Duration (ms)',
+      'X-Request-Id',
+      'X-Client-Request-Id',
+      'Message ID',
     ]
     const rows = allLogs.map((log) => [
       log.created_at,
@@ -788,6 +909,9 @@ const exportToCSV = async () => {
       log.total_cost.toFixed(8),
       log.first_token_ms ?? '',
       log.duration_ms ?? '',
+      log.response_request_id || '',
+      log.client_request_id || '',
+      log.response_msg_id || '',
     ].map(escapeCSVValue))
     const csvContent = [
       headers.map(escapeCSVValue).join(','),
@@ -802,9 +926,18 @@ const exportToCSV = async () => {
     window.URL.revokeObjectURL(url)
     appStore.showSuccess(t('usage.exportSuccess'))
   } catch (error) {
-    console.error('CSV Export failed:', error)
-    appStore.showError(t('usage.exportFailed'))
+    if (controller.signal.aborted) return
+    if (isUsageExportRateLimited(error)) {
+      appStore.showError(t('usage.exportRateLimited'))
+    } else if (error instanceof UsageExportChangedError) {
+      appStore.showError(t('usage.exportRecordsChanged'))
+    } else {
+      console.error('CSV Export failed:', error)
+      appStore.showError(t('usage.exportFailed'))
+    }
   } finally {
+    exportController = undefined
+    exportWaiting.value = false
     exporting.value = false
   }
 }
@@ -826,12 +959,14 @@ const allColumns = computed<Column[]>(() => [
   { key: 'cost', label: t('usage.cost'), sortable: false },
   { key: 'latency', label: t('usage.latency'), sortable: false },
   { key: 'created_at', label: t('usage.time'), sortable: true },
+  { key: 'request_id', label: t('admin.usage.requestId'), sortable: false },
+  { key: 'response_msg_id', label: t('admin.usage.responseMsgId'), sortable: false },
   { key: 'user_agent', label: t('usage.userAgent'), sortable: false },
 ])
 
 const hiddenColumns = reactive<Set<string>>(new Set())
 // 用户仅展示自己的分组与密钥名称，不增加上游账户信息。
-const inflightColumnKeys = new Set(['api_key', 'model', 'group', 'stream', 'cost', 'latency', 'created_at'])
+const inflightColumnKeys = new Set(['api_key', 'model', 'group', 'stream', 'cost', 'latency', 'created_at', 'request_id'])
 const inflightColumns = computed(() => allColumns.value
   .filter(column => inflightColumnKeys.has(column.key))
   .map(column => ({ ...column, sortable: false })))
@@ -914,8 +1049,65 @@ const toggleCurrentColumn = (key: string) => {
 
 const showColumnDropdown = ref(false)
 const columnDropdownRef = ref<HTMLElement | null>(null)
+const columnDropdownMenuRef = ref<HTMLElement | null>(null)
+const columnDropdownStyle = ref<Record<string, string>>({})
+const columnDropdownPlacement = ref<'top' | 'bottom'>('bottom')
+
+const updateColumnDropdownPosition = () => {
+  if (!columnDropdownRef.value || typeof window === 'undefined') return
+  const rect = columnDropdownRef.value.getBoundingClientRect()
+  const vw = window.innerWidth || 1024
+  const vh = window.innerHeight || 768
+  const margin = 8
+  const gap = 4
+  const menuWidth = Math.min(208, vw - margin * 2)
+  const left = Math.max(margin, Math.min(rect.right - menuWidth, vw - menuWidth - margin))
+  const spaceBelow = vh - rect.bottom - margin - gap
+  const spaceAbove = rect.top - margin - gap
+  const placeAbove = spaceBelow < 220 && spaceAbove > spaceBelow
+  const availableSpace = placeAbove ? spaceAbove : spaceBelow
+  const viewportCap = Math.max(120, vh - margin * 2)
+  const maxHeight = Math.min(320, viewportCap, Math.max(140, availableSpace))
+  columnDropdownPlacement.value = placeAbove ? 'top' : 'bottom'
+  if (placeAbove) {
+    const bottom = Math.max(margin, Math.min(vh - rect.top + gap, vh - margin - maxHeight))
+    columnDropdownStyle.value = {
+      bottom: `${bottom}px`,
+      left: `${left}px`,
+      maxHeight: `${maxHeight}px`,
+      '--transform-origin': 'bottom right',
+    }
+  } else {
+    const top = Math.max(margin, Math.min(rect.bottom + gap, vh - margin - maxHeight))
+    columnDropdownStyle.value = {
+      top: `${top}px`,
+      left: `${left}px`,
+      maxHeight: `${maxHeight}px`,
+      '--transform-origin': 'top right',
+    }
+  }
+}
+
+const handleColumnDropdownReposition = () => {
+  if (showColumnDropdown.value) {
+    updateColumnDropdownPosition()
+  }
+}
+
+const toggleColumnDropdown = () => {
+  showColumnDropdown.value = !showColumnDropdown.value
+  if (showColumnDropdown.value) {
+    updateColumnDropdownPosition()
+  }
+}
+
 const handleColumnClickOutside = (event: MouseEvent) => {
-  if (columnDropdownRef.value && !columnDropdownRef.value.contains(event.target as HTMLElement)) {
+  const target = event.target as HTMLElement
+  if (
+    columnDropdownRef.value &&
+    !columnDropdownRef.value.contains(target) &&
+    !columnDropdownMenuRef.value?.contains(target)
+  ) {
     showColumnDropdown.value = false
   }
 }
@@ -1007,13 +1199,19 @@ onMounted(() => {
   loadSavedColumns()
   loadSavedErrColumns()
   document.addEventListener('click', handleColumnClickOutside)
+  window.addEventListener('resize', handleColumnDropdownReposition)
+  window.addEventListener('scroll', handleColumnDropdownReposition, true)
   void loadFilterOptions()
   refreshData()
 })
 
 onUnmounted(() => {
+  clearStatsBusy()
+  exportController?.abort()
   abortController?.abort()
   document.removeEventListener('click', handleColumnClickOutside)
+  window.removeEventListener('resize', handleColumnDropdownReposition)
+  window.removeEventListener('scroll', handleColumnDropdownReposition, true)
 })
 
 watch(endpointDistributionSource, () => {
@@ -1028,9 +1226,12 @@ watch(endpointDistributionSource, () => {
 .usage-stats-strip :deep(.signal-usage-metrics > .card) { border-radius: 0; box-shadow: none; background: transparent; }
 /* Usage / error records switch: neutral track with a raised pill. */
 .usage-tabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--ui-bg-elevated); }
-.usage-tab { min-height: 32px; padding: 4px 14px; border-radius: 6px; font-size: 13px; font-weight: 500; color: var(--ui-text-muted); transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease; }
-.usage-tab:hover { color: var(--ui-text-highlighted); }
-.usage-tab:focus-visible { outline: 2px solid var(--ui-border-inverted); outline-offset: 1px; }
+.usage-tab { min-height: 32px; padding: 4px 14px; border-radius: 6px; font-size: 13px; font-weight: 500; color: var(--ui-text-muted); transition: background-color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
+@media (max-width: 639px) { .usage-tab { min-height: 44px; } }
+@media (hover: hover) and (pointer: fine) {
+  .usage-tab:hover { color: var(--ui-text-highlighted); }
+}
+.usage-tab:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 1px; }
 .usage-tab[aria-selected='true'] { background: var(--ui-bg); color: var(--ui-text-highlighted); box-shadow: 0 1px 2px rgba(10, 10, 10, 0.08), 0 0 0 1px var(--ui-border); }
 @media (prefers-reduced-motion: reduce) { .usage-tab { transition: none; } }
 </style>

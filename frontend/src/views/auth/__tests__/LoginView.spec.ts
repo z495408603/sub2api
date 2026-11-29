@@ -2,9 +2,10 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import LoginView from '@/views/auth/LoginView.vue'
 
-const { getPublicSettingsMock, pushMock } = vi.hoisted(() => ({
+const { getPublicSettingsMock, pushMock, currentRouteQuery } = vi.hoisted(() => ({
   getPublicSettingsMock: vi.fn(),
-  pushMock: vi.fn()
+  pushMock: vi.fn(),
+  currentRouteQuery: { value: {} as Record<string, string> }
 }))
 
 const publicSettings = {
@@ -33,7 +34,7 @@ const publicSettings = {
 vi.mock('vue-router', () => ({
   useRouter: () => ({
     push: pushMock,
-    currentRoute: { value: { query: {} } }
+    currentRoute: { value: { query: currentRouteQuery.value } }
   })
 }))
 
@@ -80,8 +81,8 @@ function mountLogin() {
         LinuxDoOAuthSection: true,
         LoginAgreementPrompt: true,
         OidcOAuthSection: true,
-        RouterLink: { template: '<a><slot /></a>' },
-        TotpLoginModal: true,
+        RouterLink: { props: ['to'], template: '<a :data-to="JSON.stringify(to)"><slot /></a>' },
+        TotpFactorPane: true,
         TurnstileWidget: true,
         WechatOAuthSection: true,
         transition: false
@@ -94,7 +95,24 @@ describe('LoginView registration entry', () => {
   beforeEach(() => {
     getPublicSettingsMock.mockReset()
     pushMock.mockReset()
+    currentRouteQuery.value = {}
     getPublicSettingsMock.mockResolvedValue(publicSettings)
+  })
+
+  it('preserves safe redirect query when linking to /register and drops unsafe redirects', async () => {
+    currentRouteQuery.value = { redirect: '/docs?page=agent-setup&agent=opencode' }
+    const wrapper = mountLogin()
+    await flushPromises()
+    expect(wrapper.get('a[data-to]').attributes('data-to')).toBe(
+      JSON.stringify({ path: '/register', query: { redirect: '/docs?page=agent-setup&agent=opencode' } })
+    )
+    wrapper.unmount()
+
+    currentRouteQuery.value = { redirect: '//evil.example/phish' }
+    const unsafeWrapper = mountLogin()
+    await flushPromises()
+    expect(unsafeWrapper.get('a[data-to]').attributes('data-to')).toBe(JSON.stringify('/register'))
+    unsafeWrapper.unmount()
   })
 
   it('shows the registration entry when registration is enabled', async () => {
@@ -114,5 +132,24 @@ describe('LoginView registration entry', () => {
     await flushPromises()
 
     expect(wrapper.text()).not.toContain('auth.signUp')
+  })
+})
+
+describe('LoginView autofill contract', () => {
+  it('marks the login form as a standard credential form', async () => {
+    const wrapper = mountLogin()
+    await flushPromises()
+
+    const form = wrapper.get('form')
+    expect(form.attributes('autocomplete')).toBe('on')
+
+    const email = wrapper.get('#email')
+    expect(email.attributes('name')).toBe('email')
+    // 密码管理器以 username 语义识别账号字段，避免自动填充串到其它输入框。
+    expect(email.attributes('autocomplete')).toBe('username')
+
+    const password = wrapper.get('#password')
+    expect(password.attributes('name')).toBe('password')
+    expect(password.attributes('autocomplete')).toBe('current-password')
   })
 })

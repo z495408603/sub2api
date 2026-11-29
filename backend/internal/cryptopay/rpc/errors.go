@@ -2,9 +2,11 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -25,7 +27,23 @@ type Failure struct {
 	// Host is the endpoint hostname (no scheme, path, query or credentials) that
 	// produced the failure, so a scan failure can name a node without writing a
 	// configured URL.
-	Host       string
+	Host string
+	// SpanLimit is the largest eth_getLogs block span the node said it accepts,
+	// parsed from its rejection text. Zero means the node named no limit. The
+	// pool remembers it per endpoint so an oversized query goes to a node that
+	// can serve it instead of being re-sent to the one that just refused it.
+	SpanLimit uint64
+	// Quota is set when an HTTP 402/429/503 answer says the provider's daily or
+	// monthly allowance (or prepaid balance) is used up. Waiting seconds cannot
+	// help: the pool keeps that endpoint out of rotation for much longer than an
+	// ordinary rate limit instead of spending a request on it for every call.
+	Quota bool
+	// Throttled marks a 429 that this process produced itself: the endpoint was over
+	// the request rate the adaptive limiter allows, and the wait would have been too
+	// long, so nothing was sent. It reads as a 429 everywhere (the pool rotates, the
+	// scanner retries the batch later), but it says nothing about the node's health,
+	// so it never puts the endpoint on a cooldown.
+	Throttled  bool
 	contextErr error
 }
 
@@ -221,19 +239,162 @@ var remoteReasons = []struct{ needle, reason string }{
 	{"execution reverted", "execution reverted"},
 	{"rate limit", "rate limited"},
 	{"too many requests", "rate limited"},
-	{"block range", "query range or result limit exceeded"},
-	{"query returned more than", "query range or result limit exceeded"},
-	{"response size exceeded", "query range or result limit exceeded"},
+	{"block range", ReasonRangeLimit},
+	{"query returned more than", ReasonRangeLimit},
+	{"response size exceeded", ReasonRangeLimit},
 }
 
+// ReasonRangeLimit is the fixed phrase for a node refusing an eth_getLogs query
+// because its block range or result size is too large. It is the one rejection
+// the scanner answers by splitting the query, so it must stay a stable string.
+const ReasonRangeLimit = "query range or result limit exceeded"
+
 func classifyRemote(message string) string {
+	reason, _ := classifyRemoteDetail(message)
+	return reason
+}
+
+// maxNodeMessageBytes bounds the node text that is ever classified or kept. A
+// node controls the whole response, and every classification pattern runs over
+// it: an unbounded message turned one reply into seconds of CPU.
+const maxNodeMessageBytes = 512
+
+// truncateNodeMessage cuts a node's text to maxNodeMessageBytes on a rune boundary.
+func truncateNodeMessage(message string) string {
+	if len(message) <= maxNodeMessageBytes {
+		return message
+	}
+	return strings.ToValidUTF8(message[:maxNodeMessageBytes], "")
+}
+
+// classifyRemoteDetail is classifyRemote plus the block span the node stated, if
+// any, found in one pass over the (bounded) text.
+func classifyRemoteDetail(message string) (string, uint64) {
+	message = truncateNodeMessage(message)
+	limit, hasLimit := rangeLimitFromMessage(message)
 	lowered := strings.ToLower(message)
 	for _, candidate := range remoteReasons {
 		if strings.Contains(lowered, candidate.needle) {
-			return candidate.reason
+			return candidate.reason, limit
 		}
 	}
-	return ""
+	// Providers word the range limit in many ways ("ranges over 100 blocks",
+	// "requested range is over limit of 100", "limited to 0 - 50 blocks range").
+	// The needles above only know the common ones; a number next to a range or
+	// block phrase is the other tell-tale.
+	if hasLimit {
+		return ReasonRangeLimit, limit
+	}
+	return "", 0
+}
+
+// rangeLimitPatterns pull the permitted block span out of a node's rejection.
+// Every pattern needs a range/blocks phrase next to the number, so an unrelated
+// number in an error ("429", "10 requests per second") is never mistaken for a
+// span. A trailing k/K multiplies by one thousand ("up to a 2K block range").
+var rangeLimitPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)ranges? (?:over|above|greater than|larger than|exceeding) (\d[\d,]*)(k)?\s*blocks?`),
+	regexp.MustCompile(`(?i)range (?:is )?(?:over|above|greater than|larger than|exceeds?) (?:the )?(?:limit|max(?:imum)?)(?: of)?:? (\d[\d,]*)(k)?`),
+	regexp.MustCompile(`(?i)limited to (?:\d+ ?- ?)?(\d[\d,]*)(k)?\s*blocks?`),
+	regexp.MustCompile(`(?i)(?:up to|at most|no more than|maximum of|max of) (?:a )?(\d[\d,]*)(k)?[ -]?blocks?`),
+	regexp.MustCompile(`(?i)block range[^0-9]{0,30}(\d[\d,]*)(k)?`),
+}
+
+// Anything outside this window is a parse accident, not a provider limit: a
+// span of a few blocks would make the scanner crawl, and one past a million
+// blocks is no limit at all.
+const (
+	minLearnedSpan = 10
+	maxLearnedSpan = 1_000_000
+)
+
+// rangeLimitFromMessage returns the block span a node says it accepts.
+func rangeLimitFromMessage(message string) (uint64, bool) {
+	for _, pattern := range rangeLimitPatterns {
+		match := pattern.FindStringSubmatch(message)
+		if match == nil {
+			continue
+		}
+		digits := strings.ReplaceAll(match[1], ",", "")
+		value, err := strconv.ParseUint(digits, 10, 64)
+		if err != nil {
+			continue
+		}
+		if len(match) > 2 && match[2] != "" {
+			value *= 1000
+		}
+		if value >= minLearnedSpan && value <= maxLearnedSpan {
+			return value, true
+		}
+	}
+	return 0, false
+}
+
+// SpanLimitOf returns the block span a node named when it refused err's
+// request, or zero.
+func SpanLimitOf(err error) uint64 {
+	var failure *Failure
+	if errors.As(err, &failure) {
+		return failure.SpanLimit
+	}
+	return 0
+}
+
+// quotaPattern recognises "the allowance is used up" wording. It is only applied
+// to HTTP 402/429/503 answers, never to a JSON-RPC error of a transaction
+// ("insufficient funds for gas" is a wallet problem, not a provider quota).
+var quotaPattern = regexp.MustCompile(`(?i)\b(?:daily|monthly|quota|ceiling|insufficient (?:ru|balance|credits?)|out of (?:credits?|requests?)|credits? (?:exhausted|depleted)|payment required|plan limit|capacity limit)\b`)
+
+// annotateFromErrorBody fills a failure from the body of a non-200 answer. Only
+// the sanitised Detail() ever leaves the process; Error() stays a fixed phrase.
+func annotateFromErrorBody(failure *Failure, body []byte) {
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		return
+	}
+	code := 0
+	var envelope struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) == nil && len(envelope.Error) > 0 {
+		var nested struct {
+			Code    json.Number `json:"code"`
+			Message string      `json:"message"`
+		}
+		if json.Unmarshal(envelope.Error, &nested) == nil && nested.Message != "" {
+			text = nested.Message
+			if value, err := strconv.Atoi(nested.Code.String()); err == nil {
+				code = value
+			}
+		} else {
+			var plain string
+			if json.Unmarshal(envelope.Error, &plain) == nil && plain != "" {
+				text = plain
+			}
+		}
+	}
+	// The node's own words are used to classify and then dropped: an HTTP error
+	// page can echo the request URL, API key included, and nothing in this process
+	// can promise to redact every spelling of that before it reaches a log. What
+	// survives is a fixed phrase from remoteReasons, a number and a flag.
+	text = truncateNodeMessage(text)
+	reason, limit := classifyRemoteDetail(text)
+	failure.Reason = reason
+	failure.SpanLimit = limit
+	switch failure.HTTPStatus {
+	case 402, 429, 503:
+		failure.Quota = quotaPattern.MatchString(text)
+	}
+	if failure.Reason == ReasonRangeLimit && failure.Kind == "http" {
+		// The provider refused the query's size and said so: that is a request
+		// rejection the scanner answers by splitting, not an outage. Report it
+		// like the JSON-RPC range errors other nodes return (code -32005 on BSC).
+		failure.Kind = "remote"
+		failure.RPCCode = code
+		if failure.RPCCode == 0 {
+			failure.RPCCode = -32602
+		}
+	}
 }
 
 // IsAlreadyKnown reports whether err is a node saying it already holds the
@@ -361,6 +522,33 @@ var safeBusinessPrefixes = []string{
 	"invalid sweep job id",
 	"sweep job ",
 	"no RPC pool for chain",
+	// Written by the sweeper when rpc.Pool.ForChain found no endpoint it could
+	// verify for a job's chain; fixed text, no endpoint, no node words.
+	"no RPC endpoint could be verified",
+	// Written by the manual sweep drain when it ends without having moved
+	// anything. The rest is chain names, job ids and the sweeper's fixed
+	// step/category words, bounded below the 160 byte limit.
+	"sweep drain stopped: ",
+}
+
+// sweepStepPrefixes are the job stages the sweeper may put in front of a
+// reason ("balance_read: RPC connection failed") so a record says WHERE a job
+// stopped. Keep in step with sweeper.Step*; a test in the sweeper package pins
+// it. The text after the prefix is judged on its own, so a prefix never makes
+// an unsafe message safe.
+var sweepStepPrefixes = []string{
+	"validate: ", "balance_read: ", "address_busy: ", "gas_price: ", "gas_fund: ",
+	"nonce: ", "sign: ", "broadcast: ", "receipt: ", "persist: ",
+}
+
+// cutSweepStep splits "<step>: <reason>" into its parts.
+func cutSweepStep(message string) (prefix, rest string, ok bool) {
+	for _, prefix := range sweepStepPrefixes {
+		if rest, found := strings.CutPrefix(message, prefix); found && rest != "" {
+			return prefix, rest, true
+		}
+	}
+	return "", "", false
 }
 
 // boundedBusinessError only forwards a message that matches our own wording and
@@ -440,7 +628,25 @@ func safeRecordedBase(message string) string {
 		"Payment operation canceled; reconcile transaction status before retrying",
 		"Payment operation timed out; reconcile transaction status before retrying":
 		return message
+	// The wallet and mode packages' own sentinels, word for word. They are fixed
+	// sentences without node text, and a locked or disabled signer is the single
+	// most useful thing an operator can be told when a run stops: it used to
+	// reach the record and the run status as the generic sentence below. A test
+	// in the sweeper package pins every one against its sentinel.
+	case "wallet signer is locked; a recovery shard is required",
+		"wallet security lock is active; operator review is required",
+		"wallet signing requires an active sweep authorization",
+		"wallet signing is disabled",
+		"wallet seeds are not configured",
+		"encrypted wallet seeds unavailable",
+		"wallet audit unavailable",
+		"too many rejected recovery shares; the signer is temporarily locked",
+		"cryptopay is read-only in CRYPTO_ADMIN_TEST_MODE":
+		return message
 	default:
+		if prefix, rest, ok := cutSweepStep(message); ok {
+			return prefix + safeRecordedBase(rest)
+		}
 		if message, ok := boundedBusinessError(message); ok {
 			return message
 		}

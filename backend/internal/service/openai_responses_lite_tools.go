@@ -1,11 +1,11 @@
 package service
 
 import (
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
 
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
@@ -244,6 +244,10 @@ func normalizeOpenAIResponsesLiteToolsPayload(body []byte) ([]byte, bool, error)
 	if err := decodeOpenAIJSONUseNumber(body, &requestBody); err != nil {
 		return body, false, fmt.Errorf("decode responses Lite request body: %w", err)
 	}
+	if requestBody == nil {
+		// 合法 JSON `null` 解出来是 nil map，后面的写入会 panic；它不是对象，原样放行让上游去拒绝。
+		return body, false, nil
+	}
 	changed, err := normalizeOpenAIResponsesLiteTools(requestBody)
 	if err != nil || !changed {
 		return body, false, err
@@ -255,26 +259,55 @@ func normalizeOpenAIResponsesLiteToolsPayload(body []byte) ([]byte, bool, error)
 	return rebuilt, true, nil
 }
 
+// liteParallelToolCallsPinnedCtx reports whether body is a valid JSON object whose
+// effective (last) parallel_tool_calls is already false, i.e. the payload needs
+// no rewrite. Validity is part of the answer because a malformed body must keep
+// failing in the decoder below instead of being forwarded.
+func liteParallelToolCallsPinnedCtx(c *gin.Context, body []byte) bool {
+	var last string
+	found := false
+	if jsonForEachMember(jsonView(body), func(key, val string) bool {
+		if key == "parallel_tool_calls" {
+			last, found = val, true
+		}
+		return true
+	}) {
+		return found && last == "false" && RequestBodyTop(c, body).Valid()
+	}
+	// A key spelled with escapes, or text the scanner cannot follow: let gjson
+	// decide, as before.
+	root := parseRawJSONView(body)
+	if !root.IsObject() {
+		return false
+	}
+	var parallel gjson.Result
+	// Match map decoding: the last occurrence of a duplicate key wins.
+	root.ForEach(func(key, value gjson.Result) bool {
+		if key.Str == "parallel_tool_calls" {
+			parallel = value
+		}
+		return true
+	})
+	return parallel.Type == gjson.False && RequestBodyTop(c, body).Valid()
+}
+
 // normalizeOpenAIResponsesLiteParallelToolCallsPayload pins the Lite-only
 // parallel tool setting while preserving large JSON numbers via UseNumber.
 func normalizeOpenAIResponsesLiteParallelToolCallsPayload(body []byte) ([]byte, bool, error) {
-	root := parseRawJSONView(body)
-	if root.IsObject() {
-		var parallel gjson.Result
-		// Match map decoding: the last occurrence of a duplicate key wins.
-		root.ForEach(func(key, value gjson.Result) bool {
-			if key.Str == "parallel_tool_calls" {
-				parallel = value
-			}
-			return true
-		})
-		if parallel.Type == gjson.False && json.Valid(body) {
-			return body, false, nil
-		}
+	return normalizeOpenAIResponsesLiteParallelToolCallsPayloadCtx(nil, body)
+}
+
+func normalizeOpenAIResponsesLiteParallelToolCallsPayloadCtx(c *gin.Context, body []byte) ([]byte, bool, error) {
+	if liteParallelToolCallsPinnedCtx(c, body) {
+		return body, false, nil
 	}
 	var requestBody map[string]any
 	if err := decodeOpenAIJSONUseNumber(body, &requestBody); err != nil {
 		return body, false, fmt.Errorf("decode responses Lite request body: %w", err)
+	}
+	if requestBody == nil {
+		// 同上：`null` 不是对象，往 nil map 写 parallel_tool_calls 会 panic。
+		return body, false, nil
 	}
 	changed, err := ensureOpenAIResponsesLiteParallelToolCalls(requestBody, false)
 	if err != nil || !changed {
@@ -291,11 +324,15 @@ func normalizeOpenAIResponsesLiteParallelToolCallsPayload(body []byte) ([]byte, 
 // entry point used by HTTP, WS and bridge paths. OAuth accounts additionally
 // need namespace/tool lowering; both account types pin parallel_tool_calls=false.
 func normalizeOpenAIResponsesLitePayloadForAccount(body []byte, account *Account) ([]byte, bool, error) {
+	return normalizeOpenAIResponsesLitePayloadForAccountCtx(nil, body, account)
+}
+
+func normalizeOpenAIResponsesLitePayloadForAccountCtx(c *gin.Context, body []byte, account *Account) ([]byte, bool, error) {
 	if account == nil || !account.IsOpenAI() {
 		return body, false, nil
 	}
 	if account.IsOpenAIOAuthLike() {
 		return normalizeOpenAIResponsesLiteToolsPayload(body)
 	}
-	return normalizeOpenAIResponsesLiteParallelToolCallsPayload(body)
+	return normalizeOpenAIResponsesLiteParallelToolCallsPayloadCtx(c, body)
 }

@@ -2,7 +2,10 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +22,18 @@ const (
 	// AuditAuthMethodJWT / AuditAuthMethodAdminAPIKey 与 auth 中间件写入的 auth_method 对齐。
 	AuditAuthMethodJWT         = "jwt"
 	AuditAuthMethodAdminAPIKey = "admin_api_key"
-	AuditAuthMethodPasskey     = "passkey"
+	// AuditAuthMethodScopedAdminAPIKey 是受限管理密钥（adm_sc_）的认证方式。
+	// 与旧版全权 admin_api_key 分开登记：前者是显式授权、可过期/轮换/IP 限制的
+	// 自动化身份，后者是常驻全权的历史后门路径（默认拒绝）。
+	AuditAuthMethodScopedAdminAPIKey = "admin_scoped_api_key"
+	// AuditAuthMethodUserAPIKey 是用户个人接口密钥（uak_）的认证方式。
+	// 免浏览器会话指纹限制，仅覆盖用户端非账户安全类接口，始终受独立限流与审计约束。
+	AuditAuthMethodUserAPIKey = "user_api_key"
+	AuditAuthMethodPasskey    = "passkey"
+	// AuditAuthMethodPassword / AuditAuthMethodOAuth 用于登录事件：
+	// 密码/邮箱登录与第三方（OAuth / 扫码 / OIDC / 钉钉 / 微信）登录分开检索。
+	AuditAuthMethodPassword = "password"
+	AuditAuthMethodOAuth    = "oauth"
 
 	// auditRequestBodyMaxBytes 请求体脱敏后入库的最大长度（字节），超出截断。
 	auditRequestBodyMaxBytes = 16 * 1024
@@ -35,8 +49,100 @@ const (
 	AuditActionRegister               = "auth.register"
 	AuditActionTokenRefresh           = "auth.token.refresh"
 	AuditActionSessionBindingMismatch = "auth.session_binding.mismatch"
-	AuditActionStepUpVerify           = "auth.step_up.verify"
-	AuditActionAuditLogClear          = "admin.audit_log.clear"
+	// AuditActionSessionBindingRebind 记录一次「刷新时指纹不一致、但只是 IP 变了所以放行并重绑」：
+	// 只带粗粒度标签（浏览器家族/系统家族/IP 家族），不含 IP 与完整 UA。
+	AuditActionSessionBindingRebind = "auth.session_binding.rebind"
+	AuditActionStepUpVerify         = "auth.step_up.verify"
+	AuditActionAuditLogClear        = "admin.audit_log.clear"
+	// AuditActionAdminAuthProbeAlert is written when the admin 401/403 probe
+	// detector crosses its threshold for one source IP. The row carries only
+	// IP, user-agent prefix, hit paths and status-code counts — never header
+	// values or credentials.
+	AuditActionAdminAuthProbeAlert = "admin.auth_probe.alert"
+	// AuditActionRechargeBlockedKeyRotation is written by the key-rotation gate
+	// whenever it rejects a redeem-code, payment-order or crypto-deposit request.
+	// It records user_id / client IP / request path so the operator can measure
+	// the remediation rate after the key-leak incident.
+	AuditActionRechargeBlockedKeyRotation = "user.recharge.blocked_key_rotation"
+	// AuditActionKeyRotationRiskAck is written when a user explicitly acknowledges
+	// the key-leak risk (KEY_ROTATION_RISK_ACK) instead of rotating keys or
+	// adding IP allowlists. extra carries expires_at and the cutoff snapshot.
+	AuditActionKeyRotationRiskAck = "KEY_ROTATION_RISK_ACK"
+	// AuditActionRechargeAllowedRiskAck is written by the gate middleware when a
+	// recharge/redeem request passes only because of a valid risk
+	// acknowledgement, so the operator can reconstruct every "skipped" top-up.
+	AuditActionRechargeAllowedRiskAck = "user.recharge.allowed_key_rotation_risk_ack"
+	// AuditActionAPIKeyAutoDisableIPSharing is written by the gateway IP-sharing
+	// risk control when it disables the keys it observed behind one shared
+	// source. The affected user did not act, so the evidence lives in extra and
+	// actor_user_id stays empty: this row records an automated system action.
+	AuditActionAPIKeyAutoDisableIPSharing = "system.api_key.auto_disable.ip_sharing"
+	// AuditActionAPIKeyRotate is written for both the single-key rotation
+	// (PUT /keys/:id with regenerate_key) and the batch rotation
+	// (POST /keys/batch-rotate). Single requests carry rotate=true; batch
+	// requests carry batch=true plus requested/succeeded/failed counts.
+	// The plaintext key never enters the audit row.
+	AuditActionAPIKeyRotate = "api_key.rotate"
+	// AuditActionAPIKeyUpdate 是编辑 Key（PUT /keys/:id 且未轮换）的动作名。
+	// 名字沿用审计中间件按路由自动推导的值。
+	// API Key 三选一身份校验（密码 / TOTP / Passkey）审计动作。
+	// 创建 / 二次查看的校验结果写在主审计记录的 extra 里（api_key_verification /
+	// api_key_auth_factor）；这里只固定「Passkey 校验」与「二次查看授权」两个
+	// 独立动作名，便于按动作检索。密码、动态码、断言、grant 明文永远不进审计。
+	AuditActionAPIKeyPasskeyVerify   = "api_key.verify.passkey"
+	AuditActionAPIKeyRevealAuthorize = "api_key.reveal.authorize"
+	AuditActionAPIKeyUpdate          = "api_key.update"
+	// AuditActionAPIKeyCreateVerificationSet 是用户修改「创建 API Key 时是否需要验证身份」开关的动作名。
+	// extra 只记因子名 / 结果 / 机器码，以及改前 / 改后的模式标签（auto / on / off），
+	// 密码、动态码、断言、票据永远不进审计。
+	AuditActionAPIKeyCreateVerificationSet = "api_key.create_verification.set"
+	// 用户个人接口密钥（Personal API Key）生命周期与越权访问拦截审计动作：
+	// 只记录脱敏前缀与事件类型，明文密钥永不入库。
+	AuditActionUserPersonalAPIKeyCreate     = "user.personal_api_key.create"
+	AuditActionUserPersonalAPIKeyRegenerate = "user.personal_api_key.regenerate"
+	AuditActionUserPersonalAPIKeyDelete     = "user.personal_api_key.delete"
+	AuditActionUserPersonalAPIKeyForbidden  = "user.personal_api_key.forbidden"
+
+	// 第三方登录（OAuth / 扫码 / 设备登录）与 2FA 挑战的固定动作名。
+	// 与 AuditAuthMethodOAuth / AuditAuthMethodPasskey 配套，让「哪个渠道、
+	// 哪一步、成功还是失败」都能直接从 audit_logs 反查。
+	AuditActionOAuthLoginStart   = "auth.login.oauth.start"
+	AuditActionOAuthLogin        = "auth.login.oauth"
+	AuditActionOAuthRegister     = "auth.register.oauth"
+	AuditActionOAuthBind         = "auth.oauth.bind"
+	AuditActionOAuthPending      = "auth.oauth.pending"
+	AuditActionPasskeyLoginBegin = "auth.login.passkey.begin"
+	AuditActionLogin2FAChallenge = "auth.login.2fa.challenge"
+	// 五分钟 2FA 凭证（two-factor grant）审计动作：
+	//   - grant_used：本次密码登录因为「5 分钟内已验证过 2FA」而跳过动态码；
+	//   - grant_rejected：浏览器带了凭证但已失效/不匹配/存储不可用，本次退回动态码挑战。
+	// 落库记录里只出现 user/ip_hash/ua_hash/剩余秒数/拒绝原因，绝不出现凭证 token。
+	AuditActionLogin2FAGrantUsed     = "auth.login.2fa.grant_used"
+	AuditActionLogin2FAGrantRejected = "auth.login.2fa.grant_rejected"
+
+	// 认证事件结果（写入 audit_logs.extra.result）。
+	AuditResultSuccess         = "success"
+	AuditResultFailure         = "failure"
+	AuditResultPending         = "pending"
+	AuditResultChallengeIssued = "challenge_issued"
+	AuditResultStarted         = "started"
+
+	// 认证失败原因粗分类（写入 audit_logs.extra.reason_class）。
+	AuditFailureClassOAuthState     = "oauth_state"
+	AuditFailureClassOAuthParams    = "oauth_params"
+	AuditFailureClassOAuthProvider  = "oauth_provider"
+	AuditFailureClassOAuthToken     = "oauth_token_exchange"
+	AuditFailureClassOAuthUserInfo  = "oauth_userinfo"
+	AuditFailureClassOAuthEmail     = "oauth_email"
+	AuditFailureClassAccountState   = "account_state"
+	AuditFailureClassBackendMode    = "backend_mode"
+	AuditFailureClassInvitation     = "invitation"
+	AuditFailureClassTwoFactor      = "two_factor"
+	AuditFailureClassPendingSession = "pending_session"
+	AuditFailureClassPassword       = "password"
+	AuditFailureClassRateLimit      = "rate_limit"
+	AuditFailureClassInternal       = "internal_error"
+	AuditFailureClassOther          = "other"
 )
 
 // AuditLog 一条管理面操作审计记录。
@@ -128,12 +234,17 @@ var auditBodySensitiveExactKeys = func() map[string]struct{} {
 		"code", "codes", "pin", "cvv",
 		"authorization", "cookie", "x-api-key",
 		"key",
+		// OAuth 一次性凭证：授权码 / 状态 / nonce / PKCE verifier / 子站跨站票据均不得入库。
+		"state", "nonce", "verifier", "code_verifier", "code_challenge", "email_code", "verify_code",
+		"ticket", "subsite_ticket",
 		// 字符串值内嵌完整凭证的字段：
 		// proxy_key 为 protocol|host|port|username|password 拼接，
 		// custom_key 为用户自设的平台 API Key 明文，
 		// session 为 Ollama Cloud 用量的浏览器会话 Cookie 明文。
 		"proxy_key", "custom_key", "session",
 		"request", CustomUsageExtraKey,
+		// 备份加密配置只应传 age 公钥，但误传私钥时绝不能落入 audit_logs。
+		"age_recipients",
 	}
 	set := make(map[string]struct{}, len(builtin)+len(SensitiveCredentialKeys)+16)
 	for _, k := range builtin {
@@ -231,6 +342,11 @@ func redactAuditValue(value any, depth int) any {
 			out[i] = redactAuditValue(item, depth+1)
 		}
 		return out
+	case string:
+		if strings.Contains(strings.ToUpper(v), "AGE-SECRET-KEY-") {
+			return auditRedactedPlaceholder
+		}
+		return v
 	default:
 		return value
 	}
@@ -250,10 +366,118 @@ func MaskAuditCredential(credential string) string {
 }
 
 // RedactAuditQuery 对 URL query 做轻量脱敏后返回。
+// auditQuerySensitiveSubstrings 需要脱敏的 query 键名片段（对归一化键名做包含匹配）。
+// 认证回调里的 code / state / nonce / verifier 与 token 同级，一律擦除；
+// 归一化后再比较，兼容 api_key / apiKey / x-api-key 等写法。
+var auditQuerySensitiveSubstrings = []string{
+	"token", "secret", "password", "passwd",
+	"apikey", "accesskey", "privatekey", "key",
+	"code", "state", "nonce", "verifier", "otp", "sign",
+}
+
+func isAuditSensitiveQueryKey(key string) bool {
+	normalized := auditNormalizeBodyKey(key)
+	if normalized == "" {
+		return false
+	}
+	for _, sub := range auditQuerySensitiveSubstrings {
+		if strings.Contains(normalized, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// RedactAuditQuery 对 query 做逐键脱敏：
+//   - 敏感键（token/code/state/nonce/verifier/key/secret/otp/sign…）整值替换为 ***；
+//   - 其余键保留（截断超长值），例如 redirect / aff 这类排障需要的字段。
 func RedactAuditQuery(rawQuery string) string {
 	rawQuery = strings.TrimSpace(rawQuery)
 	if rawQuery == "" {
 		return ""
 	}
-	return logredact.RedactText(rawQuery, "api_key", "apikey", "token", "secret", "key")
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil || len(values) == 0 {
+		// 解析不了就退回整串脱敏，宁可过度脱敏也不漏凭证。
+		return logredact.RedactText(rawQuery,
+			"api_key", "apikey", "token", "secret", "key",
+			"code", "state", "nonce", "verifier", "code_verifier", "code_challenge",
+		)
+	}
+	out := make(url.Values, len(values))
+	for key, items := range values {
+		if isAuditSensitiveQueryKey(key) {
+			out.Set(key, "***")
+			continue
+		}
+		for _, item := range items {
+			if len(item) > 512 {
+				item = item[:512] + "...<truncated>"
+			}
+			out.Add(key, item)
+		}
+	}
+	return out.Encode()
+}
+
+// HashAuditEmail 把邮箱转换成不可逆的审计指纹（sha256 前 16 字节 hex）。
+// 认证审计只允许记录脱敏邮箱或指纹，禁止落全量邮箱。
+func HashAuditEmail(email string) string {
+	normalized := strings.ToLower(strings.TrimSpace(email))
+	if normalized == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(normalized))
+	return "sha256:" + hex.EncodeToString(sum[:16])
+}
+
+// ClassifyAuthFailure 把原始失败码（infra error reason / OAuth 错误码）归类成
+// 粗粒度原因分类，便于按类检索「绕过 2FA / 撞库 / 状态失配」等攻击面。
+func ClassifyAuthFailure(reason string, statusCode int) string {
+	normalized := strings.ToLower(strings.TrimSpace(reason))
+	switch {
+	case normalized == "":
+		if statusCode == 429 {
+			return AuditFailureClassRateLimit
+		}
+		if statusCode >= 500 {
+			return AuditFailureClassInternal
+		}
+		return AuditFailureClassOther
+	case strings.Contains(normalized, "state"), strings.Contains(normalized, "csrf"),
+		strings.Contains(normalized, "browser_session"), strings.Contains(normalized, "missing_params"):
+		return AuditFailureClassOAuthState
+	case strings.Contains(normalized, "two_factor"), strings.Contains(normalized, "2fa"),
+		strings.Contains(normalized, "totp"), strings.Contains(normalized, "step_up"):
+		return AuditFailureClassTwoFactor
+	case strings.Contains(normalized, "pending_auth"), strings.Contains(normalized, "pending_oauth"):
+		return AuditFailureClassPendingSession
+	case strings.Contains(normalized, "invitation"):
+		return AuditFailureClassInvitation
+	case strings.Contains(normalized, "backend_mode"):
+		return AuditFailureClassBackendMode
+	case strings.Contains(normalized, "user_not_active"), strings.Contains(normalized, "disabled"),
+		strings.Contains(normalized, "not_active"), strings.Contains(normalized, "frozen"):
+		return AuditFailureClassAccountState
+	case strings.Contains(normalized, "token_exchange"), strings.Contains(normalized, "invalid_grant"):
+		return AuditFailureClassOAuthToken
+	case strings.Contains(normalized, "userinfo"):
+		return AuditFailureClassOAuthUserInfo
+	case strings.Contains(normalized, "email_unverified"), strings.Contains(normalized, "email_not_verified"),
+		strings.Contains(normalized, "missing_email"):
+		return AuditFailureClassOAuthEmail
+	case strings.Contains(normalized, "provider_error"), strings.Contains(normalized, "not_enabled"):
+		return AuditFailureClassOAuthProvider
+	case strings.Contains(normalized, "rate_limit"), strings.Contains(normalized, "too_many"):
+		return AuditFailureClassRateLimit
+	case strings.Contains(normalized, "password"), strings.Contains(normalized, "invalid_credential"),
+		strings.Contains(normalized, "credentials"):
+		return AuditFailureClassPassword
+	case strings.Contains(normalized, "oauth"):
+		return AuditFailureClassOAuthState
+	case statusCode >= 500:
+		return AuditFailureClassInternal
+	default:
+		return AuditFailureClassOther
+	}
 }

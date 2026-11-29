@@ -626,17 +626,62 @@ func TestCryptoAdminPrivateConfigResponseIsNotCacheable(t *testing.T) {
 	require.Equal(t, "no-cache", response.Header().Get("Pragma"))
 }
 
+// The legacy standalone signer surface is still gone: there is no endpoint that
+// unlocks or signs with nothing but an admin session, no backup endpoint and no
+// blind /crypto/sign primitive.
+//
+// The shard endpoints added for the Shamir 2-of-3 signer are NOT that surface:
+// they only accept share A (the server never sees B/C), require an explicit
+// migration call plus a fresh TOTP, and the data key is held by the browser.
+// /signer/unlock is the one explicit unlock call, and it is bounded: it needs
+// the operator share B/C plus a freshly typed code, keeps the reconstructed key
+// only for the 15-minute data-key lease, and a restart seals the vault again.
+// There is no "unlock the vault forever" endpoint.
 func TestCryptoStandaloneSignerSurfaceHasBeenRemoved(t *testing.T) {
 	t.Setenv("CRYPTO_INSTANCE_ENABLED", "true")
 	h := newCryptoRouteHarness(t, activeCryptoAdmin())
+
+	allowedShardRoutes := map[string]bool{
+		"/api/v1/admin/crypto/signer/status":            true,
+		"/api/v1/admin/crypto/signer/risk-notice":       true,
+		"/api/v1/admin/crypto/signer/setup":             true,
+		"/api/v1/admin/crypto/signer/resplit":           true,
+		"/api/v1/admin/crypto/signer/verify-share":      true,
+		"/api/v1/admin/crypto/signer/unlock":            true,
+		"/api/v1/admin/crypto/signer/auto-sweep":        true,
+		"/api/v1/admin/crypto/signer/sweep-destination": true,
+	}
 	for _, route := range h.router.Routes() {
-		require.NotContains(t, route.Path, "/crypto/signer/")
+		if strings.Contains(route.Path, "/crypto/signer/") {
+			require.True(t, allowedShardRoutes[route.Path], "unexpected signer route: %s", route.Path)
+		}
 		require.NotContains(t, route.Path, "/crypto/sign/")
 	}
-	for _, path := range []string{"/api/v1/admin/crypto/signer/unlock", "/api/v1/admin/crypto/signer/backup", "/api/v1/admin/crypto/sign/evm"} {
+	// Unlock exists but a harness without a configured wallet refuses it; it is
+	// never a naked "unlock" that would return 200 with nothing else in place.
+	unlock := cryptoRouteRequest(h.router, http.MethodPost, "/api/v1/admin/crypto/signer/unlock", "", nil, "127.0.0.1:1234", "localhost")
+	require.Equal(t, http.StatusServiceUnavailable, unlock.Code, unlock.Body.String())
+	for _, path := range []string{
+		"/api/v1/admin/crypto/signer/backup",
+		"/api/v1/admin/crypto/sign/evm",
+	} {
 		response := cryptoRouteRequest(h.router, http.MethodPost, path, "", nil, "127.0.0.1:1234", "localhost")
 		require.Equal(t, http.StatusNotFound, response.Code, path)
 	}
+}
+
+func TestCryptoSweepDestinationRouteRequiresVerifiedAcknowledgement(t *testing.T) {
+	t.Setenv("CRYPTO_INSTANCE_ENABLED", "true")
+	h := newCryptoRouteHarness(t, activeCryptoAdmin())
+	// The dedicated destination-change route is registered inside the same
+	// crypto admin group, so it inherits the JWT/HTTPS/operator guards but must
+	// still refuse an unacknowledged request before touching any config.
+	response := cryptoRouteRequestBody(h.router, http.MethodPost, "/api/v1/admin/crypto/signer/sweep-destination", `{}`, "", nil, "127.0.0.1:1234", "localhost")
+	requireCryptoReason(t, response, http.StatusBadRequest, "CRYPTO_SIGNER_RISK_ACK_REQUIRED")
+
+	// An insecure transport is refused before the body is even looked at.
+	insecure := cryptoRouteRequestBody(h.router, http.MethodPost, "/api/v1/admin/crypto/signer/sweep-destination", `{}`, "", nil, "203.0.113.9:443", "kedaya.ai")
+	requireCryptoReason(t, insecure, http.StatusForbidden, "CRYPTO_HTTPS_REQUIRED")
 }
 
 func TestCryptoSensitiveAdminReadsRequireSecureTransport(t *testing.T) {
@@ -848,7 +893,7 @@ func TestCryptoUserRoutesFollowAdminSwitchNotScanGate(t *testing.T) {
 		EncryptionKey:           strings.Repeat("a", 64),
 		EncryptionKeyConfigured: true,
 	}}
-	RegisterCryptoRoutes(v1, handler.NewCryptoHandler(nil, h.settings, nil, nil, userCfg), nil, jwt, nil, nil)
+	RegisterCryptoRoutes(v1, handler.NewCryptoHandler(nil, h.settings, nil, nil, userCfg), nil, jwt, nil, nil, nil)
 
 	// Delegating scans to another host must not 503 the customer endpoint; the
 	// handler's own channel switch decides the answer (no config row here).
@@ -865,7 +910,7 @@ func TestCryptoUserRoutesFollowAdminSwitchNotScanGate(t *testing.T) {
 	t.Setenv("CRYPTO_ADMIN_TEST_MODE", "false")
 	noKeyRouter := gin.New()
 	noKeyV1 := noKeyRouter.Group("/api/v1")
-	RegisterCryptoRoutes(noKeyV1, handler.NewCryptoHandler(nil, h.settings, nil, nil, &config.Config{}), nil, jwt, nil, nil)
+	RegisterCryptoRoutes(noKeyV1, handler.NewCryptoHandler(nil, h.settings, nil, nil, &config.Config{}), nil, jwt, nil, nil, nil)
 	response = cryptoRouteRequest(noKeyRouter, http.MethodGet, "/api/v1/crypto/deposit-addresses", "", nil, "127.0.0.1:1", "localhost")
 	requireCryptoReason(t, response, http.StatusServiceUnavailable, "CRYPTO_DISABLED")
 }

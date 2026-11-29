@@ -37,6 +37,7 @@ const messages: Record<string, string> = {
   'admin.dashboard.hour': 'Hour',
   'admin.usage.failedToLoadUser': 'Failed to load user',
 	'admin.usage.requestId': 'Request ID',
+	'admin.usage.responseMsgId': 'Message ID',
 	'admin.usage.upstreamRequestId': 'Upstream ID',
 	'usage.requestedModel': 'Requested model',
 	'usage.sentUpstreamModel': 'Sent upstream model',
@@ -114,7 +115,14 @@ vi.mock('vue-router', () => ({
 }))
 
 const AppLayoutStub = { template: '<div><slot /></div>' }
+// 列设置现在是筛选卡「更多」菜单里的一项：页面通过 columnMenuItems 交给 UsageFilters 渲染。
+// 桩把这些菜单项画成 usage-column-toggle-<key> 按钮，测试点它就是真实的切换列。
 const UsageFiltersStub = defineComponent({
+  props: {
+    modelValue: { type: Object, default: () => ({}) },
+    columnMenuItems: { type: Array, default: () => [] },
+  },
+  emits: ['update:modelValue', 'date-range-change', 'query', 'refresh', 'reset', 'export', 'export-csv', 'cleanup'],
   setup(_, { expose }) {
     const userKeyword = ref('')
     let userSearchRevision = 0
@@ -129,7 +137,18 @@ const UsageFiltersStub = defineComponent({
     })
     return { userKeyword }
   },
-  template: '<div><span data-test="user-filter-label">{{ userKeyword }}</span><slot name="after-reset" /></div>',
+  template: `
+    <div>
+      <span data-test="user-filter-label">{{ userKeyword }}</span>
+      <button
+        v-for="item in columnMenuItems"
+        :key="item.value"
+        :data-testid="'usage-column-toggle-' + item.value"
+        @click="item.onUpdateChecked?.()"
+      >{{ item.label }}</button>
+      <slot name="after-reset" />
+    </div>
+  `,
 })
 const UsageTableStub = {
   props: ['columns'],
@@ -219,7 +238,7 @@ describe('admin UsageView route filters', () => {
     expect(getById).not.toHaveBeenCalled()
     expect(exportList).not.toHaveBeenCalled()
     expect(vm.activeTab).toBe('usage')
-    expect(vm.visibleColumns.map((column: { key: string }) => column.key)).not.toEqual(expect.arrayContaining(['ip_address', 'endpoint', 'request_id']))
+    expect(vm.visibleColumns.map((column: { key: string }) => column.key)).not.toEqual(expect.arrayContaining(['ip_address', 'endpoint', 'request_id', 'response_msg_id']))
     wrapper.unmount()
   })
 
@@ -622,10 +641,7 @@ describe('admin UsageView request ID column visibility', () => {
       expect.arrayContaining([expect.objectContaining({ key: 'request_id' })]),
     )
 
-    await wrapper.get('button[title="admin.users.columnSettings"]').trigger('click')
-    const requestIdToggle = wrapper.findAll('button').find((button) => button.text() === 'Request ID')
-    expect(requestIdToggle).toBeDefined()
-    await requestIdToggle!.trigger('click')
+    await wrapper.get('[data-testid="usage-column-toggle-request_id"]').trigger('click')
 
     expect(usageTable.props('columns')).toEqual(
       expect.arrayContaining([expect.objectContaining({ key: 'request_id', label: 'Request ID' })]),
@@ -667,10 +683,7 @@ describe('admin UsageView request ID column visibility', () => {
       expect.arrayContaining([expect.objectContaining({ key: 'upstream_request_id' })]),
     )
 
-    await wrapper.get('button[title="admin.users.columnSettings"]').trigger('click')
-    const upstreamToggle = wrapper.findAll('button').find((button) => button.text() === 'Upstream ID')
-    expect(upstreamToggle).toBeDefined()
-    await upstreamToggle!.trigger('click')
+    await wrapper.get('[data-testid="usage-column-toggle-upstream_request_id"]').trigger('click')
 
     expect(usageTable.props('columns')).toEqual(
       expect.arrayContaining([expect.objectContaining({ key: 'upstream_request_id', label: 'Upstream ID' })]),
@@ -916,6 +929,42 @@ describe('admin UsageView model audit export', () => {
 		expect(saveAs).toHaveBeenCalledTimes(1)
 	})
 
+	it('neutralizes spreadsheet formula prefixes in exported response ID columns', async () => {
+		const wrapper = mountRouteFilteredUsageView()
+		vi.advanceTimersByTime(120)
+		await flushPromises()
+		exportList.mockResolvedValueOnce({
+			items: [
+				{
+					id: 99,
+					model: 'claude-opus-5-5',
+					created_at: '2026-08-04T00:00:00Z',
+					request_id: 'client:=CMD|calc',
+					response_request_id: '=HYPERLINK("https://example.com")',
+					client_request_id: '+1+1',
+					response_msg_id: '@SUM(A1:A2)',
+					upstream_request_id: '-upstream',
+				},
+			],
+			total: 1,
+			pages: 1,
+			page_size: 1000,
+		})
+
+		await (wrapper.vm as any).exportToExcel()
+		await flushPromises()
+
+		const row = sheetAddAoa.mock.calls[0][1][0]
+		expect(row.slice(-7, -2)).toEqual([
+			'client:=CMD|calc',
+			'\'=HYPERLINK("https://example.com")',
+			'\'+1+1',
+			'\'@SUM(A1:A2)',
+			'\'-upstream',
+		])
+		wrapper.unmount()
+	})
+
 	it('exports later pages when the backend caps each page at 50', async () => {
 		const wrapper = mountRouteFilteredUsageView()
 		vi.advanceTimersByTime(120)
@@ -928,7 +977,7 @@ describe('admin UsageView model audit export', () => {
 		}))
 		await (wrapper.vm as any).exportToExcel()
 		expect(exportList.mock.calls.map(([params]) => [params.page, params.page_size])).toEqual([
-			[1, 100], [2, 50], [3, 50],
+			[1, 1000], [2, 50], [3, 50],
 		])
 		expect(sheetAddAoa.mock.calls.reduce((total, [, rows]) => total + rows.length, 0)).toBe(101)
 		expect(saveAs).toHaveBeenCalledTimes(1)
@@ -1009,6 +1058,142 @@ describe('admin UsageView refresh window', () => {
     expect(after.start_date).toBe(initial.start_date)
     expect(after.end_date).toBe(initial.end_date)
     expect(list).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+})
+
+// 手动查询：面板改动只落草稿，点「查询」/重置才请求；刷新、导出、清理只读已生效条件。
+describe('admin UsageView manual query', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    Object.keys(routeQuery).forEach((key) => delete routeQuery[key])
+    list.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
+    exportList.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
+    getStats.mockReset().mockResolvedValue({
+      total_requests: 0, total_input_tokens: 0, total_output_tokens: 0,
+      total_cache_tokens: 0, total_tokens: 0, total_cost: 0, total_actual_cost: 0, average_duration_ms: 0,
+    })
+    getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
+    getModelStats.mockReset().mockResolvedValue({ models: [] })
+    listErrorLogs.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
+    getById.mockReset()
+    aoaToSheet.mockClear()
+    sheetAddAoa.mockClear()
+    saveAs.mockClear()
+    xlsxWrite.mockClear()
+  })
+
+  afterEach(() => {
+    Object.keys(routeQuery).forEach((key) => delete routeQuery[key])
+    vi.useRealTimers()
+  })
+
+  const mountView = async () => {
+    const wrapper = mountRouteFilteredUsageView()
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+    // 清掉挂载期请求，只看用户操作产生的请求
+    list.mockClear()
+    getStats.mockClear()
+    getSnapshotV2.mockClear()
+    getModelStats.mockClear()
+    return wrapper
+  }
+
+  it('keeps draft edits local and only requests after the query event', async () => {
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+    const panel = wrapper.findComponent(UsageFiltersStub)
+    const draft = panel.props('modelValue') as Record<string, any>
+
+    draft.model = 'gpt-draft'
+    draft.billing_type = 1
+    await flushPromises()
+
+    expect(vm.filters.model).toBeUndefined()
+    expect(vm.filters.billing_type).toBeNull()
+    expect(list).not.toHaveBeenCalled()
+    expect(getStats).not.toHaveBeenCalled()
+    expect(getSnapshotV2).not.toHaveBeenCalled()
+    expect(getModelStats).not.toHaveBeenCalled()
+
+    vm.pagination.page = 4
+    panel.vm.$emit('query')
+    await flushPromises()
+
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(list).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 1, model: 'gpt-draft', billing_type: 1 }),
+      expect.anything(),
+    )
+    expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ model: 'gpt-draft', billing_type: 1 }))
+    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ model: 'gpt-draft' }))
+    expect(vm.filters.model).toBe('gpt-draft')
+    expect(vm.pagination.page).toBe(1)
+    wrapper.unmount()
+  })
+
+  it('reset clears the draft and immediately queries default conditions', async () => {
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+    const panel = wrapper.findComponent(UsageFiltersStub)
+
+    ;(panel.props('modelValue') as Record<string, any>).model = 'stale-draft'
+    panel.vm.$emit('reset')
+    await flushPromises()
+
+    expect(vm.filters.model).toBeUndefined()
+    expect(vm.draftFilters.model).toBeUndefined()
+    const lastParams = list.mock.calls.at(-1)?.[0] ?? {}
+    expect(lastParams).toEqual(expect.objectContaining({ page: 1, billing_type: null }))
+    expect(lastParams.model).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('exports with applied filters, not unsaved draft values', async () => {
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+    const panel = wrapper.findComponent(UsageFiltersStub)
+
+    ;(panel.props('modelValue') as Record<string, any>).model = 'draft-only'
+    await flushPromises()
+
+    await vm.exportToExcel()
+    await flushPromises()
+    expect(exportList).toHaveBeenCalledWith(
+      expect.not.objectContaining({ model: 'draft-only' }),
+      expect.anything(),
+    )
+
+    exportList.mockClear()
+    panel.vm.$emit('query')
+    await flushPromises()
+    await vm.exportToExcel()
+    await flushPromises()
+    expect(exportList).toHaveBeenCalledWith(
+      expect.objectContaining({ model: 'draft-only' }),
+      expect.anything(),
+    )
+    wrapper.unmount()
+  })
+
+  it('refreshes and cleans up with applied filters while a newer draft is pending', async () => {
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+    const panel = wrapper.findComponent(UsageFiltersStub)
+
+    ;(panel.props('modelValue') as Record<string, any>).model = 'draft-only'
+    await flushPromises()
+
+    vm.refreshData()
+    await flushPromises()
+    expect(list).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ model: 'draft-only' }),
+      expect.anything(),
+    )
+
+    const cleanupDialog = wrapper.findComponent({ name: 'UsageCleanupDialog' })
+    expect(cleanupDialog.props('filters')).toEqual(expect.not.objectContaining({ model: 'draft-only' }))
     wrapper.unmount()
   })
 })

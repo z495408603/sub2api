@@ -8,11 +8,51 @@ import type { MonitorMatrixResponse } from '../src/api/channelMonitorV2'
 import type { UserMonitorListResponse } from '../src/api/channelMonitor'
 import type { UserAvailableChannel } from '../src/api/channels'
 import type { CheckoutInfoResponse, CreateOrderResult, PaymentOrder } from '../src/types/payment'
+import type { KeyRotationGateStatus } from '../src/api/keyRotationGate'
+import type { KeyQueueSnapshot } from '../src/api/keys'
+import type { DepositNetworkStatus } from '../src/api/crypto'
+import type {
+  ChainStatusReport,
+  CryptoConfig,
+  PoolStatus,
+  SweepGate,
+  WalletSecurityStatus,
+  WalletStatus,
+} from '../src/api/admin/crypto'
+import type { SignerRiskNotice, SignerShardStatus } from '../src/api/admin/cryptoSigner'
+import type {
+  ContentModerationConfig,
+  ContentModerationRuntimeStatus,
+} from '../src/api/admin/riskControl'
+import type { UpstreamMonitorOverview } from '../src/api/admin/upstreamMonitor'
 
 const date = new Date('2026-09-17T13:00:00Z')
 const query = (value = '') => new URLSearchParams(value)
 
 describe('local demo API contracts', () => {
+  it('previews operations reads with separate currencies and no business writes', () => {
+    const api = createMockApi(date)
+    const accounts = api.handle('GET', '/api/v1/admin/account-ops/threshold-accounts', query()) as { items: Array<{ unit: string }> }
+    expect(accounts.items.map(account => account.unit)).toContain('CNY')
+    expect(accounts.items.map(account => account.unit)).toContain('USD')
+    expect(api.handle('GET', '/api/v1/admin/ops-automation', query())).toMatchObject({ ramp: { enabled: false }, oauth: expect.any(Array) })
+    expect(api.handle('GET', '/api/v1/admin/channels/operations/snapshot', query())).toMatchObject({ usage: { status: 'ready' }, quality: { data: { rows: expect.any(Array) } } })
+    expect(api.handle('GET', '/api/v1/admin/request-captures', query())).toMatchObject({ items: [], stats: { instance_id: 'local-demo' } })
+    expect(api.handle('GET', '/api/v1/admin/serverless', query())).toMatchObject({ config: { enabled: false } })
+    expect(() => api.handle('PUT', '/api/v1/admin/ops-automation', query(), {})).toThrow()
+    expect(() => api.handle('POST', '/api/v1/admin/ops-automation/reasoning/1/run', query(), {})).toThrow()
+  })
+  it('previews channel drilldown, searched catalogs and empty scopes without allowing channel writes', () => {
+    const api = createMockApi(date)
+    const list = api.handle('GET', '/api/v1/admin/channels', query()) as PaginatedResponse<{ id: number }>
+    expect(list.items).toHaveLength(3)
+    expect(api.handle('GET', '/api/v1/admin/channels/1', query())).toMatchObject({ id: 1, status: 'active' })
+    expect(api.handle('GET', '/api/v1/admin/channels/1/operations', query('membership=unassigned'))).toMatchObject({ accounts: [expect.objectContaining({ upstream_id: 0 })] })
+    expect(api.handle('GET', '/api/v1/admin/channels/1/operations', query('upstream_search=北区'))).toMatchObject({ upstreams: [expect.objectContaining({ id: 101 })], upstream_total: 1 })
+    expect(api.handle('GET', '/api/v1/admin/channels/operations/snapshot', query('channel_id=1&upstream_id=101&dimension=account'))).toMatchObject({ scope: { channel_id: 1, upstream_id: 101, dimension: 'account' }, usage: { data: { total: 4 } }, capacity: { data: { accounts: 4 } } })
+    expect(api.handle('GET', '/api/v1/admin/channels/operations/snapshot', query('channel_id=3'))).toMatchObject({ usage: { data: { rows: [] } }, quality: { data: { rows: [] } }, errors: { data: { rows: [] } }, capacity: { data: { accounts: 0 } } })
+    for (const [method, path] of [['POST', '/api/v1/admin/channels'], ['PUT', '/api/v1/admin/channels/1'], ['DELETE', '/api/v1/admin/channels/1'], ['POST', '/api/v1/admin/channels/1/operations']]) expect(() => api.handle(method, path, query(), {})).toThrow('演示不支持')
+  })
   it('filters admin usage down to one exact second without including its neighbor', () => {
     const api = createMockApi(date)
     const all = api.handle('GET', '/api/v1/admin/usage', query('page_size=100&timezone=UTC')) as PaginatedResponse<AdminUsageLog>
@@ -56,8 +96,8 @@ describe('local demo API contracts', () => {
     const page = api.handle('GET', '/api/v1/keys', query('page=2&page_size=10&sort_by=id&sort_order=asc')) as PaginatedResponse<ApiKey>
     expect(page).toMatchObject({ total: 26, page: 2, pages: 3, page_size: 10 })
     expect(page.items.map(key => key.id)).toEqual([11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
-    expect(page.items.every(key => key.key.startsWith('sk-demo-not-valid-'))).toBe(true)
-    const filtered = api.handle('GET', '/api/v1/keys', query('group_id=1&status=active&search=000001')) as PaginatedResponse<ApiKey>
+    expect(page.items.every(key => key.key_masked.startsWith('sk-demo-'))).toBe(true)
+    const filtered = api.handle('GET', '/api/v1/keys', query('group_id=1&status=active&search=0001')) as PaginatedResponse<ApiKey>
     expect(filtered.items.map(key => key.id)).toEqual([1])
     expect(() => api.handle('GET', '/api/v1/keys', query('page_size=999999'))).toThrow(PreviewError)
   })
@@ -102,7 +142,7 @@ describe('local demo API contracts', () => {
     expect(api.handle('POST', '/api/v1/admin/dashboard/users-usage', query(), { user_ids: users.items.map(item => item.id) })).toMatchObject({ stats: expect.any(Object) })
 
     const keys = api.handle('GET', '/api/v1/admin/keys', query(`user_id=${users.items[0].id}&page_size=100`)) as PaginatedResponse<ApiKey>
-    expect(keys.items.every(item => item.user_id === users.items[0].id && item.key.includes('not-valid'))).toBe(true)
+    expect(keys.items.every(item => item.user_id === users.items[0].id && item.key_masked.includes('****'))).toBe(true)
 
     const usage = api.handle('GET', '/api/v1/admin/usage', query('model=claude&page=1&page_size=8')) as PaginatedResponse<AdminUsageLog>
     expect(usage.items).toHaveLength(8)
@@ -280,6 +320,118 @@ describe('local demo API contracts', () => {
     expect(() => api.handle('GET', '/api/v1/usage', query('timezone=invalid'))).toThrow('时区')
     expect(() => api.handle('GET', '/api/v1/usage', query('start_date=2026-10-01&end_date=2026-09-01'))).toThrow('开始日期')
   })
+
+  it('serves read-only mount contracts for key-rotation gate, deposit network status, crypto, risk control, upstream monitor and admin tables without fetch', () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => { throw new Error('External request forbidden') })
+    try {
+      const api = createMockApi(date)
+
+      // Standard envelope endpoints (direct payload)
+      const activeKeys = api.handle('GET', '/api/v1/keys', query('status=active&page_size=1')) as PaginatedResponse<ApiKey>
+      const gate = api.handle('GET', '/api/v1/user/key-rotation-gate', query()) as KeyRotationGateStatus
+      expect(gate).toMatchObject({
+        enabled: false,
+        required: false,
+        active_key_count: activeKeys.total,
+        compliant_key_count: activeKeys.total,
+        pending_key_count: 0,
+        remediation_path: '/keys',
+      })
+      expect(gate.active_key_count).toBe(23)
+
+      const concurrency = api.handle('GET', '/api/v1/keys/concurrency', query('ids=1,2')) as KeyQueueSnapshot
+      expect(concurrency).toEqual({ queue_policy: { max_waiting: 8, timeout_seconds: 30 }, items: [] })
+
+      // Legacy crypto { data: ... } envelope endpoints
+      const networkStatus = api.handle('GET', '/api/v1/crypto/deposit-network-status', query()) as { data: { networks: DepositNetworkStatus[] } }
+      expect(networkStatus.data.networks.map(n => n.chain)).toEqual(['ethereum', 'bsc', 'polygon'])
+      for (const row of networkStatus.data.networks) {
+        expect(row.expires_at).toBeTypeOf('string')
+        expect(Date.parse(row.expires_at!)).toBeGreaterThan(Date.now())
+      }
+
+      const chainReport = api.handle('GET', '/api/v1/admin/crypto/chains/status', query()) as { data: ChainStatusReport }
+      expect(chainReport.data.summary).toEqual({ enabled: 3, lagging: 0, stalled: 0, error: 0 })
+      expect(chainReport.data.chains.map(c => c.chain)).toEqual(['ethereum', 'bsc', 'polygon'])
+      expect(chainReport.data.chains.every(c => c.nodes.every(n => n.host.endsWith('.example.test')))).toBe(true)
+
+      const cryptoCfg = api.handle('GET', '/api/v1/admin/crypto/config', query()) as { data: CryptoConfig }
+      expect(cryptoCfg.data).toMatchObject({ enabled: true, chains: ['ethereum', 'bsc', 'polygon'], hot_index: 0 })
+      expect(api.handle('GET', '/api/v1/admin/crypto/addresses', query('page=1&page_size=50'))).toEqual({
+        data: { items: [], total: 0, summary: { address_count: 0, deposit_count: 0, credited_total: 0, swept_total: 0 } },
+      })
+      expect(api.handle('GET', '/api/v1/admin/crypto/addresses', query('user_id=1'))).toEqual({ data: [] })
+      expect((api.handle('GET', '/api/v1/admin/crypto/wallet/status', query()) as { data: WalletStatus }).data).toMatchObject({
+        ok: true, configured: true, ready: true, enabled: true, signer_locked: false,
+      })
+      expect((api.handle('GET', '/api/v1/admin/crypto/sweep/readiness', query()) as { data: SweepGate }).data).toMatchObject({
+        ready: true, channel_enabled: true, wallet_ok: true, wallet_ready: true,
+      })
+      expect(api.handle('GET', '/api/v1/admin/crypto/sweep/records', query())).toEqual({ data: [] })
+      expect(api.handle('GET', '/api/v1/admin/crypto/sweep/blocked', query())).toEqual({ data: [] })
+      expect(api.handle('GET', '/api/v1/admin/crypto/sweep/runs', query())).toEqual({ data: [] })
+      expect(api.handle('GET', '/api/v1/admin/crypto/deposits', query('page=1&page_size=50'))).toEqual({
+        data: { items: [], summary: { total: 0, credited: 0, pending: 0, ignored: 0, amount: 0, provisional: 0, revoked: 0 } },
+      })
+      expect(api.handle('GET', '/api/v1/admin/crypto/scan/runs', query())).toEqual({ data: [] })
+      expect((api.handle('GET', '/api/v1/admin/crypto/pool', query()) as { data: PoolStatus }).data).toEqual({
+        free: { evm: 20 }, low_watermark: 5,
+      })
+      expect(api.handle('GET', '/api/v1/admin/crypto/hot-wallet/address', query())).toMatchObject({
+        data: { index: 0, evm: expect.stringMatching(/^0x[0-9a-f]{40}$/), solana: '' },
+      })
+      expect(api.handle('GET', '/api/v1/admin/crypto/hot-wallet', query())).toEqual({ data: [] })
+
+      // Standard-envelope crypto security & signer endpoints
+      expect(api.handle('GET', '/api/v1/admin/crypto/wallet/security', query()) as WalletSecurityStatus).toEqual({
+        enabled: true, initialized: true, locked: false, deposits_paused: false, alert_pending: false,
+      })
+      expect(api.handle('GET', '/api/v1/admin/crypto/signer/status', query()) as SignerShardStatus).toEqual({
+        configured: false, vault_version: 2, locked: false, auto_enabled: false,
+      })
+      expect(api.handle('GET', '/api/v1/admin/crypto/signer/risk-notice', query()) as SignerRiskNotice).toEqual({
+        points: { zh: [], en: [] }, phrases: { zh: '', en: '' }, display_once: false, schemes: [],
+      })
+
+      // Risk control (standard envelope)
+      expect(api.handle('GET', '/api/v1/admin/risk-control/config', query()) as ContentModerationConfig).toMatchObject({
+        engine: 'openai', enabled: false, mode: 'off', worker_count: 4,
+      })
+      expect(api.handle('GET', '/api/v1/admin/risk-control/status', query()) as ContentModerationRuntimeStatus).toMatchObject({
+        engine: 'openai', enabled: false, risk_control_enabled: true, mode: 'off', worker_count: 4,
+      })
+      expect(api.handle('GET', '/api/v1/admin/risk-control/logs', query('page=1&page_size=20'))).toEqual({
+        items: [], total: 0, page: 1, page_size: 20, pages: 0,
+      })
+
+      // Upstream monitor (standard envelope)
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/overview', query()) as UpstreamMonitorOverview).toMatchObject({
+        generated_at: date.toISOString(), total_accounts: 0, open_alerts: 0, currencies: [],
+      })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/accounts', query())).toMatchObject({ items: [], total: 0 })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/rate-changes', query())).toMatchObject({ items: [], total: 0 })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/trend', query('days=14'))).toEqual({ days: 14, points: [] })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/alerts', query())).toMatchObject({ items: [], total: 0 })
+      expect(api.handle('GET', '/api/v1/admin/upstream-monitor/alert-rules', query())).toEqual({ items: [] })
+
+      // Remaining admin mount reads
+      expect(api.handle('GET', '/api/v1/admin/excel-grants', query())).toEqual({ items: [] })
+      expect(api.handle('GET', '/api/v1/admin/system/mihomo', query())).toMatchObject({
+        installed: false, running: false, busy: false, supported: false, phase: 'idle', nodes: 0,
+      })
+      expect(api.handle('GET', '/api/v1/admin/usage/connections', query('page=2&page_size=20'))).toEqual({
+        items: [], has_more: false, page: 2, page_size: 20, retention_days: 7,
+      })
+      expect(api.handle('GET', '/api/v1/admin/affiliates/invites', query())).toMatchObject({ items: [], total: 0 })
+      expect(api.handle('GET', '/api/v1/admin/affiliates/rebates', query())).toMatchObject({ items: [], total: 0 })
+      expect(api.handle('GET', '/api/v1/admin/affiliates/transfers', query())).toMatchObject({ items: [], total: 0 })
+      expect(api.handle('GET', '/api/v1/admin/channel-monitors', query())).toMatchObject({ items: [], total: 0 })
+
+      expect(fetchSpy).not.toHaveBeenCalled()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })
 
 
@@ -361,5 +513,252 @@ describe('local custom usage fixtures', () => {
     const saved = api.handle('PUT', configPath(), query(), body(payload))
     expect(JSON.stringify(saved)).not.toContain('do-not-echo')
     expect(JSON.stringify(api.handle('GET', configPath(), query()))).not.toContain('do-not-echo')
+  })
+  it('supports profile API key creation verification switch, Bark settings and passkeys in preview', () => {
+    const api = createMockApi(date)
+    expect(api.handle('GET', '/api/v1/user/security/verification-factors', query())).toMatchObject({
+      password_available: true,
+      create_verification_required: false,
+      create_verification_mode: 'auto',
+      create_verification_configurable: true,
+      create_verification_default_required: false,
+    })
+
+    // Raising protection to "on" succeeds without verification.
+    expect(api.handle('PUT', '/api/v1/user/security/api-key-create-verification', query(), { mode: 'on' })).toMatchObject({
+      create_verification_required: true,
+      create_verification_mode: 'on',
+      create_verification_configurable: true,
+    })
+
+    // Stepping down without verification is rejected; providing verification succeeds.
+    expect(() => api.handle('PUT', '/api/v1/user/security/api-key-create-verification', query(), { mode: 'auto' })).toThrow(PreviewError)
+    expect(api.handle('PUT', '/api/v1/user/security/api-key-create-verification', query(), {
+      mode: 'auto',
+      verification: { method: 'password', password: 'demo' },
+    })).toMatchObject({
+      create_verification_required: false,
+      create_verification_mode: 'auto',
+    })
+    expect(() => api.handle('PUT', '/api/v1/user/security/api-key-create-verification', query(), { mode: 'invalid' })).toThrow(PreviewError)
+
+    // Bark settings and passkeys load cleanly for the Profile tabs.
+    expect(api.handle('GET', '/api/v1/user/bark', query())).toEqual({ data: { configured: false, enabled: false } })
+    expect(api.handle('PUT', '/api/v1/user/bark', query(), { device_key: 'demo-key', enabled: true })).toEqual({ data: { configured: true, enabled: true } })
+    expect(api.handle('GET', '/api/v1/user/bark', query())).toEqual({ data: { configured: true, enabled: true } })
+    expect(api.handle('PUT', '/api/v1/user/bark', query(), { device_key: '', enabled: false })).toEqual({ data: { configured: false, enabled: false } })
+    expect(api.handle('GET', '/api/v1/user/passkeys', query())).toEqual([])
+  })
+
+  it('serves /v1beta/models for gemini-cli connectivity check using x-goog-api-key', () => {
+    const api = createMockApi(date)
+    const created = api.handle('POST', '/api/v1/keys', query(), { name: 'Gemini Key', group_id: 3 }) as ApiKey & { key: string }
+    const models = api.handle('GET', '/v1beta/models', query(), {}, { 'x-goog-api-key': created.key }) as {
+      models: Array<{ name: string }>
+      data: Array<{ id: string }>
+    }
+    expect(models.data.map(m => m.id)).toEqual(['gemini-2.5-pro', 'gemini-2.5-flash'])
+    expect(models.models.map(m => m.name)).toEqual(['models/gemini-2.5-pro', 'models/gemini-2.5-flash'])
+  })
+
+  it('serves payment dashboard, plugins, traffic, security, prompt-audit, ip-risk, ip-audit and pending oauth exchange fixtures', () => {
+    const api = createMockApi(date)
+
+    expect(api.handle('GET', '/api/v1/admin/payment/dashboard', query('days=7'))).toMatchObject({
+      today_amount: expect.any(Object),
+      total_amount: expect.any(Object),
+      avg_amount: expect.any(Object),
+      daily_series: expect.any(Array),
+      payment_methods: expect.any(Array),
+      top_users: expect.any(Object),
+    })
+
+    const plugins = api.handle('GET', '/api/v1/admin/plugins', query()) as Array<{ compatibility: { status: string }; bindings: unknown[] }>
+    expect(Array.isArray(plugins)).toBe(true)
+    expect(plugins[0]?.compatibility?.status).toBe('compatible')
+    expect(Array.isArray(plugins[0]?.bindings)).toBe(true)
+
+    expect(api.handle('GET', '/api/v1/usage/traffic', query('period=month'))).toMatchObject({
+      requests: expect.any(Number),
+      trend: expect.any(Array),
+      items: expect.any(Array),
+    })
+    expect(api.handle('GET', '/api/v1/admin/usage/traffic', query('period=day'))).toMatchObject({
+      period: 'day',
+      trend: expect.any(Array),
+      items: expect.any(Array),
+    })
+    expect(Array.isArray(api.handle('GET', '/api/v1/usage/traffic/keys', query()))).toBe(true)
+    expect(Array.isArray(api.handle('GET', '/api/v1/admin/usage/traffic/keys', query()))).toBe(true)
+    expect(api.handle('GET', '/api/v1/admin/usage/traffic/health', query())).toMatchObject({
+      status: 'ok',
+      storage_available: true,
+    })
+
+    expect(api.handle('GET', '/api/v1/admin/security-penalties/config', query())).toMatchObject({
+      group_ids: expect.any(Array),
+      exempt_user_ids: expect.any(Array),
+    })
+    expect(api.handle('GET', '/api/v1/admin/security-penalties/events', query())).toMatchObject({ items: expect.any(Array), total: 0 })
+    expect(api.handle('GET', '/api/v1/user/security/summary', query())).toMatchObject({ restricted: false, states: [] })
+    expect(api.handle('GET', '/api/v1/user/security/events', query())).toMatchObject({ items: expect.any(Array), total: 0 })
+
+    expect(api.handle('GET', '/api/v1/admin/prompt-audit/config', query())).toMatchObject({ effective_mode: 'off', endpoints: [] })
+    expect(api.handle('GET', '/api/v1/admin/prompt-audit/runtime', query())).toMatchObject({
+      queue: expect.objectContaining({ active: 0, queued: 0 }),
+      endpoints: {},
+    })
+    expect(api.handle('GET', '/api/v1/admin/prompt-audit/events', query())).toMatchObject({ items: [], total: 0 })
+
+    expect(api.handle('GET', '/api/v1/admin/settings/ip-risk', query())).toMatchObject({
+      health: { redis_available: true, emergency_disabled: false, config_error: '' },
+      config: expect.objectContaining({ whitelist: expect.any(Array) }),
+    })
+    expect(api.handle('GET', '/api/v1/admin/settings/ip-risk/events', query())).toMatchObject({ items: [] })
+    expect(api.handle('GET', '/api/v1/admin/settings/ip-risk/bans', query())).toEqual({ items: [] })
+    expect(api.handle('GET', '/api/v1/admin/settings/ip-risk/anonymous-bans', query())).toEqual({ items: [] })
+    expect(api.handle('GET', '/api/v1/admin/settings/ip-audit', query())).toMatchObject({
+      items: [],
+      sources: expect.arrayContaining([expect.objectContaining({ id: 'anonymous_api' })]),
+    })
+
+    expect(api.handle('POST', '/api/v1/auth/oauth/pending/exchange', query(), {})).toEqual({
+      error: 'invitation_required',
+      resolved_email: 'preview@example.test',
+    })
+  })
+
+  it('serves subsite auth ticket/exchange, owner console APIs, and super-admin subsite APIs', () => {
+    const api = createMockApi(date)
+
+    expect(
+      api.handle('POST', '/api/v1/auth/subsite-ticket', query(), {
+        subsite_domain: 'partner.example.test',
+        redirect: '/keys',
+      }),
+    ).toMatchObject({
+      ticket: expect.any(String),
+      subsite_domain: 'partner.example.test',
+      callback_url: expect.stringContaining('https://partner.example.test/auth/subsite-callback#ticket='),
+    })
+    expect(() =>
+      api.handle('POST', '/api/v1/auth/subsite-ticket', query(), { subsite_domain: 'unknown.example.test' }),
+    ).toThrow(PreviewError)
+
+    expect(api.handle('POST', '/api/v1/auth/subsite-exchange', query(), { ticket: 'demo-ticket' })).toMatchObject({
+      access_token: expect.any(String),
+      user: expect.objectContaining({ owns_subsite: true }),
+    })
+    expect(() => api.handle('POST', '/api/v1/auth/subsite-exchange', query(), { ticket: 'expired' })).toThrow(PreviewError)
+
+    expect(api.handle('GET', '/api/v1/subsite-admin/overview', query())).toMatchObject({
+      subsite: expect.objectContaining({ id: 101, status: 'active' }),
+      wallet: expect.objectContaining({ available_commission: expect.any(Number) }),
+    })
+    expect(api.handle('GET', '/api/v1/subsite-admin/domains', query())).toMatchObject({
+      items: expect.any(Array),
+      cname_target: 'cname.example.test',
+    })
+    const addedDomain = api.handle('POST', '/api/v1/subsite-admin/domains', query(), { domain: 'extra.example.test' }) as { id: number }
+    expect(api.handle('POST', `/api/v1/subsite-admin/domains/${addedDomain.id}/verify-dns`, query(), {})).toMatchObject({
+      verified: true,
+      domain: { status: 'dns_verified', cert_status: 'pending_dns' },
+    })
+    expect(api.handle('POST', `/api/v1/subsite-admin/domains/${addedDomain.id}/check-cname`, query(), {})).toMatchObject({
+      matched: true,
+      target_configured: true,
+      cname_target: 'cname.example.test',
+    })
+    expect(api.handle('POST', '/api/v1/subsite-admin/domains/205/check-https', query(), {})).toMatchObject({
+      reachable: true,
+      cert_status: 'active',
+    })
+    expect(api.handle('GET', '/api/v1/admin/subsites/config', query())).toMatchObject({
+      cname_target: 'cname.example.test',
+      db_cname_target: 'cname.example.test',
+    })
+    expect(api.handle('PUT', '/api/v1/admin/subsites/config', query(), { cname_target: 'edge.example.test' })).toMatchObject({
+      cname_target: 'edge.example.test',
+      db_cname_target: 'edge.example.test',
+    })
+    expect(() => api.handle('PUT', '/api/v1/admin/subsites/config', query(), { cname_target: '127.0.0.1' })).toThrow(PreviewError)
+    expect(api.handle('GET', '/api/v1/subsite-admin/groups', query())).toMatchObject({ items: expect.any(Array) })
+    expect(api.handle('GET', '/api/v1/subsite-admin/users', query())).toMatchObject({ total: 2 })
+    expect(api.handle('GET', '/api/v1/subsite-admin/tickets', query())).toMatchObject({ total: 1 })
+    expect(
+      api.handle('POST', '/api/v1/subsite-admin/tickets', query(), {
+        subject: '申请调整分站额度',
+        content: '请协助核验新域名证书状态',
+      }),
+    ).toMatchObject({
+      subject: '申请调整分站额度',
+      status: 'open',
+    })
+    expect(api.handle('GET', '/api/v1/subsite-admin/tickets', query('search=申请调整'))).toMatchObject({ total: 1 })
+    expect(api.handle('GET', '/api/v1/subsite-admin/tickets', query('search=no-match-xyz'))).toMatchObject({ total: 0 })
+    expect(api.handle('GET', '/api/v1/subsite-admin/commission-ledger', query('search=demo-req-801'))).toMatchObject({ total: 1 })
+    expect(api.handle('POST', '/api/v1/subsite-admin/redeem-codes', query(), { value: 5, count: 2, funding_source: 'balance' })).toMatchObject({
+      total_deducted: 10,
+      codes: expect.any(Array),
+    })
+
+    expect(api.handle('GET', '/api/v1/admin/subsites', query())).toMatchObject({
+      total: 2,
+      items: expect.arrayContaining([
+        expect.objectContaining({ id: 101, dns_verified_domains_count: 2 }),
+        expect.objectContaining({ id: 102, dns_verified_domains_count: 1 }),
+      ]),
+    })
+    expect(api.handle('GET', '/api/v1/admin/subsites/config', query())).toMatchObject({
+      awaiting_domains_count: 3,
+    })
+    expect(api.handle('GET', '/api/v1/admin/subsites', query('awaiting_domains=true'))).toMatchObject({
+      total: 2,
+    })
+    // Re-verifying an already active domain preserves active status and active cert_status even with auto_approve_domains=false
+    expect(api.handle('POST', '/api/v1/subsite-admin/domains/201/verify-dns', query(), {})).toMatchObject({
+      verified: true,
+      domain: { id: 201, status: 'active', cert_status: 'active' },
+    })
+    api.handle('PUT', '/api/v1/admin/subsites/101/policy', query(), {
+      rebate_mode: 'spread_only',
+      max_markup_ratio: 3,
+      commission_freeze_days: 7,
+      auto_approve_domains: true,
+    })
+    const autoDomain = api.handle('POST', '/api/v1/subsite-admin/domains', query(), { domain: 'auto.example.test' }) as { id: number }
+    expect(api.handle('POST', `/api/v1/subsite-admin/domains/${autoDomain.id}/verify-dns`, query(), {})).toMatchObject({
+      verified: true,
+      domain: { status: 'active', cert_status: 'pending_cert' },
+    })
+    expect(api.handle('POST', '/api/v1/admin/subsites/102/approve', query(), {})).toMatchObject({ status: 'active' })
+    expect(api.handle('GET', '/api/v1/admin/subsites/distributable-groups', query())).toMatchObject({ items: expect.any(Array) })
+    const adminGroups = (api.handle('GET', '/api/v1/admin/subsites/distributable-groups', query()) as { items: Array<{ group_id: number }> }).items
+    expect(
+      api.handle('PUT', '/api/v1/admin/subsites/distributable-groups/batch', query(), {
+        items: adminGroups.slice(0, 2).map((g) => ({
+          group_id: g.group_id,
+          subsite_distributable: true,
+          subsite_min_rate_multiplier: null,
+        })),
+      }),
+    ).toMatchObject({ updated_count: Math.min(2, adminGroups.length) })
+    const ownerGroups = (api.handle('GET', '/api/v1/subsite-admin/groups', query()) as { items: Array<{ group_id: number; group_name: string; floor_rate_multiplier: number }> }).items
+    expect(
+      api.handle('PUT', '/api/v1/subsite-admin/groups/batch', query(), {
+        items: ownerGroups.slice(0, 2).map((g, idx) => ({
+          group_id: g.group_id,
+          enabled: true,
+          display_name: g.group_name,
+          description: '',
+          rate_multiplier: g.floor_rate_multiplier,
+          sort_order: idx === 0 ? 7 : 0,
+        })),
+      }),
+    ).toMatchObject({ updated_count: Math.min(2, ownerGroups.length) })
+    const refreshedOwnerGroups = (api.handle('GET', '/api/v1/subsite-admin/groups', query()) as { items: Array<{ group_id: number; sort_order: number }> }).items
+    expect(refreshedOwnerGroups.find((g) => g.group_id === ownerGroups[0].group_id)?.sort_order).toBe(7)
+    expect(api.handle('GET', '/api/v1/admin/subsites/ledger', query('search=demo-req-802'))).toMatchObject({ total: 1 })
+    expect(api.handle('GET', '/api/v1/admin/subsites/audit-logs', query('search=subsite.ticket.create'))).toMatchObject({ total: 1 })
   })
 })

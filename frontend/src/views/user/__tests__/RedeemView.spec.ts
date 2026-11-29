@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import RedeemView from '../RedeemView.vue'
+import Select from '@/components/common/Select.vue'
 
 const { redeem, getHistory, refreshUser, fetchActiveSubscriptions, showError, showWarning, showSuccess, authStoreState } = vi.hoisted(() => ({
   redeem: vi.fn(),
@@ -17,6 +18,33 @@ vi.mock('@/api', () => ({
   redeemAPI: { redeem, getHistory },
   authAPI: { getPublicSettings: vi.fn().mockResolvedValue({}) },
 }))
+// The key-rotation gate is a separate concern (its own spec); page specs only
+// need a stable, non-required gate so the page renders normally.
+const keyRotationGateMock = vi.hoisted(() => ({ requiredRef: null as any, statusRef: null as any }))
+vi.mock('@/composables/useKeyRotationGate', async () => {
+  const { ref } = await import('vue')
+  keyRotationGateMock.requiredRef = ref(false)
+  keyRotationGateMock.statusRef = ref(null)
+  return {
+    useKeyRotationGate: () => ({
+      required: keyRotationGateMock.requiredRef,
+      status: keyRotationGateMock.statusRef,
+      refresh: vi.fn(),
+    }),
+    resetKeyRotationGate: vi.fn(),
+    markKeyRotationRequired: vi.fn(),
+    ensureKeyRotationGate: vi.fn(),
+  }
+})
+// Keep the real code/reason matching so page specs can exercise a blocked response.
+vi.mock('@/api/keyRotationGate', async () => {
+  const codes = await vi.importActual<typeof import('@/api/keyRotationGateCodes')>('@/api/keyRotationGateCodes')
+  return {
+    ...codes,
+    isKeyRotationRequiredError: codes.isKeyRotationRequiredPayload,
+    keyRotationGateAPI: { getStatus: vi.fn() },
+  }
+})
 vi.mock('@/stores/auth', async () => {
   const { reactive } = await import('vue')
   const state = reactive({ user: { balance: 10, concurrency: 2 }, refreshUser })
@@ -42,6 +70,9 @@ const mountRedeemView = () => {
       stubs: {
         AppLayout: { template: '<div><slot /></div>' },
         Icon: true,
+        // Rendered for real in KeyRotationGateNotice.spec; here only its presence matters
+        // (the real UButton needs a router that this page spec does not install).
+        KeyRotationGateNotice: { template: '<div data-testid="key-rotation-gate-notice"><button data-testid="key-rotation-gate-action" /></div>' },
       },
     },
   })
@@ -83,8 +114,10 @@ describe('RedeemView refresh after redemption', () => {
     'keeps a successful %s redemption when profile refresh fails', async (type) => {
       redeem.mockResolvedValue({ type, value: 20, id: 1, code: 'REDEEM-CODE', status: 'used' })
       refreshUser.mockRejectedValue({ status: 503, message: 'Service unavailable' })
+      // Backend only ever returns a mask for history rows: real plaintext is
+      // shown once at generation time and never again.
       getHistory.mockResolvedValueOnce({ items: [], total: 0 }).mockResolvedValueOnce({ total: 1, items: [{
-        id: 1, code: 'REDEEM-CODE', type, value: 20, used_at: '2026-03-08T00:00:00Z',
+        id: 1, code: 'REDEEM****', type, value: 20, used_at: '2026-03-08T00:00:00Z',
       }] })
 
       const wrapper = await submitCode()
@@ -105,7 +138,7 @@ describe('RedeemView refresh after redemption', () => {
       expect((wrapper.get('input#code').element as HTMLInputElement).value).toBe('')
       expect((wrapper.get('input#code').element as HTMLInputElement).disabled).toBe(false)
       expect(getHistory).toHaveBeenCalledTimes(2)
-      expect(wrapper.text()).toContain('REDEEM-C...')
+      expect(wrapper.text()).toContain('REDEEM****')
       if (type === 'subscription') {
         expect(fetchActiveSubscriptions).toHaveBeenCalledWith(true)
       } else {
@@ -172,11 +205,18 @@ describe('RedeemView refresh after redemption', () => {
     await button('pagination.previous').trigger('click')
     await flushPromises()
     expect(getHistory).toHaveBeenLastCalledWith(1, 20)
-    expect(wrapper.findAll('select option').map(o => o.text())).toEqual(['20', '50', '100'])
-    await wrapper.get('select').setValue('50')
+    const pageSizeSelect = () => wrapper.findComponent(Select)
+    expect(pageSizeSelect().props('options')).toEqual([
+      { value: 20, label: '20' },
+      { value: 50, label: '50' },
+      { value: 100, label: '100' }
+    ])
+    pageSizeSelect().vm.$emit('update:modelValue', 50)
+    pageSizeSelect().vm.$emit('change', 50)
     await flushPromises()
     expect(getHistory).toHaveBeenLastCalledWith(1, 50)
-    await wrapper.get('select').setValue('100')
+    pageSizeSelect().vm.$emit('update:modelValue', 100)
+    pageSizeSelect().vm.$emit('change', 100)
     await flushPromises()
     await button('pagination.next').trigger('click')
     await flushPromises()
@@ -202,12 +242,15 @@ describe('RedeemView refresh after redemption', () => {
     await flushPromises()
     let rejectRequest!: (error: Error) => void
     getHistory.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRequest = reject }))
-    await wrapper.get('select').setValue('50')
+    const pageSizeSelect = () => wrapper.findComponent(Select)
+    pageSizeSelect().vm.$emit('update:modelValue', 50)
+    pageSizeSelect().vm.$emit('change', 50)
+    await flushPromises()
     expect(getHistory).toHaveBeenLastCalledWith(1, 50)
     expect(button('pagination.next').attributes('disabled')).toBeDefined()
     rejectRequest(new Error('Network error'))
     await flushPromises()
-    expect(wrapper.get('select').element.value).toBe('20')
+    expect(pageSizeSelect().props('modelValue')).toBe(20)
     expect(wrapper.text()).toContain('OLD-ROWS')
     expect(wrapper.text()).toContain('61')
     expect(button('pagination.previous').attributes('disabled')).toBeUndefined()
@@ -216,10 +259,11 @@ describe('RedeemView refresh after redemption', () => {
     await button('pagination.next').trigger('click')
     await flushPromises()
     expect(getHistory).toHaveBeenLastCalledWith(3, 20)
-    await wrapper.get('select').setValue('50')
+    pageSizeSelect().vm.$emit('update:modelValue', 50)
+    pageSizeSelect().vm.$emit('change', 50)
     await flushPromises()
     expect(getHistory).toHaveBeenLastCalledWith(1, 50)
-    expect(wrapper.get('select').element.value).toBe('50')
+    expect(pageSizeSelect().props('modelValue')).toBe(50)
     expect(button('pagination.previous').attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
@@ -236,7 +280,9 @@ describe('RedeemView refresh after redemption', () => {
       id: 2, code: 'NEW-ROWS', type: 'balance', value: 30, used_at: '2026-03-08T00:00:00Z',
     }], total: 61 })
     // Force overlapping requests to exercise responses arriving out of order.
-    await wrapper.get('select').setValue('50')
+    const pageSizeSelect = () => wrapper.findComponent(Select)
+    pageSizeSelect().vm.$emit('update:modelValue', 50)
+    pageSizeSelect().vm.$emit('change', 50)
     await flushPromises()
     const button = (text: string) => wrapper.findAll('button').find(b => b.text() === text)!
     await button('pagination.next').trigger('click')
@@ -248,12 +294,12 @@ describe('RedeemView refresh after redemption', () => {
       rejectOld(new Error('Stale network error'))
     }
     await flushPromises()
-    expect(wrapper.get('select').element.value).toBe('50')
+    expect(pageSizeSelect().props('modelValue')).toBe(50)
     expect(wrapper.text()).toContain('NEW-ROWS')
     expect(wrapper.text()).toContain('61')
     expect(button('pagination.previous').attributes('disabled')).toBeUndefined()
     expect(button('pagination.next').attributes('disabled')).toBeDefined()
-    expect(wrapper.get('select').attributes('disabled')).toBeUndefined()
+    expect(pageSizeSelect().props('disabled')).toBe(false)
     expect(showError).not.toHaveBeenCalled()
     await button('pagination.previous').trigger('click')
     await flushPromises()
@@ -387,21 +433,22 @@ describe('RedeemView refresh after redemption', () => {
   })
 
   it('keeps loaded history rows visible while refreshing after a successful redemption', async () => {
-    const row = { id: 1, code: 'PREVIOUS-CODE', type: 'balance', value: 4, used_at: '2026-03-08T00:00:00Z' }
+    // History rows render the mask only: the backend never returns plaintext.
+    const row = { id: 1, code: 'PREVIOUS****', type: 'balance', value: 4, used_at: '2026-03-08T00:00:00Z' }
     getHistory.mockResolvedValueOnce({ items: [row], total: 1 })
     let resolveHistory!: (value: unknown) => void
     getHistory.mockImplementationOnce(() => new Promise((resolve) => { resolveHistory = resolve }))
     const wrapper = await submitCode()
 
     expect(wrapper.get('[data-testid="redeem-history"]').attributes('aria-busy')).toBe('true')
-    expect(wrapper.get('[data-testid="redeem-history"]').text()).toContain('PREVIOUS...')
+    expect(wrapper.get('[data-testid="redeem-history"]').text()).toContain('PREVIOUS****')
     expect(document.body.querySelector('[data-testid="redeem-result-modal-content"]')).not.toBeNull()
     expect(redeem).toHaveBeenCalledTimes(1)
 
     resolveHistory({ items: [row], total: 2 })
     await flushPromises()
     expect(wrapper.get('[data-testid="redeem-history"]').attributes('aria-busy')).toBe('false')
-    expect(wrapper.get('[data-testid="redeem-history"]').text()).toContain('PREVIOUS...')
+    expect(wrapper.get('[data-testid="redeem-history"]').text()).toContain('PREVIOUS****')
     wrapper.unmount()
   })
 
@@ -415,5 +462,124 @@ describe('RedeemView refresh after redemption', () => {
     expect(showError).toHaveBeenCalledWith('redeem.historyLoadFailed')
     expect(showError).not.toHaveBeenCalledWith('redeem.redeemFailed')
     wrapper.unmount()
+  })
+})
+
+describe('RedeemView key rotation gate', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    for (const request of [redeem, getHistory, refreshUser, fetchActiveSubscriptions]) request.mockReset()
+    getHistory.mockResolvedValue({ items: [], total: 0 })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    for (const wrapper of mountedWrappers.splice(0)) wrapper.unmount()
+    keyRotationGateMock.requiredRef.value = false
+    keyRotationGateMock.statusRef.value = null
+    vi.restoreAllMocks()
+  })
+
+  it('replaces the redeem form with the remediation card when blocked', async () => {
+    keyRotationGateMock.requiredRef.value = true
+    keyRotationGateMock.statusRef.value = {
+      enabled: true,
+      required: true,
+      cutoff: '2026-11-21T00:00:00+08:00',
+      active_key_count: 2,
+      compliant_key_count: 0,
+      pending_key_count: 2,
+      reason: 'rotation_required',
+      error_code: 'KEY_ROTATION_REQUIRED',
+      remediation_path: '/keys',
+    }
+    const wrapper = mountRedeemView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="key-rotation-gate-notice"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="key-rotation-gate-action"]').exists()).toBe(true)
+    expect(wrapper.find('form').exists()).toBe(false)
+  })
+
+  it('does not report a business failure when the redeem call is blocked by the gate', async () => {
+    redeem.mockRejectedValue({
+      status: 403,
+      reason: 'KEY_ROTATION_REQUIRED',
+      metadata: { error_code: 'KEY_ROTATION_REQUIRED' },
+    })
+    const wrapper = await submitCode()
+
+    expect(redeem).toHaveBeenCalledTimes(1)
+    expect(showError).not.toHaveBeenCalledWith('redeem.redeemFailed')
+    expect(wrapper.text()).not.toContain('redeem.redeemFailed')
+  })
+
+  it('does not toast a history load failure when the gate blocks the history read', async () => {
+    getHistory.mockRejectedValue({
+      status: 403,
+      reason: 'KEY_ROTATION_REQUIRED',
+      metadata: { error_code: 'KEY_ROTATION_REQUIRED' },
+    })
+    mountRedeemView()
+    await flushPromises()
+
+    expect(showError).not.toHaveBeenCalledWith('redeem.historyLoadFailed')
+  })
+})
+
+describe('RedeemView balance history and negative balance', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    for (const request of [redeem, getHistory, refreshUser, fetchActiveSubscriptions]) request.mockReset()
+    if (authStoreState.instance) authStoreState.instance.user = { balance: 10, concurrency: 2 }
+    redeem.mockResolvedValue({ type: 'balance', value: 20, id: 1, code: 'REDEEM-CODE', status: 'used' })
+    getHistory.mockResolvedValue({ items: [], total: 0 })
+    refreshUser.mockImplementation(async () => authStoreState.instance.user)
+    fetchActiveSubscriptions.mockResolvedValue([])
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    for (const wrapper of mountedWrappers.splice(0)) wrapper.unmount()
+    vi.restoreAllMocks()
+  })
+
+  it('explains a negative balance instead of leaving a bare minus sign', async () => {
+    authStoreState.instance.user = { balance: -4.7, concurrency: 2 }
+
+    const wrapper = mountRedeemView()
+    await flushPromises()
+
+    const notice = wrapper.get('[data-testid="negative-balance-notice"]')
+    expect(notice.text()).toContain('redeem.negativeBalanceTitle')
+    expect(notice.text()).toContain('redeem.negativeBalanceNotice')
+  })
+
+  it('does not show the negative-balance notice for a normal balance', async () => {
+    const wrapper = mountRedeemView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="negative-balance-notice"]').exists()).toBe(false)
+  })
+
+  it('shows a chain claw-back as a negative balance row with its reason, not as a redeem code', async () => {
+    getHistory.mockResolvedValueOnce({
+      total: 1,
+      items: [{
+        id: 9, code: '****', type: 'crypto_revoke', value: -6.7, status: 'used',
+        used_at: '2026-11-22T10:00:30Z', created_at: '2026-11-22T10:00:30Z',
+        notes: '链上充值未最终确认已回滚'
+      }]
+    })
+
+    const wrapper = mountRedeemView()
+    await flushPromises()
+
+    const history = wrapper.get('[data-testid="redeem-history"]')
+    expect(history.text()).toContain('redeem.balanceRevokedCrypto')
+    expect(history.text()).toContain('-$6.70')
+    expect(history.text()).toContain('链上充值未最终确认已回滚')
+    // The synthetic ledger row has no redeem code; never render a bare mask.
+    expect(history.text()).not.toContain('****')
   })
 })

@@ -14,6 +14,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/paymentproviderinstance"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/payment/provider"
 )
@@ -78,6 +79,7 @@ type CreateOrderRequest struct {
 	ClientIP        string
 	IsMobile        bool
 	IsWeChatBrowser bool
+	SrcScheme       string
 	SrcHost         string
 	SrcURL          string
 	ReturnURL       string
@@ -124,17 +126,19 @@ type OrderListParams struct {
 }
 
 type RefundPlan struct {
-	OrderID         int64
-	Order           *dbent.PaymentOrder
-	RefundAmount    float64
-	GatewayAmount   float64
-	Reason          string
-	Force           bool
-	DeductBalance   bool
-	DeductionType   string
-	BalanceToDeduct float64
-	SubDaysToDeduct int
-	SubscriptionID  int64
+	OrderID             int64
+	Order               *dbent.PaymentOrder
+	RefundAmount        float64
+	PriorRefundedAmount float64
+	RefundEventID       string
+	GatewayAmount       float64
+	Reason              string
+	Force               bool
+	DeductBalance       bool
+	DeductionType       string
+	BalanceToDeduct     float64
+	SubDaysToDeduct     int
+	SubscriptionID      int64
 }
 
 type RefundResult struct {
@@ -200,6 +204,8 @@ type PaymentService struct {
 	resumeService            *PaymentResumeService
 	affiliateService         *AffiliateService
 	notificationEmailService *NotificationEmailService
+	subsiteService           *SubsiteService
+	cfg                      *config.Config
 	// depositAddressResolver supplies the per-user on-chain address for the
 	// built-in crypto channel. Nil for deployments without that channel.
 	depositAddressResolver DepositAddressResolver
@@ -226,6 +232,14 @@ func (s *PaymentService) SetNotificationEmailService(notificationEmailService *N
 	s.notificationEmailService = notificationEmailService
 }
 
+func (s *PaymentService) SetConfig(cfg *config.Config) {
+	s.cfg = cfg
+}
+
+func (s *PaymentService) SetSubsiteService(subsiteService *SubsiteService) {
+	s.subsiteService = subsiteService
+}
+
 // --- Provider Registry ---
 
 // EnsureProviders lazily initializes the provider registry on first call.
@@ -248,6 +262,11 @@ func (s *PaymentService) RefreshProviders(ctx context.Context) {
 }
 
 func (s *PaymentService) loadProviders(ctx context.Context) {
+	// First payment read also migrates provider configs that predate encryption.
+	// Best-effort and idempotent: a failure never blocks provider loading.
+	if s.configService != nil {
+		s.configService.ensureProviderConfigsMigrated(ctx)
+	}
 	instances, err := s.entClient.PaymentProviderInstance.Query().
 		Where(paymentproviderinstance.EnabledEQ(true)).
 		All(ctx)

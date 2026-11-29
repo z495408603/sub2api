@@ -45,10 +45,8 @@ const (
 	// envelope is a fingerprint even when the endpoint asked no longer exists.
 	upstreamNewAPIErrorType = "new_api_error"
 
-	// upstreamNewAPIQuotaPerUnit is new-api's default QuotaPerUnit: 500000 quota
-	// points are one US dollar. A site can change that ratio or switch its
-	// display currency, and neither is visible through the key-scoped endpoint,
-	// so every amount derived with it is marked as assumed.
+	// upstreamNewAPIQuotaPerUnit is only the fallback when /api/status cannot
+	// report the site's configured ratio; fallback amounts are marked assumed.
 	upstreamNewAPIQuotaPerUnit = 500000.0
 )
 
@@ -87,24 +85,30 @@ type upstreamNewAPIUsageResponse struct {
 // response into the same balance fields the Sub2API parser produces, so the
 // account list renders one shape regardless of the upstream software.
 //
-// Amounts are converted to US dollars with new-api's default QuotaPerUnit and
-// flagged unit_assumed. An unlimited token reports total_available = 0, which
-// must not be read as an empty balance: unlimited_quota decides.
-func parseUpstreamNewAPIUsageResponse(body []byte) (map[string]any, error) {
+// Amounts use the site's cached QuotaPerUnit; absent metadata uses the marked
+// default. An unlimited token must never read as an empty balance.
+func parseUpstreamNewAPIUsageResponse(body []byte, quotaPerUnit ...float64) (map[string]any, error) {
 	var response upstreamNewAPIUsageResponse
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, err
 	}
-	// object=token_usage is what tells new-api apart from any other JSON API
-	// that happens to answer this path with 200.
-	if response.Data == nil || response.Data.Object == nil || *response.Data.Object != "token_usage" {
+	// HTTP 200 alone is not success: failed envelopes can carry stale data.
+	if response.Code == nil || !*response.Code || response.Data == nil || response.Data.Object == nil || *response.Data.Object != "token_usage" {
 		return nil, fmt.Errorf("unexpected new-api usage response schema")
 	}
 	usage := response.Data
+	ratio := upstreamNewAPIQuotaPerUnit
+	assumed := true
+	if len(quotaPerUnit) > 0 && quotaPerUnit[0] > 0 && !math.IsNaN(quotaPerUnit[0]) && !math.IsInf(quotaPerUnit[0], 0) {
+		ratio, assumed = quotaPerUnit[0], false
+	}
+	amount := func(value *float64) (float64, bool) {
+		n, ok := finiteUpstreamBalanceNumber(value)
+		return n / ratio, ok
+	}
 	data := map[string]any{
-		"is_valid":     true,
-		"unit":         "USD",
-		"unit_assumed": true,
+		"is_valid": true, "unit": "USD", "unit_assumed": assumed, "quota_per_unit": ratio,
+		"wallet_status": "forbidden",
 	}
 	if usage.Name != nil {
 		if name := sanitizeUpstreamBalanceText(*usage.Name, upstreamNewAPIMaxTokenNameRunes); name != "" {
@@ -112,26 +116,30 @@ func parseUpstreamNewAPIUsageResponse(body []byte) (map[string]any, error) {
 		}
 	}
 	unlimited := usage.UnlimitedQuota != nil && *usage.UnlimitedQuota
+	// The key cap and account wallet are different scopes. An unlimited key
+	// must never turn a finite wallet into a fabricated key quota.
 	if unlimited {
 		data["unlimited"] = true
+		data["wallet_status"] = "unlimited"
 	}
-	if used, ok := upstreamNewAPIQuotaToUSD(usage.TotalUsed); ok {
+	if used, ok := amount(usage.TotalUsed); ok {
 		data["quota_used"] = used
 	}
 	if !unlimited {
-		if remaining, ok := upstreamNewAPIQuotaToUSD(usage.TotalAvailable); ok {
+		if remaining, ok := amount(usage.TotalAvailable); ok {
 			data["remaining"] = remaining
 		}
-		if granted, ok := upstreamNewAPIQuotaToUSD(usage.TotalGranted); ok {
+		if granted, ok := amount(usage.TotalGranted); ok {
 			data["quota_limit"] = granted
 		}
-	}
-	if usage.UserQuota != nil {
-		if balance, ok := upstreamNewAPIQuotaToUSD(usage.UserQuota.TotalAvailable); ok {
-			data["wallet_balance"] = balance
-		}
-		if used, ok := upstreamNewAPIQuotaToUSD(usage.UserQuota.TotalUsed); ok {
-			data["wallet_used"] = used
+		if usage.UserQuota != nil {
+			if balance, ok := amount(usage.UserQuota.TotalAvailable); ok {
+				data["wallet_balance"] = balance
+				data["wallet_status"] = "available"
+			}
+			if used, ok := amount(usage.UserQuota.TotalUsed); ok {
+				data["wallet_used"] = used
+			}
 		}
 	}
 	// expires_at is a Unix timestamp in seconds; 0 means the token never expires.
@@ -148,12 +156,54 @@ func parseUpstreamNewAPIUsageResponse(body []byte) (map[string]any, error) {
 	return data, nil
 }
 
-func upstreamNewAPIQuotaToUSD(value *float64) (float64, bool) {
-	quota, ok := finiteUpstreamBalanceNumber(value)
-	if !ok {
-		return 0, false
+// parseUpstreamNewAPILegacyAccountBalance reads new-api's legacy
+// OpenAI-compatible billing pair as an account balance, for tokens whose
+// /api/usage/token/ answer carries no account quota at all.
+//
+// new-api serves /v1/dashboard/billing/subscription and .../usage for client
+// compatibility and, unlike /api/usage/token/, they do not depend on the
+// per-token allow_user_quota_query switch. When the site's "show token stats"
+// setting is off they report the account's granted total and spend, which is
+// exactly the balance the token usage endpoint refused to give.
+//
+// The 1e8 sentinel is new-api's "unlimited quota" marker and is never treated
+// as a granted total: a token whose cap is unlimited cannot be told apart from
+// an account holding 100 million dollars, so no balance is claimed.
+func parseUpstreamNewAPILegacyAccountBalance(subscriptionBody, usageBody []byte) (map[string]any, error) {
+	var subscription upstreamLegacySubscriptionResponse
+	if err := json.Unmarshal(subscriptionBody, &subscription); err != nil {
+		return nil, err
 	}
-	return quota / upstreamNewAPIQuotaPerUnit, true
+	if upstreamLegacyBillingIsNewAPISentinel(subscriptionBody) {
+		return nil, fmt.Errorf("new-api billing sentinel is not an account balance")
+	}
+	hardLimit, ok := finiteUpstreamBalanceNumber(subscription.HardLimitUSD)
+	if !ok || hardLimit <= 0 {
+		return nil, fmt.Errorf("unexpected billing subscription response schema")
+	}
+	data := map[string]any{
+		"is_valid":     true,
+		"unit":         "USD",
+		"unit_assumed": true,
+		"quota_limit":  hardLimit,
+	}
+	used := 0.0
+	if len(usageBody) > 0 {
+		var usage upstreamLegacyUsageResponse
+		if err := json.Unmarshal(usageBody, &usage); err == nil {
+			if cents, ok := finiteUpstreamBalanceNumber(usage.TotalUsage); ok && cents >= 0 {
+				used = cents / 100
+			}
+		}
+	}
+	data["quota_used"] = used
+	data["remaining"] = math.Max(hardLimit-used, 0)
+	if accessUntil, ok := finiteUpstreamBalanceNumber(subscription.AccessUntil); ok && accessUntil > 0 {
+		if formatted, ok := upstreamUnixSecondsToRFC3339(accessUntil); ok {
+			data["expires_at"] = formatted
+		}
+	}
+	return data, nil
 }
 
 type upstreamLegacySubscriptionResponse struct {
@@ -177,6 +227,14 @@ type upstreamLegacyUsageResponse struct {
 // still stored, without a remaining amount, rather than presenting the granted
 // total as if it were what is left.
 func parseUpstreamLegacySubscriptionResponse(subscriptionBody, usageBody []byte) (map[string]any, error) {
+	if err := upstreamBillingEnvelopeError(subscriptionBody); err != nil {
+		return nil, err
+	}
+	if len(usageBody) > 0 {
+		if err := upstreamBillingEnvelopeError(usageBody); err != nil {
+			return nil, err
+		}
+	}
 	var subscription upstreamLegacySubscriptionResponse
 	if err := json.Unmarshal(subscriptionBody, &subscription); err != nil {
 		return nil, err

@@ -98,7 +98,7 @@ describe('EmailOAuthButtons', () => {
     expect(wrapper.get('button').text()).toContain('使用 GitHub 登录')
   })
 
-  it('uses compact labels and two columns when GitHub and Google are both enabled', () => {
+  it('stacks compact labels when GitHub and Google are both enabled', () => {
     const wrapper = mount(EmailOAuthButtons, {
       props: {
         githubEnabled: true,
@@ -112,12 +112,37 @@ describe('EmailOAuthButtons', () => {
       },
     })
 
-    expect(wrapper.find('.grid').classes()).toContain('sm:grid-cols-2')
+    // 认证参考稿是一列全宽按钮，两列只在调用方显式传 columns=2 时出现。
+    expect(wrapper.find('.grid').classes()).toContain('grid-cols-1')
+    expect(wrapper.find('.grid').classes()).not.toContain('sm:grid-cols-2')
     const buttons = wrapper.findAll('button')
     expect(buttons).toHaveLength(2)
     expect(buttons[0].text()).toContain('GitHub')
     expect(buttons[0].text()).not.toContain('使用 GitHub 登录')
     expect(buttons[1].text()).toContain('Google')
     expect(buttons[1].text()).not.toContain('使用 Google 登录')
+  })
+
+  it('sanitizes repeated array redirect query params before emitting OAuth start', async () => {
+    routeState.query = { redirect: ['', '/keys?tab=active', '/orders'] }
+    const wrapper = mount(EmailOAuthButtons, {
+      props: {
+        githubEnabled: true,
+        googleEnabled: false,
+      },
+      global: {
+        stubs: {
+          GitHubMark: true,
+          GoogleMark: true,
+        },
+      },
+    })
+
+    await wrapper.get('button').trigger('click')
+
+    expect(wrapper.emitted('start')?.[0]?.[0]).toEqual({
+      provider: 'github',
+      params: { redirect: '/keys?tab=active' }
+    })
   })
 })

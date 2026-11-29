@@ -414,6 +414,7 @@ export interface SystemSettings {
   passkey_rp_origins: string[];
   session_binding_enabled: boolean; // 会话 IP/UA 绑定
   step_up_enabled: boolean; // 敏感操作 step-up 2FA
+  login_shape_disguise_enabled: boolean; // 登录首步凭据无效挑战稳定伪装（默认关闭）
   audit_log_retention_days: number; // 审计日志保留天数
   login_agreement_enabled: boolean;
   login_agreement_mode: "modal" | "checkbox" | string;
@@ -768,6 +769,7 @@ export interface UpdateSettingsRequest {
   passkey_enabled?: boolean;
   session_binding_enabled?: boolean; // 会话 IP/UA 绑定
   step_up_enabled?: boolean; // 敏感操作 step-up 2FA
+  login_shape_disguise_enabled?: boolean; // 登录首步凭据无效挑战稳定伪装（省略=保持现值）
   audit_log_retention_days?: number; // 审计日志保留天数
   login_agreement_enabled?: boolean;
   login_agreement_mode?: "modal" | "checkbox" | string;
@@ -1250,6 +1252,9 @@ export async function previewEmailTemplate(
 export interface AdminApiKeyStatus {
   exists: boolean;
   masked_key: string;
+  /** 旧版全权密钥已退役：只保留读取与使用，不再支持新建/轮换。 */
+  deprecated?: boolean;
+  migration_hint?: string;
 }
 
 /**
@@ -1351,6 +1356,35 @@ export interface PanelRateLimitSettings {
   public_ip_rpm: number;
 }
 
+/** Exact registration email blacklist (matched by inbox identity). */
+export interface RegistrationEmailBlacklist {
+  emails: string[];
+  max: number;
+}
+
+export interface UpdateRegistrationEmailBlacklistResponse extends RegistrationEmailBlacklist {
+  /** Entries not present in the previously saved list. */
+  added: string[];
+}
+
+export async function getRegistrationEmailBlacklist(): Promise<RegistrationEmailBlacklist> {
+  const { data } = await apiClient.get<RegistrationEmailBlacklist>(
+    "/admin/settings/registration-email-blacklist",
+  );
+  return data;
+}
+
+/** Replace the whole exact email blacklist; an empty array clears it. */
+export async function updateRegistrationEmailBlacklist(
+  emails: string[],
+): Promise<UpdateRegistrationEmailBlacklistResponse> {
+  const { data } = await apiClient.put<UpdateRegistrationEmailBlacklistResponse>(
+    "/admin/settings/registration-email-blacklist",
+    { emails },
+  );
+  return data;
+}
+
 export async function getPanelRateLimitSettings(): Promise<PanelRateLimitSettings> {
   const { data } = await apiClient.get<PanelRateLimitSettings>(
     "/admin/settings/panel-rate-limit",
@@ -1363,6 +1397,33 @@ export async function updatePanelRateLimitSettings(
 ): Promise<PanelRateLimitSettings> {
   const { data } = await apiClient.put<PanelRateLimitSettings>(
     "/admin/settings/panel-rate-limit",
+    settings,
+  );
+  return data;
+}
+
+// ==================== Admin 401/403 Probe Alert Settings ====================
+
+export interface AdminAuthProbeSettings {
+  enabled: boolean;
+  threshold: number;
+  distinct_paths: number;
+  window_minutes: number;
+  cooldown_minutes: number;
+}
+
+export async function getAdminAuthProbeSettings(): Promise<AdminAuthProbeSettings> {
+  const { data } = await apiClient.get<AdminAuthProbeSettings>(
+    "/admin/settings/admin-auth-probe",
+  );
+  return data;
+}
+
+export async function updateAdminAuthProbeSettings(
+  settings: AdminAuthProbeSettings,
+): Promise<AdminAuthProbeSettings> {
+  const { data } = await apiClient.put<AdminAuthProbeSettings>(
+    "/admin/settings/admin-auth-probe",
     settings,
   );
   return data;
@@ -1418,6 +1479,11 @@ export interface RectifierSettings {
   thinking_budget_enabled: boolean;
   apikey_signature_enabled: boolean;
   apikey_signature_patterns: string[];
+  /**
+   * 是否改写 Anthropic 请求体 thinking 参数。
+   * 默认 false：关闭时原样透传，与上游直连一致。
+   */
+  anthropic_thinking_rewrite_enabled: boolean;
 }
 
 /**
@@ -1595,8 +1661,12 @@ export const settingsAPI = {
   updateOverloadCooldownSettings,
   getRateLimit429CooldownSettings,
   updateRateLimit429CooldownSettings,
+  getRegistrationEmailBlacklist,
+  updateRegistrationEmailBlacklist,
   getPanelRateLimitSettings,
   updatePanelRateLimitSettings,
+  getAdminAuthProbeSettings,
+  updateAdminAuthProbeSettings,
   getStreamTimeoutSettings,
   updateStreamTimeoutSettings,
   getRectifierSettings,

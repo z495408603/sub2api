@@ -38,25 +38,6 @@ type anthropicPassthroughForwardInput struct {
 // Only terminal error events use this cap; ordinary output keeps its own limit.
 const anthropicPassthroughMaxErrorEventBytes = 1 << 20
 
-func (s *GatewayService) forwardAnthropicAPIKeyPassthrough(
-	ctx context.Context,
-	c *gin.Context,
-	account *Account,
-	body []byte,
-	reqModel string,
-	originalModel string,
-	reqStream bool,
-	startTime time.Time,
-) (*ForwardResult, error) {
-	return s.forwardAnthropicAPIKeyPassthroughWithInput(ctx, c, account, anthropicPassthroughForwardInput{
-		Body:          body,
-		RequestModel:  reqModel,
-		OriginalModel: originalModel,
-		RequestStream: reqStream,
-		StartTime:     startTime,
-	})
-}
-
 func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	ctx context.Context,
 	c *gin.Context,
@@ -117,6 +98,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		}
 
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+		releaseUpstreamRequestPayload(upstreamReq, resp)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -143,7 +125,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		}
 
 		// 透传分支禁止 400 请求体降级重试（该重试会改写请求体）
-		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
+		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamErrorForResponse(account, resp) {
 			if resp.StatusCode == http.StatusNotFound {
 				respBody, _ := s.readUpstreamErrorBody(resp)
 				_ = resp.Body.Close()
@@ -210,7 +192,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
-		if s.shouldRetryUpstreamError(account, resp.StatusCode) {
+		if s.shouldRetryUpstreamErrorForResponse(account, resp) {
 			if s.shouldFailoverUpstreamResponse(resp.StatusCode, resp.Header, respBody) {
 				logger.LegacyPrintf("service.gateway", "[Anthropic Passthrough] Upstream error (retry exhausted, failover): Account=%d(%s) Status=%d RequestID=%s Body=%s",
 					account.ID, account.Name, resp.StatusCode, resp.Header.Get("x-request-id"), truncateString(string(respBody), 1000))
@@ -237,6 +219,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 				return nil, &UpstreamFailoverError{
 					StatusCode:             resp.StatusCode,
 					ResponseBody:           respBody,
+					ResponseHeaders:        resp.Header.Clone(),
 					RetryableOnSameAccount: PoolModeSameAccountRetry(account, resp.StatusCode, resp.Header, respBody),
 				}
 			}
@@ -269,6 +252,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
+				ResponseHeaders:        resp.Header.Clone(),
 				RetryableOnSameAccount: PoolModeSameAccountRetry(account, resp.StatusCode, resp.Header, respBody),
 			}
 		}
@@ -278,16 +262,30 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
+	var nonBillableUpstreamError bool
 	if input.RequestStream {
 		// 上游已经确认 200 + SSE，现在才允许向下游写心跳（之前保持静默，
 		// 保证上游 4xx/5xx 能按真实状态码返回）。
 		ArmOpenAIStreamSSEKeepalive(c)
+		var estimatedInputTokens int
+		var hasEstimatedInputTokens bool
+		var popRelease func()
+		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+			if !IsStreamInputUsageObserved(ctx, c) && len(sentBody) > 0 {
+				estimatedInputTokens = estimateRequestInputTokens(sentBody)
+				hasEstimatedInputTokens = true
+			}
+			sentBody = nil
+			input.Body = nil
+			input.Parsed.ReleaseBody()
+		})
 		streamResult, err := s.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, input.StartTime, input.RequestModel)
+		popRelease()
 		if err != nil {
 			// 流中断时保留已观测到的 usage 与错误一起返回，避免上游已计量的请求
 			// 完全漏记漏计费（issue #5148）。上游没有 usage 上报的部分按已产出内容
 			// 和请求体估算。
-			applyIncompleteAnthropicStreamUsage(account, streamResult, sentBody, input.OriginalModel, resp.Header.Get("x-request-id"), err)
+			applyIncompleteAnthropicStreamUsageWithEstimate(account, streamResult, sentBody, estimatedInputTokens, hasEstimatedInputTokens, input.OriginalModel, resp.Header.Get("x-request-id"), err)
 			if partial := partialStreamUsageResult(c, resp, streamResult, input.OriginalModel, input.RequestModel, input.StartTime, err); partial != nil {
 				return partial, err
 			}
@@ -296,8 +294,9 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
+		nonBillableUpstreamError = streamResult.nonBillableUpstreamError
 	} else {
-		usage, err = s.handleNonStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account)
+		nonStreamResult, err := s.handleNonStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, input.RequestModel)
 		if err != nil {
 			// 上游已受理，客户端在最终 JSON 读完前离开：没有 usage 可读，输入按估算计费。
 			if upstream.departedClient(err) {
@@ -305,13 +304,19 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			}
 			return nil, err
 		}
+		usage = nonStreamResult.ClaudeUsage
+		nonBillableUpstreamError = nonStreamResult.nonBillableUpstreamError
 	}
 	if usage == nil {
 		usage = &ClaudeUsage{}
 	}
+	if input.RequestStream && !clientDisconnect {
+		s.rateLimitService.observeModelTransientSuccess(ctx, c, account, input.RequestModel)
+	}
 
 	return &ForwardResult{
 		RequestID:                     resp.Header.Get("x-request-id"),
+		ResponseMsgID:                 observedUpstreamResponseMessageID(c),
 		UpstreamHeaders:               resp.Header,
 		Usage:                         *usage,
 		Model:                         input.OriginalModel,
@@ -323,6 +328,8 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		Duration:                      time.Since(input.StartTime),
 		FirstTokenMs:                  firstTokenMs,
 		ClientDisconnect:              clientDisconnect,
+		NonBillableUpstreamError:      nonBillableUpstreamError,
+		SearchCount:                   usage.WebSearchRequests,
 	}, nil
 }
 
@@ -342,9 +349,9 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	}
 	// 透传路径只替换认证，但这两条是上游硬约束，不规整就是必然 400：
 	//   - cache_control 的 ttl 顺序（1h 不得跟在 5m 后面）
-	//   - Claude 5.x 不接受 thinking.type="enabled"
+	//   - Claude 5.x 不接受 thinking.type="enabled"（「请求整流器」开关控制，默认关闭）
 	body = normalizeCacheControlTTLOrder(body)
-	body = sanitizeAnthropicThinkingForModel(body, gjson.GetBytes(body, "model").String())
+	body = s.settingService.RewriteAnthropicThinkingForModel(ctx, body, gjson.GetBytes(body, "model").String())
 	targetURL := claudeAPIURL
 	baseURL := account.GetBaseURL()
 	if baseURL != "" {
@@ -464,12 +471,14 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
+	TriggerRequestBodyRelease(ctx, c, account)
 
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	clientDisconnected := false
 	sawTerminalEvent := false
 	progress := &anthropicStreamProgress{}
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(ctx, c)
 	clientWatch := newAnthropicClientWatch(ctx, c, resp.Body)
 	defer clientWatch.stop()
 	defer func() {
@@ -617,6 +626,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		keepaliveTimer.Reset(keepaliveInterval)
 	}
 	inPartialEvent := false
+	var writeBuf []byte
 
 	goneResult := func(cause error) (*streamingResult, error) {
 		return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, newAnthropicClientGoneError(anthropicGoneStream, cause)
@@ -687,7 +697,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					if !clientDisconnected {
 						WriteUpstreamFinancialError(c, 0, []byte(data))
 					}
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected, nonBillableUpstreamError: true}, nil
 				}
 			}
 			if pendingErrorHeader != "" {
@@ -712,10 +722,12 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			if payload, ok := anthropicStreamErrorPayload(line); ok {
 				return finishStreamError(payload, line+"\n\n")
 			}
+			observedBytes := 0
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
 				observer.ObserveAnthropic([]byte(trimmed))
-				if anthropicStreamEventIsTerminal("", trimmed) {
+				if (trimmed == "[DONE]" || strings.Contains(trimmed, "message_stop") || strings.Contains(trimmed, `\u`)) &&
+					anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
 				}
 				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
@@ -723,7 +735,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					firstTokenMs = &ms
 				}
 				parseSSEUsagePassthrough(data, usage)
-				progress.observeData(trimmed)
+				observedBytes = progress.observeData(trimmed)
 			} else {
 				trimmed := strings.TrimSpace(line)
 				if strings.HasPrefix(trimmed, "event:") && anthropicStreamEventIsTerminal(strings.TrimSpace(strings.TrimPrefix(trimmed, "event:")), "") {
@@ -732,20 +744,51 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 
 			if !clientDisconnected {
-				restored := string(reverseToolNamesIfPresent(c, []byte(line)))
 				// 写失败：立即关闭上游，不再排空。本行的 usage 已合并，已读入队列的帧继续处理。
-				if _, err := io.WriteString(w, restored); err != nil {
-					markClientGone("client write failed")
-				} else if _, err := io.WriteString(w, "\n"); err != nil {
-					markClientGone("client write failed")
-				} else if line == "" {
-					// 按 SSE 事件边界刷出，减少每行 flush 带来的 syscall 开销。
-					flusher.Flush()
-					lastDataAt = time.Now()
-					resetKeepaliveTimer()
-					inPartialEvent = false
+				// 单次写出整行（含 '\n'），保持 opsCaptureWriter #725 完整 SSE 行快路径生效，
+				// 避免将正文与 "\n" 拆成两次写入导致击穿快路径退化为逐字节 state.probe 缓冲。
+				if line == "" {
+					if _, err := io.WriteString(w, "\n"); err != nil {
+						markClientGone("client write failed")
+					} else {
+						// 按 SSE 事件边界刷出，减少每行 flush 带来的 syscall 开销。
+						flusher.Flush()
+						lastDataAt = time.Now()
+						resetKeepaliveTimer()
+						inPartialEvent = false
+					}
 				} else {
-					inPartialEvent = true
+					writeBuf = append(writeBuf[:0], line...)
+					out := reverseToolNamesIfPresent(c, writeBuf)
+					out = append(out, '\n')
+					_, writeErr := w.Write(out)
+					if cap(out) <= 64*1024 {
+						writeBuf = out
+					} else if cap(writeBuf) > 64*1024 {
+						writeBuf = nil
+					}
+					if writeErr != nil {
+						markClientGone("client write failed")
+					} else {
+						inPartialEvent = true
+						if observedBytes > 0 {
+							if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
+								if inPartialEvent {
+									_, _ = io.WriteString(w, "\n")
+								}
+								flusher.Flush()
+								_ = resp.Body.Close()
+								logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Stream output hold top-up failed, aborting upstream: account=%d error=%v", account.ID, topUpErr)
+								return &streamingResult{
+									usage:            usage,
+									firstTokenMs:     firstTokenMs,
+									clientDisconnect: clientDisconnected,
+									incompleteStream: !sawTerminalEvent,
+									progress:         progress,
+								}, wrapStreamOutputHoldTopUpFailure(topUpErr)
+							}
+						}
+					}
 				}
 			}
 
@@ -775,7 +818,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				resetKeepaliveTimer()
 				continue
 			}
-			if _, err := fmt.Fprint(w, "event: ping\ndata: {\"type\": \"ping\"}\n\n"); err != nil {
+			if _, err := io.WriteString(w, "event: ping\ndata: {\"type\": \"ping\"}\n\n"); err != nil {
 				markClientGone("keepalive write failed")
 				continue
 			}
@@ -862,11 +905,18 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 	if usage == nil || data == "" || data == "[DONE]" {
 		return
 	}
+	// Fast path: non-terminal deltas (e.g. content_block_delta) without usage or
+	// stop_reason cannot mutate ClaudeUsage; avoid 8x gjson.Get per frame.
+	if !strings.Contains(data, `"usage"`) && !strings.Contains(data, `"stop_reason"`) && !strings.Contains(data, `\u`) {
+		return
+	}
 
 	parsed := gjson.Parse(data)
-	switch parsed.Get("type").String() {
+	eventType := parsed.Get("type").String()
+	var msgUsage, topUsage gjson.Result
+	switch eventType {
 	case "message_start":
-		msgUsage := parsed.Get("message.usage")
+		msgUsage = parsed.Get("message.usage")
 		if msgUsage.Exists() {
 			usage.InputTokens = int(msgUsage.Get("input_tokens").Int())
 			usage.OutputTokens = int(msgUsage.Get("output_tokens").Int())
@@ -880,52 +930,84 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 				usage.CacheCreation5mTokens = int(cc5m.Int())
 				usage.CacheCreation1hTokens = int(cc1h.Int())
 			}
+			mergeAnthropicWebSearchRequests(usage, msgUsage)
 		}
+		topUsage = parsed.Get("usage")
 	case "message_delta":
-		deltaUsage := parsed.Get("usage")
-		if deltaUsage.Exists() {
-			if v := deltaUsage.Get("input_tokens"); v.Exists() && v.Type != gjson.Null {
-				usage.InputTokens = int(v.Int())
+		// 违规拒答的 message_delta 可以不带 usage，所以 stop_reason 要在 usage 判断之前读。
+		usage.noteStopReason(parsed.Get("delta.stop_reason").String())
+		topUsage = parsed.Get("usage")
+		if topUsage.Exists() {
+			// An explicit input_tokens=0 is only authoritative when the same
+			// event restates the cache split (Kiro-style final usage, upstream
+			// issue #8407). A bare placeholder zero - what re-serializing
+			// relays emit - must keep the message_start input, otherwise the
+			// whole uncached-input bucket disappears from billing.
+			if v := topUsage.Get("input_tokens"); v.Exists() && v.Type != gjson.Null {
+				if v.Int() != 0 || anthropicDeltaCarriesPositiveCacheUsage(topUsage) {
+					usage.InputTokens = int(v.Int())
+				}
 			}
-			if v := deltaUsage.Get("output_tokens"); v.Exists() && v.Type != gjson.Null {
+			if v := topUsage.Get("output_tokens"); v.Exists() && v.Type != gjson.Null {
 				usage.OutputTokens = int(v.Int())
 			}
-			if v := deltaUsage.Get("cache_creation_input_tokens"); v.Exists() && v.Type != gjson.Null {
+			if v := topUsage.Get("cache_creation_input_tokens"); v.Exists() && v.Type != gjson.Null {
 				usage.CacheCreationInputTokens = int(v.Int())
-				if v.Int() == 0 && !deltaUsage.Get("cache_creation").IsObject() {
+				if v.Int() == 0 && !topUsage.Get("cache_creation").IsObject() {
 					usage.CacheCreation5mTokens = 0
 					usage.CacheCreation1hTokens = 0
 				}
 			}
-			if v := deltaUsage.Get("cache_read_input_tokens"); v.Exists() && v.Type != gjson.Null {
+			if v := topUsage.Get("cache_read_input_tokens"); v.Exists() && v.Type != gjson.Null {
 				usage.CacheReadInputTokens = int(v.Int())
 			}
 
-			cc5m := deltaUsage.Get("cache_creation.ephemeral_5m_input_tokens")
-			cc1h := deltaUsage.Get("cache_creation.ephemeral_1h_input_tokens")
+			cc5m := topUsage.Get("cache_creation.ephemeral_5m_input_tokens")
+			cc1h := topUsage.Get("cache_creation.ephemeral_1h_input_tokens")
 			if cc5m.Exists() {
 				usage.CacheCreation5mTokens = int(cc5m.Int())
 			}
 			if cc1h.Exists() {
 				usage.CacheCreation1hTokens = int(cc1h.Int())
 			}
+			mergeAnthropicWebSearchRequests(usage, topUsage)
+		}
+		if strings.Contains(data, `"message"`) || strings.Contains(data, `\u`) {
+			msgUsage = parsed.Get("message.usage")
+		}
+	default:
+		// Non-terminal/other frames (e.g. content_block_delta whose text happens
+		// to contain "usage" or "\u"): verify once and bail out if no usage node exists.
+		topUsage = parsed.Get("usage")
+		if strings.Contains(data, `"message"`) || strings.Contains(data, `\u`) {
+			msgUsage = parsed.Get("message.usage")
+		}
+		if !topUsage.Exists() && !msgUsage.Exists() {
+			return
 		}
 	}
 
 	if usage.CacheReadInputTokens == 0 {
-		if cached := parsed.Get("message.usage.cached_tokens").Int(); cached > 0 {
-			usage.CacheReadInputTokens = int(cached)
+		if msgUsage.Exists() {
+			if cached := msgUsage.Get("cached_tokens").Int(); cached > 0 {
+				usage.CacheReadInputTokens = int(cached)
+			}
 		}
-		if cached := parsed.Get("usage.cached_tokens").Int(); usage.CacheReadInputTokens == 0 && cached > 0 {
-			usage.CacheReadInputTokens = int(cached)
+		if usage.CacheReadInputTokens == 0 && topUsage.Exists() {
+			if cached := topUsage.Get("cached_tokens").Int(); cached > 0 {
+				usage.CacheReadInputTokens = int(cached)
+			}
 		}
 	}
 	if usage.CacheCreationInputTokens == 0 {
-		cc5m := parsed.Get("message.usage.cache_creation.ephemeral_5m_input_tokens").Int()
-		cc1h := parsed.Get("message.usage.cache_creation.ephemeral_1h_input_tokens").Int()
-		if cc5m == 0 && cc1h == 0 {
-			cc5m = parsed.Get("usage.cache_creation.ephemeral_5m_input_tokens").Int()
-			cc1h = parsed.Get("usage.cache_creation.ephemeral_1h_input_tokens").Int()
+		var cc5m, cc1h int64
+		if msgUsage.Exists() {
+			cc5m = msgUsage.Get("cache_creation.ephemeral_5m_input_tokens").Int()
+			cc1h = msgUsage.Get("cache_creation.ephemeral_1h_input_tokens").Int()
+		}
+		if cc5m == 0 && cc1h == 0 && topUsage.Exists() {
+			cc5m = topUsage.Get("cache_creation.ephemeral_5m_input_tokens").Int()
+			cc1h = topUsage.Get("cache_creation.ephemeral_1h_input_tokens").Int()
 		}
 		total := cc5m + cc1h
 		if total > 0 {
@@ -938,11 +1020,36 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 	// uncached input. prompt_tokens remains the total in both events. Normalize
 	// to ClaudeUsage's mutually-exclusive buckets so downstream billing does not
 	// subtract cache tokens from an already-uncached value.
-	usageNode := parsed.Get("usage")
-	if parsed.Get("type").String() == "message_start" {
-		usageNode = parsed.Get("message.usage")
+	usageNode := topUsage
+	if eventType == "message_start" {
+		usageNode = msgUsage
 	}
+	mergeAnthropicWebSearchRequests(usage, usageNode)
 	normalizeAnthropicCompatiblePromptUsage(usageNode, usage)
+}
+
+// anthropicDeltaCarriesPositiveCacheUsage reports whether a message_delta usage
+// object restates the cached portion of the prompt in the same event. Providers
+// that report the final usage split there (Kiro-style, and OpenAI-style aliases
+// from CN providers) are the only ones whose explicit input_tokens=0 describes
+// a real final value; a relay that merely re-serializes usage with a zero-value
+// input_tokens but no cache counters is not authoritative (see the
+// message_delta branch in parseSSEUsagePassthrough).
+func anthropicDeltaCarriesPositiveCacheUsage(deltaUsage gjson.Result) bool {
+	for _, path := range []string{
+		"cache_read_input_tokens",
+		"cache_creation_input_tokens",
+		"cache_creation.ephemeral_5m_input_tokens",
+		"cache_creation.ephemeral_1h_input_tokens",
+		"cached_tokens",
+		"prompt_tokens_details.cached_tokens",
+		"prompt_cache_hit_tokens",
+	} {
+		if v := deltaUsage.Get(path); v.Exists() && v.Type != gjson.Null && v.Int() > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeAnthropicCompatiblePromptUsage converts provider-native OpenAI-style
@@ -1000,6 +1107,46 @@ func normalizeAnthropicCompatiblePromptUsage(usageNode gjson.Result, usage *Clau
 	return true
 }
 
+// anthropicServerToolWebSearchRequests 从一段 usage 节点里读取
+// server_tool_use.web_search_requests。
+//
+// 该字段是 Anthropic 内置检索工具（web_search）的累计调用次数，是 usage 里唯一
+// 能支撑按次计费的来源。返回 (次数, 是否出现)，出现但为负数时按 0 处理，避免
+// 上游脏数据把计费打成负数。
+func anthropicServerToolWebSearchRequests(usageNode gjson.Result) (int, bool) {
+	if !usageNode.Exists() || !usageNode.IsObject() {
+		return 0, false
+	}
+	node := usageNode.Get("server_tool_use.web_search_requests")
+	if !node.Exists() || node.Type == gjson.Null {
+		return 0, false
+	}
+	n := int(node.Int())
+	if n < 0 {
+		n = 0
+	}
+	return n, true
+}
+
+// mergeAnthropicWebSearchRequests 把一段 usage 节点里的
+// server_tool_use.web_search_requests 合并进 ClaudeUsage。
+//
+// 流式场景下 message_start 与 message_delta 都可能带这个字段，且它表示累计次数，
+// 因此取观测到的最大值：先到的较小值不会覆盖后到的完整值，重复上报也不会被
+// 重复累加成 N 倍（直接 '+' 会把 message_start + message_delta 算成两倍）。
+func mergeAnthropicWebSearchRequests(usage *ClaudeUsage, usageNode gjson.Result) {
+	if usage == nil {
+		return
+	}
+	n, ok := anthropicServerToolWebSearchRequests(usageNode)
+	if !ok {
+		return
+	}
+	if n > usage.WebSearchRequests {
+		usage.WebSearchRequests = n
+	}
+}
+
 func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 	usage := &ClaudeUsage{}
 	if len(body) == 0 {
@@ -1007,6 +1154,8 @@ func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 	}
 
 	parsed := gjson.ParseBytes(body)
+	// 违规拒答：只看顶层结构化 stop_reason，不看正文；放在 usage 判断前，缺 usage 也能识别。
+	usage.noteStopReason(parsed.Get("stop_reason").String())
 	usageNode := parsed.Get("usage")
 	if !usageNode.Exists() {
 		return usage
@@ -1030,6 +1179,9 @@ func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 		if cached := usageNode.Get("cached_tokens").Int(); cached > 0 {
 			usage.CacheReadInputTokens = int(cached)
 		}
+	}
+	if n, ok := anthropicServerToolWebSearchRequests(usageNode); ok {
+		usage.WebSearchRequests = n
 	}
 	normalizeAnthropicCompatiblePromptUsage(usageNode, usage)
 	return usage
@@ -1089,7 +1241,8 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
-) (*ClaudeUsage, error) {
+	requestedModel ...string,
+) (*anthropicNonStreamingResult, error) {
 	if s.rateLimitService != nil {
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
@@ -1129,7 +1282,10 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		defer GuardUpstreamFinancialError(c, 0, body)()
 	}
 	c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBody(resp.StatusCode, body))
-	return usage, nil
+	if len(requestedModel) > 0 {
+		s.rateLimitService.observeModelTransientSuccess(ctx, c, account, requestedModel[0], body)
+	}
+	return &anthropicNonStreamingResult{ClaudeUsage: usage, nonBillableUpstreamError: anthropicNonStreamingUpstreamError(body)}, nil
 }
 
 func classifyAnthropicResponseInputAsCacheRead(body []byte, usage *ClaudeUsage) ([]byte, error) {

@@ -89,6 +89,14 @@ export default {
     manageKeys: 'Manage API keys',
     keyCreated: 'Created a smart-routing API key for Infinite Canvas',
     groupsTruncated: 'Smart routing bound every available group.',
+    rotateTitle: 'Regenerate the “Infinite Canvas” key?',
+    rotateBody: 'A key’s secret is shown only once, when it is created or rotated, and cannot be recovered after a page refresh. Entering the canvas needs a freshly generated key. Rotating invalidates the old key immediately, so update any other app that uses it. Choosing “Not now” changes no key.',
+    rotateTarget: 'Key to rotate: {key} ({count} groups bound)',
+    rotateConfirm: 'Rotate and enter canvas',
+    rotateCancel: 'Not now',
+    keyRotated: 'The “Infinite Canvas” key was rotated; the old key no longer works',
+    verifyHint: 'To protect your account, verify your identity before a new key is issued.',
+    verifyLoading: 'Loading verification methods…',
   },
 
   // Custom Page (iframe embed)
@@ -127,7 +135,14 @@ export default {
     total: 'announcements',
     emptyDescription: 'There are no system announcements at this time',
     readStatus: 'You have read this announcement',
-    markReadHint: 'Click "Mark as read" to mark this announcement'
+    markReadHint: 'Click "Mark as read" to mark this announcement',
+    tabAnnouncements: 'Announcements',
+    tabGroupWatch: 'Group Alerts',
+    groupWatchEmpty: 'No group alerts yet',
+    groupWatchEmptyDescription: 'Click the bell icon on any group card in Channel Status to get notified on price changes, outages, or recovery',
+    groupWatchLoadFailed: 'Failed to load group alerts',
+    groupWatchAllMarkedRead: 'All group alerts marked as read',
+    goToChannelStatus: 'Open Channel Status'
   },
 
   // User Subscriptions Page
@@ -406,6 +421,12 @@ export default {
     tabTopUp: 'Top Up',
     tabSubscribe: 'Recharge Center',
     tabRechargeCenter: 'Alipay / WeChat',
+    tabAdmin: {
+      dragHint: 'Drag the tabs to change their order',
+      defaultBadge: 'Default tab',
+      setDefault: 'Set as default tab',
+      saveFailed: 'Failed to save tab settings',
+    },
     rechargeCenterTitle: 'Alipay / WeChat',
     usdtExchangeAccounts: 'USDT exchange accounts',
     registerOkx: 'Register OKX',

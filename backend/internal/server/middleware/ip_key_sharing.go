@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"log/slog"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -90,6 +91,10 @@ type IPKeySharingHit struct {
 	DistinctUsers int
 	WindowMinutes int
 	KeyPrefixes   []string
+	// Users is the account roster behind this IP. The distinct-user count tells
+	// an operator how many; this says which, which is what a false positive is
+	// judged on.
+	Users []ipnotice.AutoEntryUser
 	// KeyIDs are the keys observed from this IP inside the window. They are the
 	// keys the gateway disables; KeyPrefixes is the masked, persistable copy.
 	KeyIDs      []int64
@@ -102,6 +107,19 @@ type IPKeySharingHit struct {
 	TotalKeys int
 	// LastSeenAt is the moment of this observation.
 	LastSeenAt time.Time
+}
+
+// observedAutoEntryUsers returns the account behind this request as a roster
+// entry. Email is only known when the key arrived with its user loaded; the ID
+// alone still identifies the account on the settings page.
+func observedAutoEntryUsers(userID int64, apiKey *service.APIKey) []ipnotice.AutoEntryUser {
+	user := ipnotice.AutoEntryUser{ID: userID}
+	if apiKey != nil && apiKey.User != nil && apiKey.User.ID == userID {
+		if email := strings.TrimSpace(apiKey.User.Email); email != "" {
+			user.Email = email
+		}
+	}
+	return []ipnotice.AutoEntryUser{user}
 }
 
 // AutoEntry converts a hit into the persisted policy entry.
@@ -121,6 +139,7 @@ func (h IPKeySharingHit) AutoEntry() ipnotice.AutoEntry {
 		PeakUsers:      h.PeakUsers,
 		TotalKeys:      h.TotalKeys,
 		LastSeenAt:     lastSeen,
+		Users:          h.Users,
 	}
 }
 
@@ -164,12 +183,25 @@ func (d *IPKeySharingDetector) Observe(ctx context.Context, ip string, userID in
 	if d == nil || d.redis == nil || d.settings == nil || userID <= 0 || apiKey == nil {
 		return IPKeySharingHit{}, false
 	}
+	// Canonicalize before the address is used as a Redis key or compared to the
+	// operator's list. The same host can arrive as compressed or expanded IPv6,
+	// uppercase hex, or an IPv4-mapped IPv6 literal ("::ffff:1.2.3.4"); each
+	// spelling would otherwise mint its own counter and its own enforcement
+	// bucket, letting one shared exit look like several unrelated clients (or
+	// several one-user addresses). A zone-scoped address (fe80::1%eth0) only
+	// identifies a link, never a public client, so it is dropped outright.
 	ip = strings.TrimSpace(ip)
-	if ip == "" {
+	addr, parseErr := netip.ParseAddr(ip)
+	if parseErr != nil || addr.Zone() != "" {
 		return IPKeySharingHit{}, false
 	}
+	ip = addr.Unmap().String()
 	policy := d.settings.GatewayIPNoticeSnapshot()
-	if !policy.AutoAdd() || policy.HasManualIP(ip) {
+	// Detection is needed for two independent actions: listing the address
+	// (AutoAdd) and disabling the shared credential (KeyDisable). Either one
+	// being on is enough to observe; a manual entry always wins over both,
+	// because the operator has taken ownership of that address.
+	if (!policy.AutoAdd() && !policy.KeyDisable()) || policy.HasManualIP(ip) {
 		return IPKeySharingHit{}, false
 	}
 
@@ -197,7 +229,7 @@ func (d *IPKeySharingDetector) Observe(ctx context.Context, ip string, userID in
 		if age := now.Sub(apiKey.CreatedAt); age < minAge {
 			slog.Debug("gateway IP sharing skipped: key is younger than the minimum age",
 				"ip", ip, "user_id", userID, "key_id", apiKey.ID,
-				"key_prefix", maskAPIKeyPrefix(apiKey.Key),
+				"key_prefix", apiKeyMaskedPrefix(apiKey),
 				"age_days", int(age.Hours()/24), "min_age_days", minAgeDays,
 				"keys_excluded", 1)
 			return IPKeySharingHit{}, false
@@ -218,7 +250,7 @@ func (d *IPKeySharingDetector) Observe(ctx context.Context, ip string, userID in
 	// The evidence value carries the key ID in front of the masked prefix:
 	// "<keyID>:<prefix>". Older rolling-deploy entries hold a bare prefix, so
 	// the parser below treats a missing colon as "prefix only".
-	evidence := maskAPIKeyPrefix(apiKey.Key)
+	evidence := apiKeyMaskedPrefix(apiKey)
 	if apiKey.ID > 0 {
 		evidence = strconv.FormatInt(apiKey.ID, 10) + ":" + evidence
 	}
@@ -276,6 +308,9 @@ func (d *IPKeySharingDetector) Observe(ctx context.Context, ip string, userID in
 		PeakUsers:     distinct,
 		TotalKeys:     totalKeys,
 		LastSeenAt:    now,
+		// The roster is filled from the same sorted set the count came from, so
+		// the number and the names can never disagree.
+		Users: observedAutoEntryUsers(userID, apiKey),
 	}
 	if users, err := d.redis.ZRangeArgs(ctx, redis.ZRangeArgs{Key: userKey, Start: cutoff, Stop: "+inf", ByScore: true}).Result(); err == nil && len(users) > 0 {
 		if values, err := d.redis.HMGet(ctx, evidenceKey, users...).Result(); err == nil {
@@ -299,10 +334,22 @@ func (d *IPKeySharingDetector) Observe(ctx context.Context, ip string, userID in
 	if len(hit.KeyIDs) == 0 && apiKey.ID > 0 {
 		hit.KeyIDs = []int64{apiKey.ID}
 	}
-	if len(hit.KeyPrefixes) == 0 && apiKey.Key != "" {
-		hit.KeyPrefixes = []string{maskAPIKeyPrefix(apiKey.Key)}
+	if len(hit.KeyPrefixes) == 0 && apiKeyMaskedPrefix(apiKey) != "" {
+		hit.KeyPrefixes = []string{apiKeyMaskedPrefix(apiKey)}
 	}
 	return hit, true
+}
+
+// apiKeyMaskedPrefix 返回可落证据 / 日志的脱敏前缀：优先用落库的 key_prefix
+// （明文不再落库之后只有它可用）；鉴权路径手上带明文时退回按明文截断。
+func apiKeyMaskedPrefix(apiKey *service.APIKey) string {
+	if apiKey == nil {
+		return ""
+	}
+	if prefix := apiKey.DisplayPrefix(); prefix != "" {
+		return maskAPIKeyPrefix(prefix)
+	}
+	return maskAPIKeyPrefix(apiKey.Key)
 }
 
 // maskAPIKeyPrefix keeps only the leading characters of a key. The full key is

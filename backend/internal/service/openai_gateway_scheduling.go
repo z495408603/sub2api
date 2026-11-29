@@ -67,7 +67,7 @@ func explicitOpenAISessionID(c *gin.Context, body []byte) string {
 
 	sessionID := explicitOpenAIHeaderSessionID(c)
 	if sessionID == "" && len(body) > 0 {
-		sessionID = strings.TrimSpace(openAIRequestPayloadView(body).Get("prompt_cache_key").String())
+		sessionID = strings.TrimSpace(openAIRequestPayloadField(c, body, "prompt_cache_key").String())
 	}
 	return sessionID
 }
@@ -84,6 +84,23 @@ func openAIRequestPayloadView(body []byte) gjson.Result {
 		}
 	}
 	return root
+}
+
+// openAIRequestPayloadField reads a top-level (or WS-envelope response.*) field
+// via the request-scoped BodyTop index so ordinary HTTP requests do not rescan
+// the entire body twice via gjson on every lookup.
+func openAIRequestPayloadField(c *gin.Context, body []byte, path string) gjson.Result {
+	if len(body) == 0 {
+		return gjson.Result{}
+	}
+	top := RequestBodyTop(c, body)
+	eventType := strings.ToLower(strings.TrimSpace(top.Get("type").String()))
+	if strings.HasPrefix(eventType, "response.") {
+		if response := top.Get("response"); response.Exists() && response.IsObject() {
+			return response.Get(path)
+		}
+	}
+	return top.Get(path)
 }
 
 // explicitOpenAIRequestSessionID extends the common OpenAI session signals
@@ -103,14 +120,23 @@ func explicitOpenAIRequestSessionID(c *gin.Context, body []byte) string {
 	}
 
 	sessionID := explicitOpenAIHeaderSessionID(c)
-	if sessionID == "" && isGrokRequestContext(c, body) {
+	isGrokChecked := false
+	isGrok := false
+	checkGrok := func() bool {
+		if !isGrokChecked {
+			isGrok = isGrokRequestContext(c, body)
+			isGrokChecked = true
+		}
+		return isGrok
+	}
+	if sessionID == "" && checkGrok() {
 		sessionID = strings.TrimSpace(c.GetHeader(grokConversationIDHeader))
 	}
 	if sessionID == "" && len(body) > 0 {
-		sessionID = strings.TrimSpace(openAIRequestPayloadView(body).Get("prompt_cache_key").String())
+		sessionID = strings.TrimSpace(openAIRequestPayloadField(c, body, "prompt_cache_key").String())
 	}
-	if sessionID == "" && isGrokRequestContext(c, body) && len(body) > 0 {
-		sessionID = grokPreviousResponseSessionSeed(body)
+	if sessionID == "" && len(body) > 0 && checkGrok() {
+		sessionID = grokPreviousResponseSessionSeedCtx(c, body)
 	}
 	return sessionID
 }
@@ -119,7 +145,11 @@ func explicitOpenAIRequestSessionID(c *gin.Context, body []byte) string {
 // previous_response_id. Only resp_* response ids are accepted; message ids and
 // unknown shapes must not pin sticky routing or prompt-cache identity.
 func grokPreviousResponseSessionSeed(body []byte) string {
-	id := strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
+	return grokPreviousResponseSessionSeedCtx(nil, body)
+}
+
+func grokPreviousResponseSessionSeedCtx(c *gin.Context, body []byte) string {
+	id := strings.TrimSpace(RequestBodyTop(c, body).Get("previous_response_id").String())
 	if id == "" {
 		return ""
 	}
@@ -175,7 +205,7 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 	}
 
 	if isGrokRequestContext(c, body) {
-		sessionID = grokStickyAffinitySeed(sessionID, body)
+		sessionID = grokStickyAffinitySeedCtx(c, sessionID, body)
 	}
 
 	currentHash, legacyHash := deriveOpenAISessionHashes(sessionID)
@@ -183,16 +213,16 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 	return currentHash
 }
 
-// grokStickyAffinitySeed scopes sticky routing by model without changing the
+// grokStickyAffinitySeedCtx scopes sticky routing by model without changing the
 // upstream prompt_cache_key written by applyGrokResponsesCacheIdentity.
-func grokStickyAffinitySeed(sessionID string, body []byte) string {
+func grokStickyAffinitySeedCtx(c *gin.Context, sessionID string, body []byte) string {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return ""
 	}
 	model := ""
 	if len(body) > 0 {
-		model = strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
+		model = strings.ToLower(strings.TrimSpace(RequestBodyTop(c, body).Get("model").String()))
 	}
 	if model == "" {
 		return "grok-affinity:v1:" + sessionID
@@ -266,7 +296,13 @@ func (s *OpenAIGatewayService) SelectAccountForModel(ctx context.Context, groupI
 // SelectAccountForModelWithExclusions 选择支持指定模型的账号，同时排除指定的账号。
 func (s *OpenAIGatewayService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
 	ctx = withSchedulerRequestMode(ctx, s.accountRepo, s.schedulerSnapshot)
-	return s.selectAccountForModelWithExclusions(s.withOpenAIQuotaAutoPauseContext(ctx), groupID, PlatformOpenAI, sessionHash, requestedModel, excludedIDs, false, 0, "", false)
+	return withModelTransientFallback(ctx, func(ctx context.Context) (*Account, error) {
+		account, err := s.selectAccountForModelWithExclusions(s.withOpenAIQuotaAutoPauseContext(ctx), groupID, PlatformOpenAI, sessionHash, requestedModel, excludedIDs, false, 0, "", false)
+		if err == nil {
+			s.logOpenAIModelTransientFallback(ctx, account, groupID, requestedModel)
+		}
+		return account, err
+	})
 }
 
 // SelectAccountForTokenCount selects an account for a non-billable token-count
@@ -283,18 +319,15 @@ func (s *OpenAIGatewayService) SelectAccountForTokenCount(
 	ctx = withSchedulerRequestMode(ctx, s.accountRepo, s.schedulerSnapshot)
 	ctx = WithOpenAIProfitControlSuppressed(ctx)
 	ctx = s.withOpenAIQuotaAutoPauseContext(ctx)
-	return s.selectAccountForModelWithExclusions(
-		ctx,
-		groupID,
-		platform,
-		sessionHash,
-		requestedModel,
-		nil,
-		false,
-		0,
-		requiredCapability,
-		false,
-	)
+	return withModelTransientFallback(ctx, func(ctx context.Context) (*Account, error) {
+		account, err := s.selectAccountForModelWithExclusions(
+			ctx, groupID, platform, sessionHash, requestedModel, nil, false, 0, requiredCapability, false,
+		)
+		if err == nil {
+			s.logOpenAIModelTransientFallback(ctx, account, groupID, requestedModel)
+		}
+		return account, err
+	})
 }
 
 // NormalizeOpenAICompatiblePlatform 保留 grok 与国产 OpenAI 兼容供应商（kimi/zhipu/
@@ -313,13 +346,12 @@ func NormalizeOpenAICompatiblePlatform(platform string) string {
 
 // noAvailableOpenAISelectionError builds the standard "no account available" error
 // while preserving the legacy /responses/compact error when applicable.
-// details carries an optional machine-parseable exclusion summary (e.g.
-// "pool=2, filtered: quota_auto_pause_7d=1 runtime_blocked=1") appended in
-// parentheses. It is for server-side logs / ops diagnostics only: handlers
-// never forward this error text to OpenAI-platform clients (they respond with
-// the generic classification message). Callers that must preserve the legacy
-// message pass "".
-func noAvailableOpenAISelectionError(requestedModel string, compactBlocked bool, details string) error {
+// stats carries the exclusion counters: they travel in the structured part of the
+// error (SelectionFailureCounts) for the handler classifier, and are also rendered
+// into the text, e.g. "pool=2, filtered: quota_auto_pause_7d=1 runtime_blocked=1".
+// extra, when non-empty, is appended as a trailing marker. The text is for server
+// logs / ops diagnostics only: handlers never forward it to clients and never parse it.
+func noAvailableOpenAISelectionError(requestedModel string, compactBlocked bool, stats openAISelectionFilterStats, extra string) error {
 	if compactBlocked {
 		return ErrNoAvailableCompactAccounts
 	}
@@ -327,22 +359,8 @@ func noAvailableOpenAISelectionError(requestedModel string, compactBlocked bool,
 	if requestedModel != "" {
 		message = fmt.Sprintf("no available OpenAI accounts supporting model: %s", requestedModel)
 	}
-	if details != "" {
-		message += " (" + details + ")"
-	}
-	return openAINoAvailableSelectionError{message: message}
-}
-
-type openAINoAvailableSelectionError struct {
-	message string
-}
-
-func (e openAINoAvailableSelectionError) Error() string {
-	return e.message
-}
-
-func (e openAINoAvailableSelectionError) Unwrap() error {
-	return ErrNoAvailableAccounts
+	message += " (" + stats.summary(extra) + ")"
+	return NewSelectionFailureError(stats.failureCounts(), message)
 }
 
 // openAICompactSupportTier classifies an OpenAI-compatible account by compact capability.
@@ -472,6 +490,9 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 	}
 	if requireCompact && openAICompactSupportTier(account) == 0 {
 		return "compact_unsupported"
+	}
+	if vetoed, reason := openAIImageSizeVetoReason(ctx, account); vetoed {
+		return reason
 	}
 	return ""
 }
@@ -1001,7 +1022,7 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.C
 	}
 
 	if selected == nil {
-		return nil, noAvailableOpenAISelectionError(requestedModel, compactBlocked, filterStats.summary(""))
+		return nil, noAvailableOpenAISelectionError(requestedModel, compactBlocked, filterStats, "")
 	}
 
 	hydrated, err := s.hydrateSelectedAccount(ctx, selected)
@@ -1042,6 +1063,7 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 	if _, excluded := excludedIDs[accountID]; excluded {
 		return nil
 	}
+	ctx = withOpenAIImageSizeStickyAccount(ctx, accountID)
 
 	account, err := s.getSchedulableAccount(ctx, accountID)
 	if err != nil || account == nil || shouldClearStickySession(account, requestedModel) {
@@ -1058,7 +1080,7 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 		return nil
 	}
-	if s.isOpenAIAccountRequestRuntimeBlocked(account, requestedModel, requireCompact) {
+	if s.isOpenAIAccountRequestRuntimeBlocked(ctx, account, requestedModel, requireCompact) {
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 		return nil
 	}
@@ -1217,7 +1239,13 @@ func (s *OpenAIGatewayService) SelectAccountWithLoadAwareness(ctx context.Contex
 	// 分组利润控制：legacy 公共入口同样装门，保证不经
 	// selectAccountWithScheduler 的调用方也无法绕过利润准入。
 	ctx = s.withOpenAIProfitControlGate(ctx, groupID)
-	return s.selectAccountWithLoadAwareness(ctx, groupID, PlatformOpenAI, sessionHash, requestedModel, excludedIDs, false, "", true)
+	return withModelTransientFallback(ctx, func(ctx context.Context) (*AccountSelectionResult, error) {
+		selection, err := s.selectAccountWithLoadAwareness(ctx, groupID, PlatformOpenAI, sessionHash, requestedModel, excludedIDs, false, "", true)
+		if err == nil && selection != nil {
+			s.logOpenAIModelTransientFallback(ctx, selection.Account, groupID, requestedModel)
+		}
+		return selection, err
+	})
 }
 
 func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, useUpstreamTokenCost bool) (*AccountSelectionResult, error) {
@@ -1226,6 +1254,12 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	}
 	ctx = WithLocalQualityGroup(ctx, groupID)
 	platform = NormalizeOpenAICompatiblePlatform(platform)
+	// Claude 模型跨平台准入闸门（与 Anthropic 网关同源，见
+	// claude_model_admission_gate.go）：claude-* 落到 grok/CN 供应商上游、
+	// 且分组未开启跨协议转换时不可选，与 /v1/chat/completions 的
+	// 404 model_not_found 口径一致。platform 即本入口 override 后的实际上游平台。
+	// 注意：目前没有读取方（见 claude_model_admission_gate.go 顶部说明），这一行暂不起作用。
+	ctx = WithSchedulerClaudeModelGate(ctx, platform, requestedModel)
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
 		slog.Warn("channel pricing restriction blocked request",
 			"group_id", derefGroupID(groupID),
@@ -1243,6 +1277,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			stickyAccountID = accountID
 		}
 	}
+	ctx = withOpenAIImageSizeStickyAccount(ctx, stickyAccountID)
 	if s.concurrencyService == nil || !cfg.LoadBatchEnabled {
 		account, err := s.selectAccountForModelWithExclusions(ctx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability, preferLowUpstreamRate)
 		if err != nil {
@@ -1281,7 +1316,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	}
 	accounts = applySchedulerFreshnessForRequest(ctx, s.accountRepo, s.schedulerSnapshot, accounts)
 	if len(accounts) == 0 {
-		return nil, noAvailableOpenAISelectionError(requestedModel, false, openAISelectionFilterStats{}.summary("freshness_unavailable"))
+		return nil, noAvailableOpenAISelectionError(requestedModel, false, openAISelectionFilterStats{}, "freshness_unavailable")
 	}
 
 	isExcluded := func(accountID int64) bool {
@@ -1310,7 +1345,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 					_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 				} else if !s.openAIAccountMatchesSchedulingGroup(account, groupID) {
 					_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
-				} else if s.isOpenAIAccountRequestRuntimeBlocked(account, requestedModel, requireCompact) {
+				} else if s.isOpenAIAccountRequestRuntimeBlocked(ctx, account, requestedModel, requireCompact) {
 					_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 				} else if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel, requireCompact) {
 					_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
@@ -1399,7 +1434,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			filterStats.exclude("shadow_parent_unhealthy")
 			continue
 		}
-		if s.isOpenAIAccountRequestRuntimeBlocked(acc, requestedModel, requireCompact) {
+		if s.isOpenAIAccountRequestRuntimeBlocked(ctx, acc, requestedModel, requireCompact) {
 			filterStats.exclude("runtime_blocked")
 			continue
 		}
@@ -1420,7 +1455,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 				if isExcluded(acc.ID) ||
 					!isOpenAICompatibleAccountEligibleForRequest(ctx, acc, platform, requestedModel, false, requiredCapability) ||
 					!parentHealthyForShadow(acc, parentLookupL2) ||
-					s.isOpenAIAccountRequestRuntimeBlocked(acc, requestedModel, requireCompact) ||
+					s.isOpenAIAccountRequestRuntimeBlocked(ctx, acc, requestedModel, requireCompact) ||
 					(needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, acc, requestedModel, requireCompact)) {
 					continue
 				}
@@ -1430,7 +1465,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		}
 	}
 	if len(candidates) == 0 {
-		return nil, noAvailableOpenAISelectionError(requestedModel, false, filterStats.summary(""))
+		return nil, noAvailableOpenAISelectionError(requestedModel, false, filterStats, "")
 	}
 	rateOrder := openAILegacyUpstreamRateOrder{}
 	if preferLowUpstreamRate {
@@ -1731,7 +1766,7 @@ func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccountBeforeProfit(
 	if !parentHealthyForShadow(fresh, s.parentAccountLookup(ctx)) {
 		return nil
 	}
-	if s.isOpenAIAccountRequestRuntimeBlocked(fresh, requestedModel, requireCompact) {
+	if s.isOpenAIAccountRequestRuntimeBlocked(ctx, fresh, requestedModel, requireCompact) {
 		return nil
 	}
 	if s.isOpenAIAccountBlockedBySchedulingThreshold(ctx, fresh) {
@@ -1840,7 +1875,7 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBBeforeProfit(ct
 	if !parentHealthyForShadow(latest, s.parentAccountLookup(ctx)) {
 		return nil
 	}
-	if s.isOpenAIAccountRequestRuntimeBlocked(latest, requestedModel, requireCompact) {
+	if s.isOpenAIAccountRequestRuntimeBlocked(ctx, latest, requestedModel, requireCompact) {
 		return nil
 	}
 	if s.isOpenAIAccountBlockedBySchedulingThreshold(ctx, latest) {

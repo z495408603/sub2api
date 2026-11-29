@@ -46,6 +46,10 @@ function mountTable(
   extraProps?: {
     imageRateIndependent?: boolean
     imageRateMultiplier?: number | null
+    videoRateIndependent?: boolean
+    videoRateMultiplier?: number | null
+    toolRateIndependent?: boolean
+    toolRateMultiplier?: number | null
     peakWindow?: string
     peakRateMultiplier?: number | null
   }
@@ -309,6 +313,83 @@ describe('PlazaModelPricingTable', () => {
     expect(text).toContain('modelPlaza.table.perRequest')
     // 单位后缀跟在价格后(按次 → / 次)
     expect(text).toContain('modelPlaza.table.perUnitRequest')
+  })
+
+  it('video 模型按每秒单价 × 倍率展示，带按秒计费徽章与 / 秒后缀', () => {
+    const model = tokenModel({
+      name: 'doubao-seedance-2.5',
+      platform: 'openai',
+      pricing: {
+        billing_mode: 'video',
+        input_price: null,
+        output_price: null,
+        cache_write_price: null,
+        cache_read_price: null,
+        image_input_price: null,
+        image_output_price: null,
+        per_request_price: 0.5,
+        intervals: []
+      },
+      official_pricing: null
+    })
+    const wrapper = mountTable([model], 0.5)
+    const text = wrapper.text()
+    expect(text).toContain('$0.25')
+    expect(text).toContain('modelPlaza.table.perVideo')
+    expect(text).toContain('modelPlaza.table.perUnitVideo')
+  })
+
+  it('视频独立倍率开启时，按秒分档价格 × 视频独立倍率，倍率列展示独立倍率', () => {
+    const model = tokenModel({
+      name: 'grok-imagine-video-1.5',
+      platform: 'grok',
+      pricing: {
+        billing_mode: 'video',
+        input_price: null,
+        output_price: null,
+        cache_write_price: null,
+        cache_read_price: null,
+        image_input_price: null,
+        image_output_price: null,
+        per_request_price: null,
+        intervals: [
+          {
+            min_tokens: 0,
+            max_tokens: null,
+            tier_label: '480p',
+            input_price: null,
+            output_price: null,
+            cache_write_price: null,
+            cache_read_price: null,
+            per_request_price: 0.1
+          },
+          {
+            min_tokens: 0,
+            max_tokens: null,
+            tier_label: '720p',
+            input_price: null,
+            output_price: null,
+            cache_write_price: null,
+            cache_read_price: null,
+            per_request_price: 0.2
+          }
+        ]
+      },
+      official_pricing: null
+    })
+    const wrapper = mountTable([model], 0.1, null, {
+      videoRateIndependent: true,
+      videoRateMultiplier: 0.5
+    })
+    const text = wrapper.text()
+    expect(text).toContain('modelPlaza.table.perVideo')
+    expect(text).toContain('480p')
+    expect(text).toContain('$0.05')
+    expect(text).toContain('720p')
+    expect(text).toContain('$0.10')
+    expect(text).toContain('modelPlaza.table.perUnitVideo')
+    const rateCell = wrapper.findAll('tbody tr td').at(-1)!
+    expect(rateCell.text()).toBe('0.5x')
   })
 
   it('token 模型阶梯定价内联进输入/输出列,按倍率折算', () => {
@@ -780,5 +861,80 @@ describe('PlazaModelPricingTable 分时计价', () => {
     const wrapper = mountTable([tokenModel()], 1)
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
     expect(wrapper.find('[title*="modelPlaza.table.timePricingHint"]').exists()).toBe(false)
+  })
+})
+
+describe('PlazaModelPricingTable DeepSeek 工具端点', () => {
+  function deepSeekTool(name: string, unitPrice: number): PlazaModel {
+    return tokenModel({
+      name,
+      platform: 'deepseek',
+      pricing: {
+        billing_mode: 'per_request',
+        input_price: null,
+        output_price: null,
+        cache_write_price: null,
+        cache_read_price: null,
+        image_input_price: null,
+        image_output_price: null,
+        per_request_price: unitPrice,
+        intervals: []
+      },
+      official_pricing: null
+    })
+  }
+
+  it('按标准顺序展示 5 个工具端点及对应计费单位，默认跟随分组/专属倍率', () => {
+    // 故意乱序输入，断言按 search/fetch/ocr/tts/asr 标准序沉在 token 模型之后
+    const models = [
+      deepSeekTool('deepseek-tools-asr', 0.78),
+      deepSeekTool('deepseek-tools-ocr', 0.0015),
+      tokenModel({ name: 'deepseek-chat', platform: 'deepseek' }),
+      deepSeekTool('deepseek-tools-tts', 300),
+      deepSeekTool('deepseek-tools-fetch', 0.005),
+      deepSeekTool('deepseek-tools-search', 0.005)
+    ]
+    const wrapper = mountTable(models, 0.05)
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(6)
+    expect(rows[0].find('td').text()).toContain('deepseek-chat')
+    expect(rows.slice(1).map((r) => r.find('td').text())).toEqual([
+      expect.stringContaining('deepseek-tools-search'),
+      expect.stringContaining('deepseek-tools-fetch'),
+      expect.stringContaining('deepseek-tools-ocr'),
+      expect.stringContaining('deepseek-tools-tts'),
+      expect.stringContaining('deepseek-tools-asr')
+    ])
+
+    const text = wrapper.text()
+    expect(text).toContain('modelPlaza.table.perTool')
+    expect(text).toContain('$0.00025')
+    expect(text).toContain('modelPlaza.table.perUnitRequest')
+    expect(text).toContain('$0.000075')
+    expect(text).toContain('modelPlaza.table.perUnitPage')
+    expect(text).toContain('$15.00')
+    expect(text).toContain('modelPlaza.table.perUnitMillionChars')
+    expect(text).toContain('$0.039')
+    expect(text).toContain('modelPlaza.table.perUnitHour')
+  })
+
+  it('工具独立倍率开启时仅影响 DeepSeek 工具端点，倍率列展示工具独立倍率且显式 0 正常显示 $0.00', () => {
+    const models = [
+      tokenModel({ name: 'deepseek-chat', platform: 'deepseek' }),
+      deepSeekTool('deepseek-tools-search', 0.005),
+      deepSeekTool('deepseek-tools-fetch', 0)
+    ]
+    const wrapper = mountTable(models, 0.3, 0.2, {
+      toolRateIndependent: true,
+      toolRateMultiplier: 1
+    })
+    const rows = wrapper.findAll('tbody tr')
+    // token 行仍使用专属倍率 0.2x
+    expect(rows[0].findAll('td').at(-1)!.text()).toContain('0.2x')
+    // 工具行使用工具独立倍率 1x（search=0.005, fetch=0）
+    expect(rows[1].text()).toContain('$0.005')
+    expect(rows[1].findAll('td').at(-1)!.text()).toBe('1x')
+    expect(rows[2].text()).toContain('$0.00')
+    expect(rows[2].findAll('td').at(-1)!.text()).toBe('1x')
   })
 })

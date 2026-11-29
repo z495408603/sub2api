@@ -97,7 +97,7 @@ func TestHeadObservationPersistsSuccessfulBatchesDespiteRateLimit(t *testing.T) 
 		}
 		call := calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		if call == 2 {
+		if call >= 2 { // the first request answers; the other batch stays rate limited
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
@@ -105,14 +105,17 @@ func TestHeadObservationPersistsSuccessfulBatchesDespiteRateLimit(t *testing.T) 
 	}))
 	t.Cleanup(server.Close)
 
+	noRetryDelay(t)
 	w, mock, handler := workerFixture(t, newRPCFixture(tr))
 	w.pools["bsc"] = rpc.NewPoolWithHTTPClient(server.URL, server.Client())
 	w.addresses = func(context.Context, string) ([]string, error) { return recipients, nil }
 	mock.ExpectExec(`(?s)UPDATE deposit_transactions SET confirmations = \$1.*status = 'pending'`).
 		WithArgs(int64(2), "bsc", tr.TxHash, tr.LogIndex).WillReturnResult(sqlmock.NewResult(0, 1))
 	err := w.observeHead(t.Context(), w.pools["bsc"], w.chains[0], 110)
-	if err == nil || calls.Load() != 2 {
-		t.Fatalf("expected one partial scan error without retry storm: calls=%d err=%v", calls.Load(), err)
+	// One batch answered, the other stayed rate limited: it is re-run a bounded
+	// number of times (first try + maxBatchRetryRounds), never in a storm.
+	if want := int64(1 + 1 + maxBatchRetryRounds); err == nil || calls.Load() != want {
+		t.Fatalf("expected one partial scan error after bounded re-runs (%d requests): calls=%d err=%v", want, calls.Load(), err)
 	}
 	if len(handler.pending) != 1 || len(handler.processed) != 0 {
 		t.Fatalf("successful batch must be displayed as pending only: pending=%d credited=%d", len(handler.pending), len(handler.processed))
@@ -134,15 +137,21 @@ func TestManualScanSkipsHeadObservation(t *testing.T) {
 	}
 }
 
-func TestHeadObservationRunsBeforeSecurityScan(t *testing.T) {
+// Instant credit can move the balance from a 0-confirmation block, so the head
+// security window must be scanned BEFORE the head observation that may credit.
+// The previous order (observe first, security later) would let a credited
+// deposit outrun the outflow-security check.
+func TestHeadObservationRunsAfterSecurityScan(t *testing.T) {
 	tr := headTransfer()
 	fixture := newRPCFixture(tr)
 	w, mock, handler := workerFixture(t, fixture)
 	w.liveProgress = true
 	securityErr := errors.New("security window unavailable")
+	securityRan := false
 	w.SetSecurityGuards(nil, func(context.Context, *EVMScanner, *rpc.Pool, ChainConfig, uint64, uint64) error {
-		if fixture.callCount("eth_getLogs") == 0 {
-			t.Fatal("security scan ran before the low-latency deposit observation")
+		securityRan = true
+		if len(handler.pending)+len(handler.processed) != 0 {
+			t.Fatal("head observation ran before the security scan")
 		}
 		return securityErr
 	})
@@ -151,8 +160,8 @@ func TestHeadObservationRunsBeforeSecurityScan(t *testing.T) {
 	mock.ExpectQuery(`SELECT last_block`).WithArgs("bsc").
 		WillReturnRows(sqlmock.NewRows([]string{"last_block"}).AddRow(105))
 	err := w.scanChainFrom(t.Context(), w.chains[0], 0)
-	if !errors.Is(err, securityErr) {
-		t.Fatalf("security failure was lost: %v", err)
+	if !securityRan || !errors.Is(err, securityErr) {
+		t.Fatalf("security window missing or failure lost: ran=%t err=%v", securityRan, err)
 	}
 	if len(handler.pending) != 1 || len(handler.processed) != 0 {
 		t.Fatalf("head observation must persist pending only: pending=%d credited=%d", len(handler.pending), len(handler.processed))

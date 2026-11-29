@@ -9,7 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tidwall/gjson"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
 )
 
 // normalizeCodexDelegationBootstrap converts the call-less tool result emitted
@@ -26,39 +27,61 @@ func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
 	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false)
 }
 
-// applyCodexBootstrapNormalizations rewrites call-less Codex bootstrap tool
-// results. Cheap gjson scan first: typical /v1/responses bodies have no
-// automation/delegation items, and a full encoding/json Decoder walk of those
-// bodies was the hottest CPU path on production.
-func applyCodexBootstrapNormalizations(body []byte) (normalized []byte, automationChanged, delegationChanged bool) {
-	if !codexBootstrapInputLooksRelevant(body) {
-		return body, false, false
-	}
-	normalized = body
-	if next, changed := normalizeCodexAutomationBootstrap(normalized); changed {
-		normalized = next
-		automationChanged = true
-	}
-	if next, changed := normalizeCodexDelegationBootstrap(normalized); changed {
-		normalized = next
-		delegationChanged = true
-	}
-	return normalized, automationChanged, delegationChanged
+// codexBootstrapNormalization 记录一次 Codex 客户端引导类条目的归一化结果。
+type codexBootstrapNormalization struct {
+	Body []byte
+	// UntrustedContext: 桌面端/IDE 注入的 call-less 外部上下文 → user 文本。
+	UntrustedContext bool
+	// Automation: 计划任务引导 → user 文本。
+	Automation bool
+	// Delegation: 跨任务委托引导 → user 文本。
+	Delegation bool
 }
 
-func codexBootstrapInputLooksRelevant(body []byte) bool {
-	input := gjson.GetBytes(body, "input")
-	if !input.IsArray() {
+// applyCodexBootstrapNormalizations rewrites call-less Codex bootstrap items.
+// Cheap gjson scan first: typical /v1/responses bodies have no untrusted
+// context/automation/delegation items, and a full encoding/json Decoder walk of
+// those bodies was the hottest CPU path on production.
+func applyCodexBootstrapNormalizations(c *gin.Context, body []byte) codexBootstrapNormalization {
+	result := codexBootstrapNormalization{Body: body}
+	if !codexBootstrapInputLooksRelevant(c, body) {
+		return result
+	}
+	if next, changed := normalizeCodexUntrustedContext(result.Body); changed {
+		result.Body = next
+		result.UntrustedContext = true
+	}
+	if next, changed := normalizeCodexAutomationBootstrap(result.Body); changed {
+		result.Body = next
+		result.Automation = true
+	}
+	if next, changed := normalizeCodexDelegationBootstrap(result.Body); changed {
+		result.Body = next
+		result.Delegation = true
+	}
+	return result
+}
+
+func codexBootstrapInputLooksRelevant(c *gin.Context, body []byte) bool {
+	_ = service.RequestBodyTop(c, body)
+	if len(body) == 0 {
 		return false
 	}
-	found := false
-	input.ForEach(func(_, item gjson.Result) bool {
-		if item.Get("type").String() != "function_call_output" {
-			return true
+	if !bytes.Contains(body, []byte(`\u`)) {
+		if !bytes.Contains(body, []byte("function_call_output")) {
+			return false
 		}
-		namespace := item.Get("namespace").String()
-		name := item.Get("name").String()
-		if isCodexDelegationTool(namespace, name) || (namespace == "codex_app" && name == "automation_update") {
+		if !bytes.Contains(body, []byte("codex_app")) &&
+			!bytes.Contains(body, []byte("codex_tui")) &&
+			!bytes.Contains(body, []byte("agent")) {
+			return false
+		}
+	}
+	found := false
+	service.WalkCodexBootstrapInputCandidates(c, body, func(namespace, name string) bool {
+		if isCodexDelegationTool(namespace, name) ||
+			(namespace == "codex_app" && name == "automation_update") ||
+			isCodexUntrustedContextCandidate(namespace, name) {
 			found = true
 			return false
 		}

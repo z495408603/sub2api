@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -21,13 +22,15 @@ import (
 )
 
 const (
-	emailOAuthCookiePath      = "/api/v1/auth/oauth"
-	emailOAuthStateCookieName = "email_oauth_state"
-	emailOAuthRedirectCookie  = "email_oauth_redirect"
-	emailOAuthProviderCookie  = "email_oauth_provider"
-	emailOAuthAffiliateCookie = "email_oauth_affiliate"
-	emailOAuthCookieMaxAgeSec = 10 * 60
-	emailOAuthDefaultRedirect = "/dashboard"
+	emailOAuthCookiePath       = "/api/v1/auth/oauth"
+	emailOAuthStateCookieName  = "email_oauth_state"
+	emailOAuthRedirectCookie   = "email_oauth_redirect"
+	emailOAuthProviderCookie   = "email_oauth_provider"
+	emailOAuthAffiliateCookie  = "email_oauth_affiliate"
+	emailOAuthIntentCookieName = "email_oauth_intent"
+	emailOAuthBindUserCookie   = "email_oauth_bind_user"
+	emailOAuthCookieMaxAgeSec  = 10 * 60
+	emailOAuthDefaultRedirect  = "/dashboard"
 )
 
 type emailOAuthTokenResponse struct {
@@ -77,11 +80,26 @@ func (h *AuthHandler) emailOAuthStart(c *gin.Context, provider string) {
 		redirectTo = emailOAuthDefaultRedirect
 	}
 
-	secureCookie := isRequestHTTPS(c)
+	secureCookie := h.isRequestHTTPS(c)
 	emailOAuthSetCookie(c, emailOAuthStateCookieName, encodeCookieValue(state), secureCookie)
 	emailOAuthSetCookie(c, emailOAuthRedirectCookie, encodeCookieValue(redirectTo), secureCookie)
 	emailOAuthSetCookie(c, emailOAuthProviderCookie, encodeCookieValue(provider), secureCookie)
+	intent := normalizeOAuthIntent(c.Query("intent"))
+	emailOAuthSetCookie(c, emailOAuthIntentCookieName, encodeCookieValue(intent), secureCookie)
+	if intent == oauthIntentBindCurrentUser {
+		bindCookieValue, err := h.buildOAuthBindUserCookieFromContext(c)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		emailOAuthSetCookie(c, emailOAuthBindUserCookie, encodeCookieValue(bindCookieValue), secureCookie)
+	} else {
+		emailOAuthClearCookie(c, emailOAuthBindUserCookie, secureCookie)
+	}
 	captureOAuthPromoCode(c, secureCookie)
+	if !h.captureOAuthSubsiteOrigin(c, secureCookie) {
+		return
+	}
 	if affCode := strings.TrimSpace(firstNonEmpty(c.Query("aff_code"), c.Query("aff"))); affCode != "" {
 		emailOAuthSetCookie(c, emailOAuthAffiliateCookie, encodeCookieValue(affCode), secureCookie)
 	} else {
@@ -117,13 +135,16 @@ func (h *AuthHandler) emailOAuthCallback(c *gin.Context, provider string) {
 		return
 	}
 
-	secureCookie := isRequestHTTPS(c)
+	secureCookie := h.isRequestHTTPS(c)
 	defer func() {
 		emailOAuthClearCookie(c, emailOAuthStateCookieName, secureCookie)
 		emailOAuthClearCookie(c, emailOAuthRedirectCookie, secureCookie)
 		emailOAuthClearCookie(c, emailOAuthProviderCookie, secureCookie)
 		emailOAuthClearCookie(c, emailOAuthAffiliateCookie, secureCookie)
+		emailOAuthClearCookie(c, emailOAuthIntentCookieName, secureCookie)
+		emailOAuthClearCookie(c, emailOAuthBindUserCookie, secureCookie)
 		clearOAuthPromoCodeCookie(c, secureCookie)
+		clearOAuthSubsiteOriginCookie(c, secureCookie)
 	}()
 	expectedState, err := readCookieDecoded(c, emailOAuthStateCookieName)
 	if err != nil || expectedState == "" || expectedState != state {
@@ -140,6 +161,8 @@ func (h *AuthHandler) emailOAuthCallback(c *gin.Context, provider string) {
 	if redirectTo == "" {
 		redirectTo = emailOAuthDefaultRedirect
 	}
+	intent, _ := readCookieDecoded(c, emailOAuthIntentCookieName)
+	intent = normalizeOAuthIntent(intent)
 
 	tokenResp, err := exchangeEmailOAuthCode(c.Request.Context(), cfg, code)
 	if err != nil {
@@ -151,7 +174,76 @@ func (h *AuthHandler) emailOAuthCallback(c *gin.Context, provider string) {
 		redirectOAuthError(c, frontendCallback, "userinfo_failed", "failed to fetch verified email", singleLine(err.Error()))
 		return
 	}
+	if intent == oauthIntentBindCurrentUser {
+		h.emailOAuthCallbackBindWithProfile(c, provider, frontendCallback, redirectTo, profile)
+		return
+	}
 	h.emailOAuthCallbackWithProfile(c, provider, cfg, frontendCallback, redirectTo, profile)
+}
+
+// emailOAuthCallbackBindWithProfile 处理已登录用户主动绑定 GitHub / Google 的回调：
+// 不登录也不注册，只把本次 OAuth 身份写入 pending 会话，等前端兑换接口
+// （/auth/oauth/pending/exchange）在登录态下把身份绑到当前用户。
+func (h *AuthHandler) emailOAuthCallbackBindWithProfile(
+	c *gin.Context,
+	provider string,
+	frontendCallback string,
+	redirectTo string,
+	profile *emailOAuthProfile,
+) {
+	bindMeta, err := h.readOAuthBindUserMetaFromCookie(c, emailOAuthBindUserCookie)
+	if err != nil {
+		redirectOAuthError(c, frontendCallback, "invalid_state", "invalid oauth bind target", "")
+		return
+	}
+	targetUserID := bindMeta.UserID
+	browserSessionKey, err := generateOAuthPendingBrowserSession()
+	if err != nil {
+		redirectOAuthError(c, frontendCallback, "session_error", "failed to continue oauth bind", "")
+		return
+	}
+	secureCookie := h.isRequestHTTPS(c)
+	setOAuthPendingBrowserCookie(c, browserSessionKey, secureCookie)
+	clearOAuthPendingSessionCookie(c, secureCookie)
+
+	email := strings.TrimSpace(strings.ToLower(profile.Email))
+	upstreamClaims := map[string]any{
+		"email":            email,
+		"email_verified":   profile.EmailVerified,
+		"username":         strings.TrimSpace(profile.Username),
+		"provider":         provider,
+		"provider_key":     provider,
+		"provider_subject": strings.TrimSpace(profile.Subject),
+	}
+	for key, value := range profile.Metadata {
+		if _, exists := upstreamClaims[key]; !exists {
+			upstreamClaims[key] = value
+		}
+	}
+	markAuthAuditEmail(c, profile.Email)
+	if err := h.createOAuthPendingSession(c, oauthPendingSessionPayload{
+		Intent:                 oauthIntentBindCurrentUser,
+		Identity:               service.PendingAuthIdentityKey{ProviderType: provider, ProviderKey: provider, ProviderSubject: strings.TrimSpace(profile.Subject)},
+		TargetUserID:           &targetUserID,
+		BindTokenIssuedAt:      bindMeta.TokenIssuedAt,
+		BindTokenVersion:       bindMeta.TokenVersion,
+		HasBindTokenVersion:    bindMeta.HasTokenVersion,
+		ResolvedEmail:          email,
+		RedirectTo:             redirectTo,
+		BrowserSessionKey:      browserSessionKey,
+		UpstreamIdentityClaims: upstreamClaims,
+		CompletionResponse: map[string]any{
+			"provider": provider,
+			"binding":  true,
+			"redirect": redirectTo,
+		},
+	}); err != nil {
+		markAuthAuditFailureFromError(c, err)
+		redirectOAuthError(c, frontendCallback, "session_error", "failed to continue oauth bind", "")
+		return
+	}
+	markAuthAuditPending(c, "binding_started")
+	redirectToFrontendCallback(c, frontendCallback)
 }
 
 func (h *AuthHandler) emailOAuthCallbackWithProfile(
@@ -174,31 +266,46 @@ func (h *AuthHandler) emailOAuthCallbackWithProfile(
 		UpstreamMetadata: profile.Metadata,
 	}
 	affiliateCode := h.emailOAuthAffiliateCode(c)
+	// 审计：只登记尝试账号的邮箱指纹，绝不落明文。
+	markAuthAuditEmail(c, profile.Email)
 	if shouldCreate, err := h.emailOAuthShouldCreatePendingRegistration(c.Request.Context(), input); err != nil {
+		markAuthAuditFailureFromError(c, err)
 		redirectOAuthError(c, frontendCallback, infraerrors.Reason(err), infraerrors.Message(err), "")
 		return
 	} else if shouldCreate {
 		if pendingErr := h.createEmailOAuthRegistrationPendingSession(c, provider, frontendCallback, redirectTo, profile); pendingErr != nil {
+			markAuthAuditFailureFromError(c, pendingErr)
 			redirectOAuthError(c, frontendCallback, infraerrors.Reason(pendingErr), infraerrors.Message(pendingErr), "")
 			return
 		}
+		markAuthAuditPending(c, "registration_required")
 		redirectToFrontendCallback(c, frontendCallback)
 		return
 	}
 
+	oauthCtx := h.applyCookieOAuthSubsiteContext(c)
 	tokenPair, user, err := h.authService.LoginOrRegisterVerifiedEmailOAuthWithSignupCodes(
-		c.Request.Context(),
+		oauthCtx,
 		input,
 		"",
 		affiliateCode,
 		readOAuthPromoCode(c),
 	)
 	if err != nil {
+		if errors.Is(err, service.ErrLoginTOTPRequired) {
+			if user == nil {
+				redirectOAuthError(c, frontendCallback, "two_factor_unavailable", "two-factor verification is unavailable", "")
+				return
+			}
+			h.redirectEmailOAuthPending2FAChallenge(c, user, provider, input, frontendCallback, redirectTo)
+			return
+		}
 		if errors.Is(err, service.ErrOAuthInvitationRequired) {
 			if pendingErr := h.createEmailOAuthRegistrationPendingSession(c, provider, frontendCallback, redirectTo, profile); pendingErr != nil {
 				redirectOAuthError(c, frontendCallback, infraerrors.Reason(pendingErr), infraerrors.Message(pendingErr), "")
 				return
 			}
+			markAuthAuditPending(c, "invitation_required")
 			redirectToFrontendCallback(c, frontendCallback)
 			return
 		}
@@ -206,16 +313,261 @@ func (h *AuthHandler) emailOAuthCallbackWithProfile(
 		return
 	}
 	if err := h.ensureBackendModeAllowsUser(c.Request.Context(), user); err != nil {
+		if tokenPair != nil {
+			_ = h.authService.RevokeRefreshToken(c.Request.Context(), tokenPair.RefreshToken)
+		}
 		redirectOAuthError(c, frontendCallback, "login_blocked", infraerrors.Reason(err), infraerrors.Message(err))
 		return
 	}
 
+	markAuthAuditSuccess(c, user.ID, user.Email)
+	h.redirectEmailOAuthSession(c, provider, frontendCallback, redirectTo, tokenPair, user)
+}
+
+// emailOAuthCodeExchangeEnabled 报告是否启用「OAuth 回调只下发一次性 code」。
+// 默认开启；security.oauth_code_exchange_enabled=false 或 Redis 未配置时
+// 退回旧的 fragment 令牌方案（保留一个版本的兼容窗口，便于回滚）。
+func (h *AuthHandler) emailOAuthCodeExchangeEnabled() bool {
+	if h == nil || h.cfg == nil || h.authService == nil {
+		return false
+	}
+	return h.cfg.Security.OAuthCodeExchangeEnabled && h.authService.OAuthCodeExchangeAvailable()
+}
+
+// redirectEmailOAuthSession 把已认证的会话交回前端。
+// 默认路径：URL fragment 里只放一次性 code（60 秒、只能兑换一次），前端立刻
+// POST /api/v1/auth/oauth/exchange 换取令牌并清理 URL，令牌不再进入浏览历史、
+// Referer 或前端日志。兼容路径：创建 code 失败时退回旧的 fragment 令牌方案，
+// 避免因为一次性码存储故障把所有人挡在登录门外。
+func (h *AuthHandler) redirectEmailOAuthSession(
+	c *gin.Context,
+	provider string,
+	frontendCallback string,
+	redirectTo string,
+	tokenPair *service.TokenPair,
+	user *service.User,
+) {
+	if h.tryRedirectSubsiteOAuthDirectHandoff(c, user, provider, frontendCallback, redirectTo, tokenPair) {
+		return
+	}
+	if h.emailOAuthCodeExchangeEnabled() && user != nil {
+		code, err := h.authService.CreateOAuthLoginCode(c.Request.Context(), user.ID, provider, redirectTo)
+		if err == nil && code != "" {
+			// 回调路径已生成过令牌对；改用 code 后它们不会被下发，立即撤销，
+			// 避免在 Redis 里留下永远到不了浏览器的 refresh token。
+			if tokenPair != nil {
+				_ = h.authService.RevokeRefreshToken(c.Request.Context(), tokenPair.RefreshToken)
+			}
+			fragment := url.Values{}
+			fragment.Set("code", code)
+			fragment.Set("redirect", redirectTo)
+			redirectWithFragment(c, frontendCallback, fragment)
+			return
+		}
+		slog.Warn("oauth code exchange unavailable, falling back to fragment tokens", "error", err)
+	}
+	if tokenPair == nil {
+		redirectOAuthError(c, frontendCallback, "session_error", "failed to issue session", "")
+		return
+	}
 	fragment := url.Values{}
 	fragment.Set("access_token", tokenPair.AccessToken)
 	fragment.Set("refresh_token", tokenPair.RefreshToken)
 	fragment.Set("expires_in", fmt.Sprintf("%d", tokenPair.ExpiresIn))
 	fragment.Set("token_type", "Bearer")
 	fragment.Set("redirect", redirectTo)
+	redirectWithFragment(c, frontendCallback, fragment)
+}
+
+// OAuthCodeExchangeRequest 是一次性登录码兑换请求。
+type OAuthCodeExchangeRequest struct {
+	Code string `json:"code" binding:"required"`
+}
+
+// OAuthCodeExchangeResponse 是一次性登录码兑换结果，字段与登录响应保持一致。
+type OAuthCodeExchangeResponse struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int    `json:"expires_in"`
+	TokenType    string `json:"token_type"`
+	Provider     string `json:"provider,omitempty"`
+	Redirect     string `json:"redirect,omitempty"`
+}
+
+// OAuthCodeExchange 用 OAuth 回调下发的一次性 code 换取令牌对。
+// POST /api/v1/auth/oauth/exchange
+//
+// 安全属性：
+//   - code 60 秒过期，Redis GET+DEL 原子消费，重复兑换返回 OAUTH_CODE_INVALID；
+//   - 令牌在此请求的会话指纹（IP/UA）下签发，回调页与兑换请求必须来自同一浏览器；
+//   - 不在响应里返回用户资料，前端拿到令牌后再走 /auth/me（保持既有登录流程）。
+func (h *AuthHandler) OAuthCodeExchange(c *gin.Context) {
+	var req OAuthCodeExchangeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	ctx := c.Request.Context()
+	codeData, err := h.authService.ConsumeOAuthLoginCode(ctx, req.Code)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	user, err := h.authService.GetActiveUserForLogin(ctx, codeData.UserID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := h.ensureBackendModeAllowsUser(ctx, user); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	tokenPair, err := h.authService.GenerateTokenPair(ctx, user, "")
+	if err != nil {
+		slog.Error("failed to issue session for oauth code exchange", "error", err)
+		response.ErrorFrom(c, service.ErrServiceUnavailable)
+		return
+	}
+	response.Success(c, OAuthCodeExchangeResponse{
+		AccessToken:  tokenPair.AccessToken,
+		RefreshToken: tokenPair.RefreshToken,
+		ExpiresIn:    tokenPair.ExpiresIn,
+		TokenType:    "Bearer",
+		Provider:     codeData.Provider,
+		Redirect:     codeData.RedirectTo,
+	})
+}
+
+// redirectEmailOAuthPending2FAChallenge 在已有账号触发 2FA（TOTP / Passkey / 双因子）时，
+// 不向 auth_identities/users 提前落库，也不签发任何令牌，而是把待绑定身份写入 pending 会话并跳回前端回调页，
+// 由前端通过 POST /auth/oauth/pending/exchange 拉取完整多因子挑战（含 Passkey options），
+// 等全部必需因子验证通过后再原子完成绑定并签发会话。
+func (h *AuthHandler) redirectEmailOAuthPending2FAChallenge(
+	c *gin.Context,
+	user *service.User,
+	provider string,
+	input service.EmailOAuthIdentityInput,
+	frontendCallback string,
+	redirectTo string,
+) {
+	if h == nil || user == nil || h.totpService == nil {
+		redirectOAuthError(c, frontendCallback, "two_factor_unavailable", "two-factor verification is unavailable", "")
+		return
+	}
+	if err := h.ensureBackendModeAllowsUser(c.Request.Context(), user); err != nil {
+		redirectOAuthError(c, frontendCallback, "login_blocked", infraerrors.Reason(err), infraerrors.Message(err))
+		return
+	}
+	factors, err := h.totpService.LoginRequiredFactors(c.Request.Context(), user)
+	if err != nil || len(factors) == 0 {
+		redirectOAuthError(c, frontendCallback, "two_factor_unavailable", "two-factor verification is unavailable", "")
+		return
+	}
+	if h.entClient() != nil && strings.TrimSpace(input.ProviderType) != "" && strings.TrimSpace(input.ProviderSubject) != "" {
+		browserSessionKey, genErr := generateOAuthPendingBrowserSession()
+		if genErr != nil {
+			redirectOAuthError(c, frontendCallback, "two_factor_unavailable", "failed to create two-factor session", "")
+			return
+		}
+		secureCookie := h.isRequestHTTPS(c)
+		setOAuthPendingBrowserCookie(c, browserSessionKey, secureCookie)
+
+		providerType := strings.TrimSpace(input.ProviderType)
+		providerKey := strings.TrimSpace(input.ProviderKey)
+		if providerKey == "" {
+			providerKey = providerType
+		}
+		upstreamClaims := map[string]any{
+			"email":            strings.TrimSpace(strings.ToLower(input.Email)),
+			"email_verified":   input.EmailVerified,
+			"username":         strings.TrimSpace(input.Username),
+			"provider":         provider,
+			"provider_key":     providerKey,
+			"provider_subject": strings.TrimSpace(input.ProviderSubject),
+		}
+		if strings.TrimSpace(input.DisplayName) != "" {
+			upstreamClaims["suggested_display_name"] = strings.TrimSpace(input.DisplayName)
+		}
+		if strings.TrimSpace(input.AvatarURL) != "" {
+			upstreamClaims["suggested_avatar_url"] = strings.TrimSpace(input.AvatarURL)
+		}
+		for key, value := range input.UpstreamMetadata {
+			if _, exists := upstreamClaims[key]; !exists {
+				upstreamClaims[key] = value
+			}
+		}
+		targetUserID := user.ID
+		if createErr := h.createOAuthPendingSession(c, oauthPendingSessionPayload{
+			Intent:                 oauthIntentLogin,
+			Identity:               service.PendingAuthIdentityKey{ProviderType: providerType, ProviderKey: providerKey, ProviderSubject: strings.TrimSpace(input.ProviderSubject)},
+			TargetUserID:           &targetUserID,
+			PendingBindAfter2FA:    true,
+			ResolvedEmail:          user.Email,
+			RedirectTo:             redirectTo,
+			BrowserSessionKey:      browserSessionKey,
+			UpstreamIdentityClaims: upstreamClaims,
+			CompletionResponse: map[string]any{
+				"provider": provider,
+				"redirect": redirectTo,
+			},
+		}); createErr != nil {
+			clearOAuthPendingSessionCookie(c, secureCookie)
+			clearOAuthPendingBrowserCookie(c, secureCookie)
+			redirectOAuthError(c, frontendCallback, "two_factor_unavailable", "failed to create two-factor session", "")
+			return
+		}
+		markAuthAuditChallenge(c, user.ID, user.Email)
+		redirectToFrontendCallback(c, frontendCallback)
+		return
+	}
+	h.redirectEmailOAuthTOTPChallenge(c, user, provider, frontendCallback, redirectTo)
+}
+
+// redirectEmailOAuthTOTPChallenge 为已启用 2FA 的已有账号签发一次性 2FA 登录会话，
+// 前端拿到 requires_2fa + temp_token 后走 /auth/login/2fa 完成验证再拿 token。
+// 这里不签发任何 access/refresh token，避免 OAuth 路径绕过登录二次验证。
+func (h *AuthHandler) redirectEmailOAuthTOTPChallenge(
+	c *gin.Context,
+	user *service.User,
+	provider string,
+	frontendCallback string,
+	redirectTo string,
+) {
+	if h.totpService == nil || user == nil {
+		redirectOAuthError(c, frontendCallback, "two_factor_unavailable", "two-factor verification is unavailable", "")
+		return
+	}
+	if err := h.ensureBackendModeAllowsUser(c.Request.Context(), user); err != nil {
+		redirectOAuthError(c, frontendCallback, "login_blocked", infraerrors.Reason(err), infraerrors.Message(err))
+		return
+	}
+	factors, err := h.totpService.LoginRequiredFactors(c.Request.Context(), user)
+	if err != nil || len(factors) == 0 {
+		redirectOAuthError(c, frontendCallback, "two_factor_unavailable", "two-factor verification is unavailable", "")
+		return
+	}
+	tempToken, err := h.totpService.CreateLoginSessionForFactors(c.Request.Context(), user.ID, user.Email, factors, nil)
+	if err != nil {
+		redirectOAuthError(c, frontendCallback, "two_factor_unavailable", "failed to create two-factor session", "")
+		return
+	}
+	subsiteTenant := h.readValidatedOAuthSubsiteOrigin(c)
+	if subsiteTenant != nil && subsiteTenant.IsActive() {
+		h.attachTotpLoginSubsiteHandoff(c.Request.Context(), tempToken, subsiteTenant, redirectTo, provider)
+	}
+	// 审计：OAuth 登录被 2FA 拦下（挑战下发，未签发会话）。
+	markAuthAuditChallenge(c, user.ID, user.Email)
+	fragment := url.Values{}
+	fragment.Set("requires_2fa", "1")
+	fragment.Set("temp_token", tempToken)
+	fragment.Set("user_email_masked", service.MaskEmail(user.Email))
+	fragment.Set("required_factors", strings.Join(service.FactorStrings(factors), ","))
+	fragment.Set("next_factor", factors[0].String())
+	fragment.Set("provider", provider)
+	fragment.Set("redirect", redirectTo)
+	if subsiteTenant != nil && subsiteTenant.IsActive() {
+		fragment.Set("subsite_domain", subsiteTenant.Domain)
+	}
 	redirectWithFragment(c, frontendCallback, fragment)
 }
 
@@ -272,7 +624,7 @@ func (h *AuthHandler) createEmailOAuthRegistrationPendingSession(
 	if err != nil {
 		return infraerrors.InternalServer("PENDING_AUTH_SESSION_CREATE_FAILED", "failed to create pending auth session").WithCause(err)
 	}
-	setOAuthPendingBrowserCookie(c, browserSessionKey, isRequestHTTPS(c))
+	setOAuthPendingBrowserCookie(c, browserSessionKey, h.isRequestHTTPS(c))
 
 	email := strings.TrimSpace(strings.ToLower(profile.Email))
 	username := strings.TrimSpace(profile.Username)
@@ -372,8 +724,9 @@ func (h *AuthHandler) completeEmailOAuthRegistration(c *gin.Context, provider st
 		affiliateCode = pendingSessionStringValue(session.UpstreamIdentityClaims, "aff_code")
 	}
 
+	regCtx := h.applyPendingOAuthSubsiteContext(c.Request.Context(), session)
 	tokenPair, user, err := h.authService.RegisterVerifiedOAuthEmailAccount(
-		c.Request.Context(),
+		regCtx,
 		strings.TrimSpace(session.ResolvedEmail),
 		req.Password,
 		strings.TrimSpace(req.InvitationCode),
@@ -389,13 +742,13 @@ func (h *AuthHandler) completeEmailOAuthRegistration(c *gin.Context, provider st
 		response.ErrorFrom(c, infraerrors.ServiceUnavailable("PENDING_AUTH_NOT_READY", "pending auth service is not ready"))
 		return
 	}
-	tx, err := client.Tx(c.Request.Context())
+	tx, err := client.Tx(regCtx)
 	if err != nil {
 		response.ErrorFrom(c, infraerrors.InternalServer("PENDING_AUTH_BIND_APPLY_FAILED", "failed to consume pending oauth session").WithCause(err))
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	txCtx := dbent.NewTxContext(c.Request.Context(), tx)
+	txCtx := dbent.NewTxContext(regCtx, tx)
 	sessionForBinding := *session
 	sessionForBinding.UpstreamIdentityClaims = clonePendingMap(session.UpstreamIdentityClaims)
 	if strings.TrimSpace(req.InvitationCode) != "" {
@@ -439,9 +792,10 @@ func (h *AuthHandler) completeEmailOAuthRegistration(c *gin.Context, provider st
 		return
 	}
 	h.authService.ApplyOAuthSignupPromoCode(c.Request.Context(), user.ID, pendingOAuthPromoCode(session))
+	markAuthAuditSuccess(c, user.ID, user.Email)
 	h.authService.RecordSuccessfulLogin(c.Request.Context(), user.ID)
 	clearCookies()
-	writeOAuthTokenPairResponse(c, tokenPair)
+	h.writeOAuthTokenPairWithSubsiteHandoff(c, session, user, strings.TrimSpace(session.ProviderType), tokenPair)
 }
 
 func (h *AuthHandler) getEmailOAuthConfig(ctx context.Context, provider string) (config.EmailOAuthProviderConfig, error) {

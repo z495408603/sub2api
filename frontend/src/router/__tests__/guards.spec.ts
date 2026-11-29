@@ -1,6 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { resolveCompletedSetupRedirectPath } from '@/router/setupRedirect'
+import { isRestrictedInSimpleMode } from '@/router/simpleMode'
+import { installNavigationGuards } from '@/router/guards'
+import { useAuthStore } from '@/stores/auth'
 
 // Mock 导航加载状态
 vi.mock('@/composables/useNavigationLoading', () => {
@@ -91,6 +95,7 @@ function simulateGuard(
         '/auth/oidc/callback',
         '/auth/wechat/callback',
         '/auth/wechat/payment/callback',
+        '/auth/subsite-callback',
       ]
       const pendingAuthPaths = ['/register', '/email-verify']
       const isAllowed =
@@ -115,16 +120,8 @@ function simulateGuard(
   }
 
   // 简易模式限制
-  if (authState.isSimpleMode) {
-    const restrictedPaths = [
-      '/admin/subscriptions',
-      '/admin/redeem',
-      '/subscriptions',
-      '/redeem',
-    ]
-    if (restrictedPaths.some((path) => toPath.startsWith(path))) {
-      return authState.isAdmin ? '/admin/dashboard' : '/dashboard'
-    }
+  if (authState.isSimpleMode && isRestrictedInSimpleMode(toPath)) {
+    return authState.isAdmin ? '/admin/dashboard' : '/dashboard'
   }
 
   // Backend mode: admin gets full access, non-admin blocked
@@ -527,6 +524,84 @@ describe('路由守卫逻辑', () => {
       }
       const redirect = simulateGuard('/email-verify', { requiresAuth: false }, authState)
       expect(redirect).toBe('/login')
+    })
+  })
+
+  describe('installNavigationGuards redirect-back behavior', () => {
+    function buildGuardedRouter() {
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [
+          { path: '/login', component: { template: '<div />' }, meta: { requiresAuth: false } },
+          { path: '/register', component: { template: '<div />' }, meta: { requiresAuth: false } },
+          { path: '/docs', component: { template: '<div />' }, meta: { requiresAuth: false } },
+          { path: '/dashboard', component: { template: '<div />' }, meta: { requiresAuth: true } },
+          { path: '/admin/dashboard', component: { template: '<div />' }, meta: { requiresAuth: true, requiresAdmin: true } },
+        ],
+      })
+      installNavigationGuards(router, false)
+      return router
+    }
+
+    it('honors sanitized ?redirect= when an already-authenticated user hits /login or /register', async () => {
+      const authStore = useAuthStore()
+      authStore.token = 'demo-token'
+      authStore.user = { id: 1, role: 'user', email: 'u@example.test' } as never
+
+      const router = buildGuardedRouter()
+      await router.push('/login?redirect=%2Fdocs%3Fpage%3Dagent-setup%26agent%3Dopencode')
+      expect(router.currentRoute.value.fullPath).toBe('/docs?page=agent-setup&agent=opencode')
+
+      await router.push('/register?redirect=%2Fdocs%3Fpage%3Dagent-setup')
+      expect(router.currentRoute.value.fullPath).toBe('/docs?page=agent-setup')
+    })
+
+    it('falls back to dashboard for unsafe or self-referential redirects when authenticated', async () => {
+      const authStore = useAuthStore()
+      authStore.token = 'demo-token'
+      authStore.user = { id: 1, role: 'user', email: 'u@example.test' } as never
+
+      const router = buildGuardedRouter()
+      await router.push('/login?redirect=%2F%2Fevil.example%2Fphish')
+      expect(router.currentRoute.value.fullPath).toBe('/dashboard')
+
+      await router.push('/login?redirect=%2Flogin')
+      expect(router.currentRoute.value.fullPath).toBe('/dashboard')
+    })
+
+    it('allows /auth/subsite-callback in backend mode and gates /subsite-admin and /admin/subsites', async () => {
+      const { useAppStore } = await import('@/stores/app')
+      const appStore = useAppStore()
+      appStore.cachedPublicSettings = { backend_mode_enabled: true } as never
+
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [
+          { path: '/login', component: { template: '<div />' }, meta: { requiresAuth: false } },
+          { path: '/dashboard', component: { template: '<div />' }, meta: { requiresAuth: true } },
+          { path: '/auth/subsite-callback', component: { template: '<div />' }, meta: { requiresAuth: false } },
+          { path: '/subsite-admin', component: { template: '<div />' }, meta: { requiresAuth: true, requiresAdmin: false } },
+          { path: '/admin/subsites', component: { template: '<div />' }, meta: { requiresAuth: true, requiresAdmin: true } },
+        ],
+      })
+      installNavigationGuards(router, false)
+
+      await router.push('/auth/subsite-callback')
+      expect(router.currentRoute.value.path).toBe('/auth/subsite-callback')
+
+      await router.push('/subsite-admin')
+      expect(router.currentRoute.value.path).toBe('/login')
+
+      appStore.cachedPublicSettings = { backend_mode_enabled: false } as never
+      const authStore = useAuthStore()
+      authStore.token = 'demo-token'
+      authStore.user = { id: 10, role: 'user', email: 'u@example.test' } as never
+
+      await router.push('/subsite-admin')
+      expect(router.currentRoute.value.path).toBe('/subsite-admin')
+
+      await router.push('/admin/subsites')
+      expect(router.currentRoute.value.path).toBe('/dashboard')
     })
   })
 })

@@ -67,6 +67,10 @@ const (
 	// defaultUpstreamTLSHandshakeTimeout: TLS 握手超时（10秒）
 	// 与建连超时同量级，避免 TCP 已连通但对端不推进握手时无限等待
 	defaultUpstreamTLSHandshakeTimeout = 10 * time.Second
+	// defaultUpstreamReadBufferSize / WriteBufferSize: 32KB 传输层读写缓冲，
+	// 降低大请求体与高频 SSE 流式响应的系统调用与缓冲切分次数。
+	defaultUpstreamReadBufferSize  = 32 * 1024
+	defaultUpstreamWriteBufferSize = 32 * 1024
 	// defaultMaxUpstreamClients: 默认最大客户端缓存数量
 	// 超出后会淘汰最久未使用的客户端
 	defaultMaxUpstreamClients = 5000
@@ -165,6 +169,12 @@ type httpUpstreamService struct {
 	clients map[string]*upstreamClientEntry // 客户端缓存池，key 由隔离策略决定
 	// OpenAI 走 HTTP/HTTPS 代理时的 H2->H1 回退状态（key=标准化 proxyKey）
 	openAIHTTP2Fallbacks sync.Map
+	// attemptObserver 观察每次上游 HTTP 尝试的结果（账号错误率断路器），启动时挂一次，可为空。
+	attemptObserver atomic.Pointer[upstreamAttemptObserverBox]
+}
+
+type upstreamAttemptObserverBox struct {
+	observer service.UpstreamAttemptObserver
 }
 
 // NewHTTPUpstream 创建通用 HTTP 上游服务
@@ -196,6 +206,67 @@ func captureUpstreamHeadersForOps(req *http.Request, resp *http.Response) {
 	service.CaptureOpsUpstreamHeaders(req.Context(), req, resp)
 }
 
+// SetUpstreamAttemptObserver 注册上游尝试观察者（实现 service.UpstreamAttemptObservable）。
+func (s *httpUpstreamService) SetUpstreamAttemptObserver(observer service.UpstreamAttemptObserver) {
+	if observer == nil {
+		s.attemptObserver.Store(nil)
+		return
+	}
+	s.attemptObserver.Store(&upstreamAttemptObserverBox{observer: observer})
+}
+
+// observeUpstreamAttempt 在 Do / DoWithTLS 各自真正发出请求之后调用一次（DoWithTLS 在 profile 为空或
+// 明文 http 时会转调 Do，所以每次尝试只会被观察一次）。观察者拿到的是这一次尝试的结果，重试的每一次
+// 都单独算一次。观察只是旁路统计，任何情况下（含 panic）都不得影响转发主链路。
+func (s *httpUpstreamService) observeUpstreamAttempt(req *http.Request, accountID int64, resp *http.Response, err error) {
+	box := s.attemptObserver.Load()
+	if box == nil || req == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+	}
+	ctx := req.Context()
+	// 个别状态码要看响应体前缀才能分对类（Anthropic 的组织禁用 400、Grok 的内容安全 403、Antigravity 的容量不足 503）：
+	// 观察者说需要才预读，预读的内容原样还给调用方；其余请求不多读一个字节。
+	if bodyObserver, ok := box.observer.(service.UpstreamAttemptBodyObserver); ok && err == nil && resp != nil &&
+		bodyObserver.WantsAttemptBody(ctx, accountID, status) {
+		bodyObserver.ObserveUpstreamAttemptBody(ctx, accountID, status, nil, peekResponseBody(resp, service.UpstreamAttemptBodyPeekLimit))
+		return
+	}
+	box.observer.ObserveUpstreamAttempt(ctx, accountID, status, err)
+}
+
+// peekResponseBody 读出响应体的前 limit 字节供观察者分类，并把 resp.Body 恢复成「已读前缀 + 剩余」，
+// 调用方读到的内容与没有预读时完全一致。若预读阶段遇到非 EOF 读错误，则把该错误固定在前缀之后重放，
+// 既不吞掉一次性错误 reader 的错误，也不对已失败的底层 reader 发起二次读取。
+func peekResponseBody(resp *http.Response, limit int64) []byte {
+	if resp == nil || resp.Body == nil || resp.Body == http.NoBody || limit <= 0 {
+		return nil
+	}
+	original := resp.Body
+	prefix, err := io.ReadAll(io.LimitReader(original, limit))
+	var rest io.Reader = original
+	if err != nil {
+		rest = peekErrReader{err: err}
+	}
+	resp.Body = &prefixedReadCloser{
+		Reader: io.MultiReader(bytes.NewReader(prefix), rest),
+		Closer: original,
+	}
+	return prefix
+}
+
+type peekErrReader struct {
+	err error
+}
+
+func (r peekErrReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
 // Do 执行 HTTP 请求
 // 根据隔离策略获取或创建客户端，并跟踪请求生命周期
 //
@@ -213,6 +284,7 @@ func captureUpstreamHeadersForOps(req *http.Request, resp *http.Response) {
 //   - 调用方必须关闭 resp.Body，否则会导致 inFlight 计数泄漏
 //   - inFlight > 0 的客户端不会被淘汰，确保活跃请求不被中断
 func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	origReq := req
 	if req != nil {
 		requestcapture.FromContext(req.Context()).BindAccount(accountID)
 		req = req.WithContext(requestcapture.WithAccount(req.Context(), accountID))
@@ -238,9 +310,12 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 
 	// 执行请求
 	client := s.httpClientForUpstreamRequest(entry.client, req)
-	client = httpClientWithGrokAccessDeniedFallback(client)
+	releaseWrappedPayload := wrapUpstreamRequestPayloadForRelease(req)
 	resp, err := observedUpstreamRequest(client, req)
 	captureUpstreamHeadersForOps(req, resp)
+	s.observeUpstreamAttempt(req, accountID, resp, err)
+	releaseWrappedPayload()
+	clearCallerRequestPayload(origReq, req)
 	if err != nil {
 		// 请求失败，立即减少计数
 		atomic.AddInt64(&entry.inFlight, -1)
@@ -266,17 +341,22 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 // profile 为 nil 时不启用 TLS 指纹，行为与 Do 方法相同。
 // profile 非 nil 时使用指定的 Profile 进行 TLS 指纹伪装。
 func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	origReq := req
 	if req != nil {
 		requestcapture.FromContext(req.Context()).BindAccount(accountID)
 		req = req.WithContext(requestcapture.WithAccount(req.Context(), accountID))
 	}
 	if profile == nil {
-		return s.Do(req, proxyURL, accountID, accountConcurrency)
+		resp, err := s.Do(req, proxyURL, accountID, accountConcurrency)
+		clearCallerRequestPayload(origReq, req)
+		return resp, err
 	}
 	// Plain HTTP has no TLS handshake to fingerprint. Reuse the normal transport
 	// so a configured HTTP or SOCKS proxy is not bypassed.
 	if req != nil && req.URL != nil && strings.EqualFold(req.URL.Scheme, "http") {
-		return s.Do(req, proxyURL, accountID, accountConcurrency)
+		resp, err := s.Do(req, proxyURL, accountID, accountConcurrency)
+		clearCallerRequestPayload(origReq, req)
+		return resp, err
 	}
 	applyGrokCLIProxyHeaders(req)
 	upstreamProfile := service.HTTPUpstreamProfileDefault
@@ -305,9 +385,12 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	}
 
 	client := s.httpClientForUpstreamRequest(entry.client, req)
-	client = httpClientWithGrokAccessDeniedFallback(client)
+	releaseWrappedPayload := wrapUpstreamRequestPayloadForRelease(req)
 	resp, err := observedUpstreamRequest(client, req)
 	captureUpstreamHeadersForOps(req, resp)
+	s.observeUpstreamAttempt(req, accountID, resp, err)
+	releaseWrappedPayload()
+	clearCallerRequestPayload(origReq, req)
 	if err != nil {
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
@@ -323,27 +406,37 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	return resp, nil
 }
 
-// httpClientForUpstreamRequest 按请求上下文的标记派生客户端：禁用重定向，或对重定向的每一跳做主机校验。
-// 派生的克隆与缓存客户端共享 Transport；未打标记时原样返回。
+// httpClientForUpstreamRequest 按请求上下文的标记与目标主机派生客户端：禁用重定向、
+// 对重定向的每一跳做主机校验，以及仅为 Grok CLI 代理主机挂载 403 回退包装器。
+// 派生的克隆与缓存客户端共享底层 Transport；均无需改写时原样返回。
 func (s *httpUpstreamService) httpClientForUpstreamRequest(client *http.Client, req *http.Request) *http.Client {
 	if client == nil || req == nil {
 		return client
 	}
 	ctx := req.Context()
+	disableRedirects := service.HTTPUpstreamRedirectsDisabled(ctx)
+	publicHostsOnly := !disableRedirects && service.HTTPUpstreamPublicHostsOnly(ctx) && client.CheckRedirect == nil
+	grokFallback := isGrokCLIProxyRequest(req)
+	if !disableRedirects && !publicHostsOnly && !grokFallback {
+		return client
+	}
+	clone := *client
 	switch {
-	case service.HTTPUpstreamRedirectsDisabled(ctx):
-		clone := *client
+	case disableRedirects:
 		clone.CheckRedirect = func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}
-		return &clone
-	case service.HTTPUpstreamPublicHostsOnly(ctx) && client.CheckRedirect == nil:
-		clone := *client
+	case publicHostsOnly:
 		clone.CheckRedirect = s.redirectChecker
-		return &clone
-	default:
-		return client
 	}
+	if grokFallback {
+		base := clone.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		clone.Transport = &grokAccessDeniedFallbackTransport{base: base}
+	}
+	return &clone
 }
 
 // grokAccessDeniedFallbackTransport preserves the subscription CLI proxy as
@@ -354,19 +447,6 @@ func (s *httpUpstreamService) httpClientForUpstreamRequest(client *http.Client, 
 // original response so account scheduling semantics do not change.
 type grokAccessDeniedFallbackTransport struct {
 	base http.RoundTripper
-}
-
-func httpClientWithGrokAccessDeniedFallback(client *http.Client) *http.Client {
-	if client == nil {
-		return nil
-	}
-	clone := *client
-	base := clone.Transport
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	clone.Transport = &grokAccessDeniedFallbackTransport{base: base}
-	return &clone
 }
 
 func (t *grokAccessDeniedFallbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -419,10 +499,13 @@ func isGrokCLICompatibilityAccessDenied(body []byte) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(payload.Error)), chatEndpointDeniedPrefix)
 }
 
+func isGrokCLIProxyRequest(req *http.Request) bool {
+	return req != nil && req.URL != nil && strings.EqualFold(strings.TrimSpace(req.URL.Hostname()), grokCLIProxyHost)
+}
+
 func isGrokCLIAccessDeniedFallbackCandidate(req *http.Request, resp *http.Response) bool {
-	return req != nil && req.URL != nil && req.GetBody != nil && resp != nil &&
+	return isGrokCLIProxyRequest(req) && req.GetBody != nil && resp != nil &&
 		resp.StatusCode == http.StatusForbidden &&
-		strings.EqualFold(strings.TrimSpace(req.URL.Hostname()), grokCLIProxyHost) &&
 		strings.EqualFold(strings.TrimSpace(req.Header.Get("X-XAI-Token-Auth")), "xai-grok-cli") &&
 		strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.Header.Get("Authorization"))), "bearer ")
 }
@@ -497,7 +580,7 @@ type prefixedReadCloser struct {
 // validation; transport is stricter so we never silently advertise an older pin
 // than the binary default.
 func applyGrokCLIProxyHeaders(req *http.Request) {
-	if req == nil || req.URL == nil || !strings.EqualFold(strings.TrimSpace(req.URL.Hostname()), grokCLIProxyHost) {
+	if !isGrokCLIProxyRequest(req) {
 		return
 	}
 	if req.Header == nil {
@@ -559,6 +642,7 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 	s.mu.RUnlock()
 
 	// 写锁慢路径
+	var evicted []*http.Client
 	s.mu.Lock()
 	if entry, ok := s.clients[cacheKey]; ok {
 		if s.shouldReuseEntry(entry, isolation, proxyKey, poolKey) {
@@ -575,15 +659,20 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 			"cache_key", cacheKey,
 			"proxy_changed", entry.proxyKey != proxyKey,
 			"pool_changed", entry.poolKey != poolKey)
-		s.removeClientLocked(cacheKey, entry)
+		evicted = s.removeClientLocked(evicted, cacheKey, entry)
 	}
 
+	evictedIdle := false
 	// 超出缓存上限时尝试淘汰
 	if enforceLimit && s.maxUpstreamClients() > 0 {
-		s.evictIdleLocked(now)
+		evicted = s.evictIdleLocked(evicted, now)
+		evictedIdle = true
 		if len(s.clients) >= s.maxUpstreamClients() {
-			if !s.evictOldestIdleLocked() {
+			var ok bool
+			evicted, ok = s.evictOldestIdleLocked(evicted)
+			if !ok {
 				s.mu.Unlock()
+				closeIdleClients(evicted)
 				return nil, errUpstreamClientLimitReached
 			}
 		}
@@ -594,6 +683,7 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 	transport, err := buildUpstreamTransportWithTLSFingerprint(settings, parsedProxy, profile)
 	if err != nil {
 		s.mu.Unlock()
+		closeIdleClients(evicted)
 		return nil, fmt.Errorf("build TLS fingerprint transport: %w", err)
 	}
 
@@ -613,9 +703,12 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 	}
 	s.clients[cacheKey] = entry
 
-	s.evictIdleLocked(now)
-	s.evictOverLimitLocked()
+	if !evictedIdle {
+		evicted = s.evictIdleLocked(evicted, now)
+	}
+	evicted, _ = s.evictOverLimitLocked(evicted)
 	s.mu.Unlock()
+	closeIdleClients(evicted)
 	return entry, nil
 }
 
@@ -722,6 +815,7 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 	s.mu.RUnlock()
 
 	// 写锁慢路径：创建或重建客户端
+	var evicted []*http.Client
 	s.mu.Lock()
 	if entry, ok := s.clients[cacheKey]; ok {
 		if s.shouldReuseEntry(entry, isolation, proxyKey, poolKey) {
@@ -732,15 +826,20 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 			s.mu.Unlock()
 			return entry, nil
 		}
-		s.removeClientLocked(cacheKey, entry)
+		evicted = s.removeClientLocked(evicted, cacheKey, entry)
 	}
 
+	evictedIdle := false
 	// 超出缓存上限时尝试淘汰，无法淘汰则拒绝新建
 	if enforceLimit && s.maxUpstreamClients() > 0 {
-		s.evictIdleLocked(now)
+		evicted = s.evictIdleLocked(evicted, now)
+		evictedIdle = true
 		if len(s.clients) >= s.maxUpstreamClients() {
-			if !s.evictOldestIdleLocked() {
+			var ok bool
+			evicted, ok = s.evictOldestIdleLocked(evicted)
+			if !ok {
 				s.mu.Unlock()
+				closeIdleClients(evicted)
 				return nil, errUpstreamClientLimitReached
 			}
 		}
@@ -750,6 +849,7 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 	transport, err := buildUpstreamTransport(settings, parsedProxy, protocolMode)
 	if err != nil {
 		s.mu.Unlock()
+		closeIdleClients(evicted)
 		return nil, fmt.Errorf("build transport: %w", err)
 	}
 	client := &http.Client{Transport: transport}
@@ -768,10 +868,13 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 	}
 	s.clients[cacheKey] = entry
 
-	// 执行淘汰策略：先淘汰空闲超时的，再淘汰超出数量限制的
-	s.evictIdleLocked(now)
-	s.evictOverLimitLocked()
+	// 执行淘汰策略：先淘汰空闲超时的（若上面未执行过），再淘汰超出数量限制的
+	if !evictedIdle {
+		evicted = s.evictIdleLocked(evicted, now)
+	}
+	evicted, _ = s.evictOverLimitLocked(evicted)
 	s.mu.Unlock()
+	closeIdleClients(evicted)
 	return entry, nil
 }
 
@@ -790,30 +893,32 @@ func (s *httpUpstreamService) shouldReuseEntry(entry *upstreamClientEntry, isola
 	return true
 }
 
-// removeClientLocked 移除客户端（需持有锁）
-// 从缓存中删除并关闭空闲连接
-//
-// 参数:
-//   - key: 缓存键
-//   - entry: 客户端条目
-func (s *httpUpstreamService) removeClientLocked(key string, entry *upstreamClientEntry) {
-	delete(s.clients, key)
-	if entry != nil && entry.client != nil {
-		// 关闭空闲连接，释放系统资源
-		// 注意：这不会中断活跃连接
-		entry.client.CloseIdleConnections()
+// closeIdleClients 在全局锁外批量关闭已淘汰客户端的空闲连接，避免 CloseIdleConnections
+// 拉长 s.mu 写锁临界区。
+func closeIdleClients(clients []*http.Client) {
+	for _, client := range clients {
+		if client != nil {
+			// 关闭空闲连接，释放系统资源；不会中断活跃连接
+			client.CloseIdleConnections()
+		}
 	}
 }
 
+// removeClientLocked 从缓存中删除客户端并收集待关闭实例（需持有锁，关闭在锁外执行）。
+func (s *httpUpstreamService) removeClientLocked(evicted []*http.Client, key string, entry *upstreamClientEntry) []*http.Client {
+	delete(s.clients, key)
+	if entry != nil && entry.client != nil {
+		evicted = append(evicted, entry.client)
+	}
+	return evicted
+}
+
 // evictIdleLocked 淘汰空闲超时的客户端（需持有锁）
-// 遍历所有客户端，移除超过 TTL 且无活跃请求的条目
-//
-// 参数:
-//   - now: 当前时间
-func (s *httpUpstreamService) evictIdleLocked(now time.Time) {
+// 遍历所有客户端，移除超过 TTL 且无活跃请求的条目，返回待在锁外关闭的客户端列表。
+func (s *httpUpstreamService) evictIdleLocked(evicted []*http.Client, now time.Time) []*http.Client {
 	ttl := s.clientIdleTTL()
 	if ttl <= 0 {
-		return
+		return evicted
 	}
 	// 计算淘汰截止时间
 	cutoff := now.Add(-ttl).UnixNano()
@@ -824,13 +929,14 @@ func (s *httpUpstreamService) evictIdleLocked(now time.Time) {
 		}
 		// 淘汰超时的空闲客户端
 		if atomic.LoadInt64(&entry.lastUsed) <= cutoff {
-			s.removeClientLocked(key, entry)
+			evicted = s.removeClientLocked(evicted, key, entry)
 		}
 	}
+	return evicted
 }
 
 // evictOldestIdleLocked 淘汰最久未使用且无活跃请求的客户端（需持有锁）
-func (s *httpUpstreamService) evictOldestIdleLocked() bool {
+func (s *httpUpstreamService) evictOldestIdleLocked(evicted []*http.Client) ([]*http.Client, bool) {
 	var (
 		oldestKey   string
 		oldestEntry *upstreamClientEntry
@@ -851,28 +957,30 @@ func (s *httpUpstreamService) evictOldestIdleLocked() bool {
 	}
 	// 所有客户端都有活跃请求，无法淘汰
 	if oldestEntry == nil {
-		return false
+		return evicted, false
 	}
-	s.removeClientLocked(oldestKey, oldestEntry)
-	return true
+	evicted = s.removeClientLocked(evicted, oldestKey, oldestEntry)
+	return evicted, true
 }
 
 // evictOverLimitLocked 淘汰超出数量限制的客户端（需持有锁）
 // 使用 LRU 策略，优先淘汰最久未使用且无活跃请求的客户端
-func (s *httpUpstreamService) evictOverLimitLocked() bool {
+func (s *httpUpstreamService) evictOverLimitLocked(evicted []*http.Client) ([]*http.Client, bool) {
 	maxClients := s.maxUpstreamClients()
 	if maxClients <= 0 {
-		return false
+		return evicted, false
 	}
-	evicted := false
+	hasEvicted := false
 	// 循环淘汰直到满足数量限制
 	for len(s.clients) > maxClients {
-		if !s.evictOldestIdleLocked() {
-			return evicted
+		var ok bool
+		evicted, ok = s.evictOldestIdleLocked(evicted)
+		if !ok {
+			return evicted, hasEvicted
 		}
-		evicted = true
+		hasEvicted = true
 	}
-	return evicted
+	return evicted, hasEvicted
 }
 
 // getIsolationMode 获取连接池隔离模式
@@ -946,6 +1054,8 @@ func (s *httpUpstreamService) resolvePoolSettings(isolation string, accountConcu
 
 func (s *httpUpstreamService) applyProfilePoolSettings(settings poolSettings, profile service.HTTPUpstreamProfile) poolSettings {
 	switch profile {
+	case service.HTTPUpstreamProfileDeepSeekTools:
+		settings.responseHeaderTimeout = 0
 	case service.HTTPUpstreamProfileOpenAI:
 		settings.responseHeaderTimeout = 0
 		if s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIResponseHeaderTimeout > 0 {
@@ -1369,6 +1479,23 @@ func newUpstreamDialer() *net.Dialer {
 	}
 }
 
+// publicHostsOnlyDialContext 让带 WithHTTPUpstreamPublicHostsOnly 标记的请求在「拨号期」也只能连公网。
+//
+// validateRequestHost 只在发请求前解析一次，Transport 建连时会再解析一次：两次解析之间
+// 域名被改指内网（DNS rebinding）时，前一次校验形同虚设。标记请求因此改走
+// urlvalidator.NewSafeDialContext——解析一次、要求全部地址为公网、再直接对已校验的 IP 拨号，
+// 不存在「校验一个地址、连接另一个地址」的窗口，失败只返回固定的 ErrOutboundTargetNotAllowed。
+// 未标记的请求原样走 base，行为不变。
+func publicHostsOnlyDialContext(base func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	guarded := urlvalidator.NewSafeDialContext(urlvalidator.OutboundPolicy{})
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if service.HTTPUpstreamPublicHostsOnly(ctx) {
+			return guarded(ctx, network, addr)
+		}
+		return base(ctx, network, addr)
+	}
+}
+
 // buildUpstreamTransport 构建上游请求的 Transport
 // 使用配置文件中的连接池参数，支持生产环境调优
 //
@@ -1389,14 +1516,22 @@ func newUpstreamDialer() *net.Dialer {
 //   - IdleConnTimeout: 空闲连接超时（超时后关闭）
 //   - ResponseHeaderTimeout: 等待响应头超时（不影响流式传输）
 func buildUpstreamTransport(settings poolSettings, proxyURL *url.URL, protocolMode string) (*http.Transport, error) {
+	dial := newUpstreamDialer().DialContext
+	if proxyURL == nil {
+		// 直连时拨号目标就是请求目的地，可以在拨号期校验；经代理时拨号目标是代理本身、
+		// 目的地由代理解析，本地无从校验（仍保留请求前与重定向逐跳的主机校验）。
+		dial = publicHostsOnlyDialContext(dial)
+	}
 	transport := &http.Transport{
-		DialContext:           newUpstreamDialer().DialContext,
+		DialContext:           dial,
 		TLSHandshakeTimeout:   defaultUpstreamTLSHandshakeTimeout,
 		MaxIdleConns:          settings.maxIdleConns,
 		MaxIdleConnsPerHost:   settings.maxIdleConnsPerHost,
 		MaxConnsPerHost:       settings.maxConnsPerHost,
 		IdleConnTimeout:       settings.idleConnTimeout,
 		ResponseHeaderTimeout: settings.responseHeaderTimeout,
+		ReadBufferSize:        defaultUpstreamReadBufferSize,
+		WriteBufferSize:       defaultUpstreamWriteBufferSize,
 	}
 	switch protocolMode {
 	case upstreamProtocolModeLongStreamH2:
@@ -1480,22 +1615,59 @@ func enableHTTP2KeepAlive(transport *http.Transport) error {
 //   - http/https: HTTP 代理，使用 HTTPProxyDialer（CONNECT 隧道 + utls 握手）
 //   - socks5: SOCKS5 代理，使用 SOCKS5ProxyDialer（SOCKS5 隧道 + utls 握手）
 func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (*http.Transport, error) {
+	return buildUpstreamTransportWithTLSFingerprintTimeout(settings, proxyURL, profile, defaultUpstreamTLSHandshakeTimeout)
+}
+
+func buildUpstreamTransportWithTLSFingerprintTimeout(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile, tlsHandshakeTimeout time.Duration) (*http.Transport, error) {
 	transport := &http.Transport{
+		TLSHandshakeTimeout:   tlsHandshakeTimeout,
 		MaxIdleConns:          settings.maxIdleConns,
 		MaxIdleConnsPerHost:   settings.maxIdleConnsPerHost,
 		MaxConnsPerHost:       settings.maxConnsPerHost,
 		IdleConnTimeout:       settings.idleConnTimeout,
 		ResponseHeaderTimeout: settings.responseHeaderTimeout,
+		ReadBufferSize:        defaultUpstreamReadBufferSize,
+		WriteBufferSize:       defaultUpstreamWriteBufferSize,
 		// 禁用默认的 TLS，我们使用自定义的 DialTLSContext
 		ForceAttemptHTTP2: false,
 	}
 
-	// 根据代理类型选择合适的 TLS 指纹 Dialer
+	// 根据代理类型选择合适的 TLS 指纹 Dialer。
+	// net/http.Transport 在设置 DialTLSContext 后会忽略 Transport.TLSHandshakeTimeout，
+	// 因此必须在自定义 DialTLSContext 路径中显式施加握手超时并在握手完成后解除 deadline，
+	// 避免对端停滞在 TLS 握手阶段同时不影响后续长流式传输。
 	if proxyURL == nil {
-		// 直连：使用 TLSFingerprintDialer
+		// 直连：使用 TLSFingerprintDialer（TCP 拨号复用标准超时与 keepalive，
+		// 拨号成功后仅在 TLS 握手窗口设置连接 deadline，握手完成立即清除）。
 		slog.Debug("tls_fingerprint_transport_direct")
-		dialer := tlsfingerprint.NewDialer(profile, nil)
-		transport.DialTLSContext = dialer.DialTLSContext
+		baseDial := publicHostsOnlyDialContext(newUpstreamDialer().DialContext)
+		dialWithHandshakeDeadline := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := baseDial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if tlsHandshakeTimeout > 0 {
+				if err := conn.SetDeadline(time.Now().Add(tlsHandshakeTimeout)); err != nil {
+					_ = conn.Close()
+					return nil, err
+				}
+			}
+			return conn, nil
+		}
+		dialer := tlsfingerprint.NewDialer(profile, dialWithHandshakeDeadline)
+		transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialTLSContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if tlsHandshakeTimeout > 0 {
+				if err := conn.SetDeadline(time.Time{}); err != nil {
+					_ = conn.Close()
+					return nil, err
+				}
+			}
+			return conn, nil
+		}
 	} else {
 		scheme := strings.ToLower(proxyURL.Scheme)
 		switch scheme {
@@ -1503,7 +1675,7 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 			// SOCKS5 代理：使用 SOCKS5ProxyDialer
 			slog.Debug("tls_fingerprint_transport_socks5", "proxy", proxyURL.Host)
 			socks5Dialer := tlsfingerprint.NewSOCKS5ProxyDialer(profile, proxyURL)
-			transport.DialTLSContext = socks5Dialer.DialTLSContext
+			transport.DialTLSContext = wrapDialTLSWithHandshakeTimeout(socks5Dialer.DialTLSContext, tlsHandshakeTimeout)
 		case "https":
 			// The fingerprint dialer emits a plaintext CONNECT preface and cannot
 			// establish TLS to an HTTPS proxy. Keep proxy routing via net/http.
@@ -1512,7 +1684,7 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 			// HTTP/HTTPS 代理：使用 HTTPProxyDialer（CONNECT 隧道）
 			slog.Debug("tls_fingerprint_transport_http_connect", "proxy", proxyURL.Host)
 			httpDialer := tlsfingerprint.NewHTTPProxyDialer(profile, proxyURL)
-			transport.DialTLSContext = httpDialer.DialTLSContext
+			transport.DialTLSContext = wrapDialTLSWithHandshakeTimeout(httpDialer.DialTLSContext, tlsHandshakeTimeout)
 		default:
 			// 未知代理类型，回退到普通代理配置（无 TLS 指纹）
 			slog.Debug("tls_fingerprint_transport_unknown_scheme_fallback", "scheme", scheme)
@@ -1523,6 +1695,20 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 	}
 
 	return transport, nil
+}
+
+func wrapDialTLSWithHandshakeTimeout(
+	base func(ctx context.Context, network, addr string) (net.Conn, error),
+	timeout time.Duration,
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if base == nil || timeout <= 0 {
+		return base
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return base(dialCtx, network, addr)
+	}
 }
 
 // trackedBody 带跟踪功能的响应体包装器
@@ -1559,6 +1745,132 @@ func wrapTrackedBody(body io.ReadCloser, onClose func()) io.ReadCloser {
 	return &trackedBody{ReadCloser: body, onClose: onClose}
 }
 
+type pooledUpstreamGzipReader struct {
+	gr *gzip.Reader
+	br *bufio.Reader
+}
+
+var (
+	upstreamZstdDecoderPool sync.Pool
+	upstreamZstdBufPool     sync.Pool
+	upstreamGzipReaderPool  sync.Pool
+	upstreamBrotliPool      sync.Pool
+	upstreamFlatePool       sync.Pool
+)
+
+func acquireUpstreamZstdDecoder(r io.Reader) (*zstd.Decoder, error) {
+	if dec, ok := upstreamZstdDecoderPool.Get().(*zstd.Decoder); ok && dec != nil {
+		if err := dec.Reset(r); err != nil {
+			dec.Close()
+			return nil, err
+		}
+		return dec, nil
+	}
+	return zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
+}
+
+func releaseUpstreamZstdDecoder(dec *zstd.Decoder) {
+	if dec == nil {
+		return
+	}
+	if err := dec.Reset(nil); err != nil {
+		dec.Close()
+		return
+	}
+	upstreamZstdDecoderPool.Put(dec)
+}
+
+func acquireUpstreamBufioReader(r io.Reader) *bufio.Reader {
+	if br, ok := upstreamZstdBufPool.Get().(*bufio.Reader); ok && br != nil {
+		br.Reset(r)
+		return br
+	}
+	return bufio.NewReader(r)
+}
+
+func releaseUpstreamBufioReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	br.Reset(nil)
+	upstreamZstdBufPool.Put(br)
+}
+
+func acquireUpstreamGzipReader(r io.Reader) (*pooledUpstreamGzipReader, error) {
+	var p *pooledUpstreamGzipReader
+	if pooled, ok := upstreamGzipReaderPool.Get().(*pooledUpstreamGzipReader); ok && pooled != nil {
+		p = pooled
+		p.br.Reset(r)
+	} else {
+		p = &pooledUpstreamGzipReader{br: bufio.NewReader(r)}
+	}
+	var err error
+	if p.gr == nil {
+		p.gr, err = gzip.NewReader(p.br)
+	} else {
+		err = p.gr.Reset(p.br)
+	}
+	if err != nil {
+		p.br.Reset(nil)
+		if p.gr != nil {
+			p.gr.Header = gzip.Header{}
+		}
+		upstreamGzipReaderPool.Put(p)
+		return nil, err
+	}
+	return p, nil
+}
+
+func releaseUpstreamGzipReader(p *pooledUpstreamGzipReader) {
+	if p == nil {
+		return
+	}
+	if p.gr != nil {
+		_ = p.gr.Close()
+		p.gr.Header = gzip.Header{}
+	}
+	// p.br implements flate.Reader so both gzip.Reader.r and its internal flate
+	// decompressor read exclusively from p.br; Reset(nil) severs the body reference.
+	p.br.Reset(nil)
+	upstreamGzipReaderPool.Put(p)
+}
+
+func acquireUpstreamBrotliReader(r io.Reader) *brotli.Reader {
+	if br, ok := upstreamBrotliPool.Get().(*brotli.Reader); ok && br != nil {
+		_ = br.Reset(r)
+		return br
+	}
+	return brotli.NewReader(r)
+}
+
+func releaseUpstreamBrotliReader(br *brotli.Reader) {
+	if br == nil {
+		return
+	}
+	_ = br.Reset(nil)
+	upstreamBrotliPool.Put(br)
+}
+
+func acquireUpstreamFlateReader(r io.Reader) io.ReadCloser {
+	if fr, ok := upstreamFlatePool.Get().(io.ReadCloser); ok && fr != nil {
+		if resetter, ok := fr.(flate.Resetter); ok && resetter.Reset(r, nil) == nil {
+			return fr
+		}
+		_ = fr.Close()
+	}
+	return flate.NewReader(r)
+}
+
+func releaseUpstreamFlateReader(fr io.ReadCloser) {
+	if fr == nil {
+		return
+	}
+	_ = fr.Close()
+	if resetter, ok := fr.(flate.Resetter); ok && resetter.Reset(nil, nil) == nil {
+		upstreamFlatePool.Put(fr)
+	}
+}
+
 // decompressResponseBody 根据 Content-Encoding 解压响应体。
 // 当请求显式设置了 accept-encoding 时，Go 的 Transport 不会自动解压，需要手动处理。
 // 解压成功后会删除 Content-Encoding 和 Content-Length header（长度已不准确）。
@@ -1573,20 +1885,38 @@ func decompressResponseBody(resp *http.Response) {
 
 	originalBody := resp.Body
 	var reader io.Reader
+	var release func()
 	switch ce {
 	case "gzip":
-		gr, err := gzip.NewReader(resp.Body)
+		p, err := acquireUpstreamGzipReader(resp.Body)
 		if err != nil {
 			return // 解压失败，保持原样
 		}
-		reader = gr
+		reader = p.gr
+		release = func() {
+			releaseUpstreamGzipReader(p)
+		}
 	case "br":
-		reader = brotli.NewReader(resp.Body)
+		br := acquireUpstreamBrotliReader(resp.Body)
+		reader = br
+		release = func() {
+			releaseUpstreamBrotliReader(br)
+		}
 	case "deflate":
-		reader = flate.NewReader(resp.Body)
+		fr := acquireUpstreamFlateReader(resp.Body)
+		reader = fr
+		release = func() {
+			releaseUpstreamFlateReader(fr)
+		}
 	case "zstd":
-		bufferedBody := bufio.NewReader(resp.Body)
-		resp.Body = &decompressedBody{reader: bufferedBody, closer: originalBody}
+		bufferedBody := acquireUpstreamBufioReader(resp.Body)
+		resp.Body = &decompressedBody{
+			reader: bufferedBody,
+			closer: originalBody,
+			release: func() {
+				releaseUpstreamBufioReader(bufferedBody)
+			},
+		}
 
 		headerBytes, _ := bufferedBody.Peek(zstd.HeaderMaxSize)
 		var header zstd.Header
@@ -1595,29 +1925,33 @@ func decompressResponseBody(resp *http.Response) {
 			return
 		}
 
-		zr, err := zstd.NewReader(bufferedBody)
+		zr, err := acquireUpstreamZstdDecoder(bufferedBody)
 		if err != nil {
 			slog.Warn("zstd_decompress_failed", "error", err)
 			return
 		}
-		reader = &zstdResponseReader{ReadCloser: zr.IOReadCloser()}
+		reader = &zstdResponseReader{reader: zr}
+		release = func() {
+			releaseUpstreamZstdDecoder(zr)
+			releaseUpstreamBufioReader(bufferedBody)
+		}
 	default:
 		return
 	}
 
-	resp.Body = &decompressedBody{reader: reader, closer: originalBody}
+	resp.Body = &decompressedBody{reader: reader, closer: originalBody, release: release}
 	resp.Header.Del("Content-Encoding")
 	resp.Header.Del("Content-Length") // 解压后长度不确定
 	resp.ContentLength = -1
 }
 
 type zstdResponseReader struct {
-	io.ReadCloser
+	reader   io.Reader
 	warnOnce sync.Once
 }
 
 func (r *zstdResponseReader) Read(p []byte) (int, error) {
-	n, err := r.ReadCloser.Read(p)
+	n, err := r.reader.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
 		r.warnOnce.Do(func() {
 			slog.Warn("zstd_decompress_failed", "error", err)
@@ -1628,20 +1962,41 @@ func (r *zstdResponseReader) Read(p []byte) (int, error) {
 
 // decompressedBody 组合解压 reader 和原始 body 的 close。
 type decompressedBody struct {
-	reader io.Reader
-	closer io.Closer
+	reader   io.Reader
+	closer   io.Closer
+	release  func()
+	readMu   sync.Mutex
+	once     sync.Once
+	closed   bool
+	closeErr error
 }
 
 func (d *decompressedBody) Read(p []byte) (int, error) {
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
+	if d.closed {
+		return 0, io.ErrClosedPipe
+	}
 	return d.reader.Read(p)
 }
 
 func (d *decompressedBody) Close() error {
-	// 如果 reader 本身也是 Closer（如 gzip.Reader），先关闭它
-	if rc, ok := d.reader.(io.Closer); ok {
-		_ = rc.Close()
-	}
-	return d.closer.Close()
+	d.once.Do(func() {
+		// Interrupt network input before waiting for Read or releasing a pooled decoder:
+		// decoder state is not Read/Reset/Close safe concurrently.
+		d.closeErr = d.closer.Close()
+		d.readMu.Lock()
+		defer d.readMu.Unlock()
+		d.closed = true
+		if d.release != nil {
+			d.release()
+			d.release = nil
+		} else if rc, ok := d.reader.(io.Closer); ok {
+			_ = rc.Close()
+		}
+		d.reader = nil
+	})
+	return d.closeErr
 }
 
 // Observe the existing transport without buffering, replaying, changing its
@@ -1656,4 +2011,109 @@ func observedUpstreamRequest(client *http.Client, req *http.Request) (result *ht
 		decompressResponseBody(result)
 	}
 	return result, resultErr
+}
+
+type releasableRequestBody struct {
+	mu     sync.Mutex
+	rc     io.ReadCloser
+	closed bool
+}
+
+func (b *releasableRequestBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	rc := b.rc
+	b.mu.Unlock()
+	if rc == nil {
+		return 0, io.EOF
+	}
+	return rc.Read(p)
+}
+
+func (b *releasableRequestBody) Close() error {
+	b.mu.Lock()
+	rc := b.rc
+	b.rc = nil
+	b.closed = true
+	b.mu.Unlock()
+	if rc == nil {
+		return nil
+	}
+	err := rc.Close()
+	if r, ok := rc.(interface{ Release() }); ok {
+		r.Release()
+	}
+	return err
+}
+
+// Release detaches the wrapped reader only if the transport has already closed
+// it. Keeping b.rc intact while an HTTP/2 upload is still streaming prevents
+// premature EOF truncation and guarantees Close runs on the underlying reader.
+func (b *releasableRequestBody) Release() {
+	b.mu.Lock()
+	if !b.closed {
+		b.mu.Unlock()
+		return
+	}
+	rc := b.rc
+	b.rc = nil
+	b.mu.Unlock()
+	if r, ok := rc.(interface{ Release() }); ok {
+		r.Release()
+	}
+}
+
+type releasableRequestGetBody struct {
+	mu sync.Mutex
+	fn func() (io.ReadCloser, error)
+}
+
+func (g *releasableRequestGetBody) get() (io.ReadCloser, error) {
+	g.mu.Lock()
+	fn := g.fn
+	g.mu.Unlock()
+	if fn == nil {
+		return nil, errors.New("request body already released")
+	}
+	return fn()
+}
+
+func (g *releasableRequestGetBody) release() {
+	g.mu.Lock()
+	g.fn = nil
+	g.mu.Unlock()
+}
+
+func wrapUpstreamRequestPayloadForRelease(req *http.Request) func() {
+	if req == nil {
+		return func() {}
+	}
+	var rb *releasableRequestBody
+	if req.Body != nil && req.Body != http.NoBody {
+		rb = &releasableRequestBody{rc: req.Body}
+		req.Body = rb
+	}
+	var gb *releasableRequestGetBody
+	if req.GetBody != nil {
+		gb = &releasableRequestGetBody{fn: req.GetBody}
+		req.GetBody = gb.get
+	}
+	return func() {
+		if rb != nil {
+			rb.Release()
+		}
+		if gb != nil {
+			gb.release()
+		}
+	}
+}
+
+// clearCallerRequestPayload detaches Body and GetBody from the caller's request
+// object only when it is distinct from the cloned request handed to RoundTrip.
+// Transport-owned requests and resp.Request are never mutated; payload memory
+// is released via releasableRequestBody.Close and releasableRequestGetBody.release.
+func clearCallerRequestPayload(origReq, transportReq *http.Request) {
+	if origReq != nil && origReq != transportReq {
+		origReq.Body = nil
+		origReq.GetBody = nil
+	}
 }

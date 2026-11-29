@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"log"
 	"net/http"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/notify"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
@@ -40,6 +42,11 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		// Business layer ProviderSets
 		repository.ProviderSet,
 		service.ProviderSet,
+		provideLocalCryptoRuntime,
+		provideLocalPaymentOrderExpiry,
+		provideNotificationRuntime,
+		wire.FieldsOf(new(localCryptoRuntime), "CryptoService", "CryptoHandler", "CryptoDepositHandler"),
+		provideAccountOpsAdminChannels,
 		securityaudit.ProviderSet,
 		payment.ProviderSet,
 		middleware.ProviderSet,
@@ -62,6 +69,10 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		wire.Struct(new(Application), "Server", "PromptAudit", "PluginManager", "Cleanup"),
 	)
 	return nil, nil
+}
+
+func provideAccountOpsAdminChannels(users service.UserRepository, db *sql.DB, encryptor service.SecretEncryptor) service.AccountOpsAdminChannels {
+	return notify.NewAccountOpsAdminChannels(users, notify.NewUserBarkService(db, notify.AdaptEncryptor(encryptor)))
 }
 
 func providePrivacyClientFactory() service.PrivacyClientFactory {
@@ -137,6 +148,8 @@ func provideCleanup(
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 	promptAudit *securityaudit.PromptService,
 	pluginManager *service.PluginManager,
+	subsiteService *service.SubsiteService,
+	subsiteThawWorker *service.SubsiteCommissionThawWorker,
 ) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -463,6 +476,18 @@ func provideCleanup(
 			{"OllamaCloudUsageService", func() error {
 				if ollamaCloudUsage != nil {
 					ollamaCloudUsage.Stop()
+				}
+				return nil
+			}},
+			{"SubsiteService", func() error {
+				if subsiteService != nil {
+					subsiteService.Stop()
+				}
+				return nil
+			}},
+			{"SubsiteCommissionThawWorker", func() error {
+				if subsiteThawWorker != nil {
+					subsiteThawWorker.Stop()
 				}
 				return nil
 			}},

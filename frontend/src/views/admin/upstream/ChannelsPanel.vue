@@ -52,7 +52,7 @@
               </UBadge>
               <p v-if="channel.session_error" class="mt-1 text-xs text-red-500">{{ channel.session_error }}</p>
             </td>
-            <td class="p-3 text-xs text-muted">
+            <td class="p-3 text-xs tabular-nums text-muted">
               <p>
                 {{ text('会话', 'session') }}:
                 <span :class="channel.has_session ? 'text-emerald-600 dark:text-emerald-400' : ''">
@@ -71,10 +71,10 @@
             </td>
             <td class="p-3">
               <div class="flex flex-wrap justify-end gap-1">
-                <UButton size="xs" color="neutral" variant="ghost" :loading="busyId === channel.id && busyAction === 'login'" :label="text('登录', 'Sign in')" @click="signIn(channel)" />
-                <UButton size="xs" color="neutral" variant="ghost" :loading="busyId === channel.id && busyAction === 'balance'" :label="text('余额', 'Balance')" @click="readBalance(channel)" />
-                <UButton size="xs" color="neutral" variant="ghost" :label="text('编辑', 'Edit')" @click="openEdit(channel)" />
-                <UButton size="xs" color="error" variant="ghost" :label="text('删除', 'Delete')" @click="askDelete(channel)" />
+                <UButton size="xs" color="neutral" variant="ghost" class="max-sm:min-h-11 pointer-coarse:min-h-11" :loading="busyId === channel.id && busyAction === 'login'" :label="text('登录', 'Sign in')" @click="signIn(channel)" />
+                <UButton size="xs" color="neutral" variant="ghost" class="max-sm:min-h-11 pointer-coarse:min-h-11" :loading="busyId === channel.id && busyAction === 'balance'" :label="text('余额', 'Balance')" @click="readBalance(channel)" />
+                <UButton size="xs" color="neutral" variant="ghost" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="text('编辑', 'Edit')" @click="openEdit(channel)" />
+                <UButton size="xs" color="error" variant="ghost" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="text('删除', 'Delete')" @click="askDelete(channel)" />
               </div>
             </td>
           </tr>
@@ -86,11 +86,11 @@
         </tbody>
       </table>
       <div class="flex flex-wrap items-center justify-between gap-3 border-t border-default p-3 text-sm text-muted">
-        <span>{{ text(`${total} 个上游`, `${total} upstreams`) }}</span>
+        <span class="tabular-nums">{{ text(`${total} 个上游`, `${total} upstreams`) }}</span>
         <div class="flex items-center gap-2">
-          <UButton icon="i-lucide-chevron-left" color="neutral" variant="ghost" :disabled="loading || page <= 1" :aria-label="text('上一页', 'Previous page')" @click="goPage(page - 1)" />
+          <UButton icon="i-lucide-chevron-left" color="neutral" variant="ghost" class="max-sm:min-h-11 max-sm:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11" :disabled="loading || page <= 1" :aria-label="text('上一页', 'Previous page')" @click="goPage(page - 1)" />
           <span class="tabular-nums">{{ page }} / {{ pages || 1 }}</span>
-          <UButton icon="i-lucide-chevron-right" color="neutral" variant="ghost" :disabled="loading || page >= pages" :aria-label="text('下一页', 'Next page')" @click="goPage(page + 1)" />
+          <UButton icon="i-lucide-chevron-right" color="neutral" variant="ghost" class="max-sm:min-h-11 max-sm:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11" :disabled="loading || page >= pages" :aria-label="text('下一页', 'Next page')" @click="goPage(page + 1)" />
         </div>
       </div>
     </div>
@@ -100,7 +100,7 @@
         <div class="grid gap-3 sm:grid-cols-2">
           <label class="text-xs text-muted">
             {{ text('名称', 'Name') }}
-            <UInput v-model="form.name" class="mt-1 w-full" :placeholder="text('例如 sub.kedaya.xyz', 'e.g. sub.kedaya.xyz')" />
+            <UInput v-model="form.name" class="mt-1 w-full" :placeholder="text('例如 upstream.example.com', 'e.g. upstream.example.com')" />
           </label>
           <label class="text-xs text-muted">
             {{ text('站点地址', 'Site URL') }}
@@ -184,6 +184,9 @@
         </div>
       </template>
     </BaseDialog>
+
+    <!-- 上游渠道凭据的创建/修改/删除走 step-up 2FA 弹窗 -->
+    <TotpStepUpDialog :controller="stepUp" />
   </div>
 </template>
 
@@ -191,7 +194,9 @@
 import { onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
+import { isStepUpBlocked, isStepUpCancelled, stepUpBlockReason, useStepUp } from '@/composables/useStepUp'
 import {
   channelBalance,
   createChannel,
@@ -204,6 +209,7 @@ import {
 
 const { locale } = useI18n()
 const text = (zh: string, en: string) => (locale.value.startsWith('zh') ? zh : en)
+const stepUp = useStepUp()
 
 const rows = ref<UpstreamChannel[]>([])
 const total = ref(0)
@@ -215,6 +221,26 @@ const statusFilter = ref('all')
 const loading = ref(false)
 const error = ref('')
 const notice = ref('')
+
+// 渠道配置与上游子密钥是可用的上游访问凭据，后端写操作要求 step-up 2FA。
+// 命中 403 STEP_UP_REQUIRED 时弹码并重试一次；取消时提示未执行。
+async function withStepUp<T>(action: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await stepUp.run(action)
+  } catch (err) {
+    if (isStepUpCancelled(err)) {
+      notice.value = text('已取消，未执行', 'Cancelled, nothing was executed')
+      return undefined
+    }
+    if (isStepUpBlocked(err)) {
+      error.value = stepUpBlockReason(err) === 'STEP_UP_ADMIN_API_KEY_FORBIDDEN'
+        ? text('管理 API Key 无法执行此操作，请使用已通过二次验证的管理员会话', 'Admin API keys cannot perform this operation; use a two-factor verified admin session')
+        : text('此操作需要开启二次验证，请先在个人资料中启用 TOTP', 'This operation requires two-factor authentication; enable TOTP first')
+      return undefined
+    }
+    throw err
+  }
+}
 
 const dialogOpen = ref(false)
 const editing = ref<UpstreamChannel | null>(null)
@@ -267,12 +293,15 @@ async function load(pageValue = page.value) {
   loading.value = true
   error.value = ''
   try {
-    const result = await listChannels({
+    const result = await withStepUp(() => listChannels({
       page: pageValue,
       pageSize,
       search: search.value,
       status: statusFilter.value === 'all' ? '' : statusFilter.value,
-    })
+    }))
+    if (!result) {
+      return
+    }
     rows.value = result.items ?? []
     total.value = result.total ?? 0
     pages.value = result.pages ?? 1
@@ -356,10 +385,12 @@ async function save() {
   }
   try {
     if (editing.value) {
-      await updateChannel(editing.value.id, payload)
+      const updated = await withStepUp(() => updateChannel(editing.value!.id, payload))
+      if (!updated) return
       notice.value = text('上游已更新', 'Upstream updated')
     } else {
-      await createChannel(payload)
+      const created = await withStepUp(() => createChannel(payload))
+      if (!created) return
       notice.value = text('上游已创建', 'Upstream created')
     }
     dialogOpen.value = false
@@ -377,10 +408,12 @@ function askDelete(channel: UpstreamChannel) {
 
 async function confirmDelete() {
   if (!deleteTarget.value) return
+  const target = deleteTarget.value
   deleting.value = true
   error.value = ''
   try {
-    await deleteChannel(deleteTarget.value.id)
+    const deleted = await withStepUp(() => deleteChannel(target.id))
+    if (!deleted) return
     notice.value = text('上游已删除', 'Upstream deleted')
     deleteTarget.value = null
     await load()

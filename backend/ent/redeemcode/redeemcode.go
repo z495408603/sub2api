@@ -16,6 +16,10 @@ const (
 	FieldID = "id"
 	// FieldCode holds the string denoting the code field in the database.
 	FieldCode = "code"
+	// FieldCodeHash holds the string denoting the code_hash field in the database.
+	FieldCodeHash = "code_hash"
+	// FieldCodePrefix holds the string denoting the code_prefix field in the database.
+	FieldCodePrefix = "code_prefix"
 	// FieldType holds the string denoting the type field in the database.
 	FieldType = "type"
 	// FieldValue holds the string denoting the value field in the database.
@@ -28,6 +32,8 @@ const (
 	FieldUsedAt = "used_at"
 	// FieldNotes holds the string denoting the notes field in the database.
 	FieldNotes = "notes"
+	// FieldSourceRef holds the string denoting the source_ref field in the database.
+	FieldSourceRef = "source_ref"
 	// FieldCreatedAt holds the string denoting the created_at field in the database.
 	FieldCreatedAt = "created_at"
 	// FieldExpiresAt holds the string denoting the expires_at field in the database.
@@ -36,6 +42,8 @@ const (
 	FieldGroupID = "group_id"
 	// FieldValidityDays holds the string denoting the validity_days field in the database.
 	FieldValidityDays = "validity_days"
+	// FieldSubsiteID holds the string denoting the subsite_id field in the database.
+	FieldSubsiteID = "subsite_id"
 	// EdgeUser holds the string denoting the user edge name in mutations.
 	EdgeUser = "user"
 	// EdgeGroup holds the string denoting the group edge name in mutations.
@@ -62,16 +70,20 @@ const (
 var Columns = []string{
 	FieldID,
 	FieldCode,
+	FieldCodeHash,
+	FieldCodePrefix,
 	FieldType,
 	FieldValue,
 	FieldStatus,
 	FieldUsedBy,
 	FieldUsedAt,
 	FieldNotes,
+	FieldSourceRef,
 	FieldCreatedAt,
 	FieldExpiresAt,
 	FieldGroupID,
 	FieldValidityDays,
+	FieldSubsiteID,
 }
 
 // ValidColumn reports if the column name is valid (part of the table columns).
@@ -87,6 +99,10 @@ func ValidColumn(column string) bool {
 var (
 	// CodeValidator is a validator for the "code" field. It is called by the builders before save.
 	CodeValidator func(string) error
+	// CodeHashValidator is a validator for the "code_hash" field. It is called by the builders before save.
+	CodeHashValidator func(string) error
+	// CodePrefixValidator is a validator for the "code_prefix" field. It is called by the builders before save.
+	CodePrefixValidator func(string) error
 	// DefaultType holds the default value on creation for the "type" field.
 	DefaultType string
 	// TypeValidator is a validator for the "type" field. It is called by the builders before save.
@@ -97,6 +113,8 @@ var (
 	DefaultStatus string
 	// StatusValidator is a validator for the "status" field. It is called by the builders before save.
 	StatusValidator func(string) error
+	// SourceRefValidator is a validator for the "source_ref" field. It is called by the builders before save.
+	SourceRefValidator func(string) error
 	// DefaultCreatedAt holds the default value on creation for the "created_at" field.
 	DefaultCreatedAt func() time.Time
 	// DefaultValidityDays holds the default value on creation for the "validity_days" field.
@@ -114,6 +132,16 @@ func ByID(opts ...sql.OrderTermOption) OrderOption {
 // ByCode orders the results by the code field.
 func ByCode(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldCode, opts...).ToFunc()
+}
+
+// ByCodeHash orders the results by the code_hash field.
+func ByCodeHash(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCodeHash, opts...).ToFunc()
+}
+
+// ByCodePrefix orders the results by the code_prefix field.
+func ByCodePrefix(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCodePrefix, opts...).ToFunc()
 }
 
 // ByType orders the results by the type field.
@@ -146,6 +174,11 @@ func ByNotes(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldNotes, opts...).ToFunc()
 }
 
+// BySourceRef orders the results by the source_ref field.
+func BySourceRef(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSourceRef, opts...).ToFunc()
+}
+
 // ByCreatedAt orders the results by the created_at field.
 func ByCreatedAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldCreatedAt, opts...).ToFunc()
@@ -164,6 +197,11 @@ func ByGroupID(opts ...sql.OrderTermOption) OrderOption {
 // ByValidityDays orders the results by the validity_days field.
 func ByValidityDays(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldValidityDays, opts...).ToFunc()
+}
+
+// BySubsiteID orders the results by the subsite_id field.
+func BySubsiteID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSubsiteID, opts...).ToFunc()
 }
 
 // ByUserField orders the results by user field.

@@ -109,7 +109,7 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 		return
 	}
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(model, body))
+	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(c, model, body))
 	if err != nil {
 		reqLog.Info("systemone.inflight_reservation_rejected", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
@@ -120,6 +120,26 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 		return
 	}
 	defer inflightRelease()
+
+	preauthCtx := withFixedKeyRouteForPreauthorization(c.Request.Context(), apiKey)
+	balanceGuard, preauthErr := preauthorizeTextGatewayRequest(
+		preauthCtx, h.balancePreauthorizer, h.gatewayService,
+		apiKey, subscription, body,
+		service.BalancePreauthorizationBillingModel(model, channelMapping),
+		pricingAt, "",
+	)
+	if preauthErr != nil {
+		status, code, message, retryAfter := billingErrorDetails(preauthErr)
+		if retryAfter > 0 {
+			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		}
+		h.errorResponse(c, status, code, message)
+		return
+	}
+	defer func() { deferBalancePreauthorizationRefund(reqLog, balanceGuard) }()
+	if balanceGuard != nil {
+		c.Request = c.Request.WithContext(service.ContextWithBalancePreauthorizationGuard(c.Request.Context(), balanceGuard))
+	}
 
 	fs := NewFailoverState(h.maxAccountSwitches, false)
 	for {
@@ -257,6 +277,9 @@ func (h *GatewayHandler) recordSystemOneUsage(c *gin.Context, apiKey *service.AP
 	quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
 	sessionID := service.ExtractClientSessionID(c)
 	requestPayloadHash := service.HashUsageRequestPayload(body)
+	// worker 在请求结束后才跑：闭包里不能再带着 gin.Context（它连着整份请求体）。
+	channelUsageFields := clientRequestedUsageFields(c, mapping, model, result.UpstreamModel).Detached()
+	result.DetachRequestStrings()
 
 	h.submitMandatoryUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 		if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
@@ -274,7 +297,7 @@ func (h *GatewayHandler) recordSystemOneUsage(c *gin.Context, apiKey *service.AP
 			RequestPayloadHash: requestPayloadHash,
 			APIKeyService:      h.apiKeyService,
 			QuotaPlatform:      quotaPlatform,
-			ChannelUsageFields: clientRequestedUsageFields(c, mapping, model, result.UpstreamModel),
+			ChannelUsageFields: channelUsageFields,
 		}); err != nil {
 			logger.L().With(
 				zap.String("component", "handler.gateway.systemone"),

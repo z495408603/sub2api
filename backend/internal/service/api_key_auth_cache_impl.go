@@ -332,9 +332,12 @@ func (s *APIKeyService) applyAuthCacheEntry(key string, entry *APIKeyAuthCacheEn
 	if entry.Snapshot.Version != apiKeyAuthSnapshotVersion {
 		return nil, false, nil
 	}
-	// Even a current-version DeepSeek entry must have its provider loaded;
-	// otherwise search requests could silently use the model account instead.
-	if group := entry.Snapshot.Group; group != nil && group.Platform == PlatformDeepseek && !group.SearchProviderConfigLoaded {
+	// Even a current-version DeepSeek entry must have its provider and tool
+	// pricing fields loaded; otherwise rolling deployment against shared Redis
+	// could read legacy snapshots with zeroed ToolRateIndependent/FetchPricePer1k
+	// or missing search provider credentials.
+	if group := entry.Snapshot.Group; group != nil && group.Platform == PlatformDeepseek &&
+		(!group.SearchProviderConfigLoaded || !group.ToolPricingConfigLoaded) {
 		return nil, false, nil
 	}
 	return s.snapshotToAPIKey(key, entry.Snapshot), true, nil
@@ -381,6 +384,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			BalanceNotifyPrimaryEmailDisabled: apiKey.User.BalanceNotifyPrimaryEmailDisabled,
 			TotalRecharged:                    apiKey.User.TotalRecharged,
 			RPMLimit:                          apiKey.User.RPMLimit,
+			SubsiteID:                         cloneInt64Pointer(apiKey.User.SubsiteID),
 		},
 	}
 
@@ -410,6 +414,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			IsExclusive:                     apiKey.Group.IsExclusive,
 			Status:                          apiKey.Group.Status,
 			SubscriptionType:                apiKey.Group.SubscriptionType,
+			DailyResetMode:                  apiKey.Group.EffectiveDailyResetMode(),
 			RateMultiplier:                  apiKey.Group.RateMultiplier,
 			DailyLimitUSD:                   apiKey.Group.DailyLimitUSD,
 			WeeklyLimitUSD:                  apiKey.Group.WeeklyLimitUSD,
@@ -428,7 +433,12 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			VideoPrice1080P:                 apiKey.Group.VideoPrice1080P,
 			VideoModelPrices:                NormalizeVideoModelPrices(apiKey.Group.VideoModelPrices),
 			WebSearchPricePerCall:           apiKey.Group.WebSearchPricePerCall,
-			SearchPricePer1k:                apiKey.Group.SearchPricePer1k,
+			ToolRateIndependent:             apiKey.Group.ToolRateIndependent,
+			ToolRateMultiplier:              apiKey.Group.ToolRateMultiplier,
+			SearchPricePer1k:                cloneGroupValuePointer(apiKey.Group.SearchPricePer1k),
+			FetchPricePer1k:                 cloneGroupValuePointer(apiKey.Group.FetchPricePer1k),
+			OCRPricePer1kPages:              cloneGroupValuePointer(apiKey.Group.OCRPricePer1kPages),
+			ToolPricingConfigLoaded:         true,
 			SearchProviderBaseURL:           apiKey.Group.SearchProviderBaseURL,
 			SearchProviderAPIKey:            apiKey.Group.SearchProviderAPIKey,
 			SearchProviderConfigLoaded:      true,
@@ -447,9 +457,12 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			AllowMessagesDispatch:           apiKey.Group.AllowMessagesDispatch,
 			CrossProtocolConversionEnabled:  boolPtr(apiKey.Group.CrossProtocolConversionEnabled),
 			ReturnRequestedModel:            apiKey.Group.ReturnRequestedModel,
+			SaveResponseMsgID:               apiKey.Group.SaveResponseMsgID,
 			AllowLive:                       apiKey.Group.AllowLive,
 			ForceOpenAIFast:                 apiKey.Group.ForceOpenAIFast,
 			FreeOpenAIFast:                  apiKey.Group.FreeOpenAIFast,
+			OpenAIFastMultiplier:            cloneGroupValuePointer(apiKey.Group.OpenAIFastMultiplier),
+			OpenAIUltrafastMultiplier:       cloneGroupValuePointer(apiKey.Group.OpenAIUltrafastMultiplier),
 			DefaultMappedModel:              apiKey.Group.DefaultMappedModel,
 			MessagesDispatchModelConfig:     apiKey.Group.MessagesDispatchModelConfig,
 			ModelAllowlist:                  apiKey.Group.ModelAllowlist,
@@ -465,6 +478,8 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			ProfitControlEnabled:            apiKey.Group.ProfitControlEnabled,
 			ProfitMinMargin:                 apiKey.Group.ProfitMinMargin,
 			ProfitSafetyBuffer:              apiKey.Group.ProfitSafetyBuffer,
+			SubsiteDistributable:            apiKey.Group.SubsiteDistributable,
+			SubsiteMinRateMultiplier:        cloneGroupValuePointer(apiKey.Group.SubsiteMinRateMultiplier),
 		}
 	}
 	return snapshot
@@ -480,16 +495,20 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 		GroupID:       snapshot.GroupID,
 		RouteGroupIDs: snapshot.RouteGroupIDs,
 		Key:           key,
-		Name:          snapshot.Name,
-		Status:        snapshot.Status,
-		IPWhitelist:   snapshot.IPWhitelist,
-		IPBlacklist:   snapshot.IPBlacklist,
-		Quota:         snapshot.Quota,
-		QuotaUsed:     snapshot.QuotaUsed,
-		ExpiresAt:     snapshot.ExpiresAt,
-		RateLimit5h:   snapshot.RateLimit5h,
-		RateLimit1d:   snapshot.RateLimit1d,
-		RateLimit7d:   snapshot.RateLimit7d,
+		// 缓存键就是 sha256(明文)，即落库的 key_hash：命中快照后仍然保留
+		// 哈希/前缀，后续按哈希失效缓存或展示前缀都不需要回表。
+		KeyHash:     HashAPIKey(key),
+		KeyPrefix:   APIKeyPrefixFromPlaintext(key),
+		Name:        snapshot.Name,
+		Status:      snapshot.Status,
+		IPWhitelist: snapshot.IPWhitelist,
+		IPBlacklist: snapshot.IPBlacklist,
+		Quota:       snapshot.Quota,
+		QuotaUsed:   snapshot.QuotaUsed,
+		ExpiresAt:   snapshot.ExpiresAt,
+		RateLimit5h: snapshot.RateLimit5h,
+		RateLimit1d: snapshot.RateLimit1d,
+		RateLimit7d: snapshot.RateLimit7d,
 
 		AnthropicCacheTTLMode:        NormalizeAnthropicCacheTTLMode(snapshot.AnthropicCacheTTLMode),
 		DeepSeekToolInjectionEnabled: snapshot.DeepSeekToolInjectionEnabled,
@@ -513,6 +532,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			RPMLimit:                          snapshot.User.RPMLimit,
 			UserGroupRPMOverride:              snapshot.User.UserGroupRPMOverride,
 			UserGroupRPMOverrideLoaded:        snapshot.User.UserGroupRPMOverrideLoaded,
+			SubsiteID:                         cloneInt64Pointer(snapshot.User.SubsiteID),
 		},
 	}
 	if snapshot.Group != nil {
@@ -524,6 +544,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			Status:                          snapshot.Group.Status,
 			Hydrated:                        true,
 			SubscriptionType:                snapshot.Group.SubscriptionType,
+			DailyResetMode:                  NormalizeDailyResetMode(snapshot.Group.DailyResetMode),
 			RateMultiplier:                  snapshot.Group.RateMultiplier,
 			DailyLimitUSD:                   snapshot.Group.DailyLimitUSD,
 			WeeklyLimitUSD:                  snapshot.Group.WeeklyLimitUSD,
@@ -542,7 +563,11 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			VideoPrice1080P:                 snapshot.Group.VideoPrice1080P,
 			VideoModelPrices:                NormalizeVideoModelPrices(snapshot.Group.VideoModelPrices),
 			WebSearchPricePerCall:           snapshot.Group.WebSearchPricePerCall,
-			SearchPricePer1k:                snapshot.Group.SearchPricePer1k,
+			ToolRateIndependent:             snapshot.Group.ToolRateIndependent,
+			ToolRateMultiplier:              snapshot.Group.ToolRateMultiplier,
+			SearchPricePer1k:                cloneGroupValuePointer(snapshot.Group.SearchPricePer1k),
+			FetchPricePer1k:                 cloneGroupValuePointer(snapshot.Group.FetchPricePer1k),
+			OCRPricePer1kPages:              cloneGroupValuePointer(snapshot.Group.OCRPricePer1kPages),
 			SearchProviderBaseURL:           snapshot.Group.SearchProviderBaseURL,
 			SearchProviderAPIKey:            snapshot.Group.SearchProviderAPIKey,
 			AudioRealtimePricePerMin:        snapshot.Group.AudioRealtimePricePerMin,
@@ -560,9 +585,12 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			AllowMessagesDispatch:           snapshot.Group.AllowMessagesDispatch,
 			CrossProtocolConversionEnabled:  snapshotCrossProtocolEnabled(snapshot.Group.CrossProtocolConversionEnabled),
 			ReturnRequestedModel:            snapshot.Group.ReturnRequestedModel,
+			SaveResponseMsgID:               snapshot.Group.SaveResponseMsgID,
 			AllowLive:                       snapshot.Group.AllowLive,
 			ForceOpenAIFast:                 snapshot.Group.ForceOpenAIFast,
 			FreeOpenAIFast:                  snapshot.Group.FreeOpenAIFast,
+			OpenAIFastMultiplier:            cloneGroupValuePointer(snapshot.Group.OpenAIFastMultiplier),
+			OpenAIUltrafastMultiplier:       cloneGroupValuePointer(snapshot.Group.OpenAIUltrafastMultiplier),
 			DefaultMappedModel:              snapshot.Group.DefaultMappedModel,
 			MessagesDispatchModelConfig:     snapshot.Group.MessagesDispatchModelConfig,
 			ModelAllowlist:                  snapshot.Group.ModelAllowlist,
@@ -578,6 +606,8 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			ProfitControlEnabled:            snapshot.Group.ProfitControlEnabled,
 			ProfitMinMargin:                 snapshot.Group.ProfitMinMargin,
 			ProfitSafetyBuffer:              snapshot.Group.ProfitSafetyBuffer,
+			SubsiteDistributable:            snapshot.Group.SubsiteDistributable,
+			SubsiteMinRateMultiplier:        cloneGroupValuePointer(snapshot.Group.SubsiteMinRateMultiplier),
 		}
 	}
 	s.compileAPIKeyIPRules(apiKey)

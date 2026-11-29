@@ -472,6 +472,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			// see the rehydrated tool intent or it will replace client functions
 			// with the native-search tool-free route. Explicit current-turn tool
 			// intent still uses the original pre-sanitization source above.
+			// bodytop-ok: scratch copy, rewritten in place here. It must never be passed
+			// to RequestBodyTop: that index is keyed by slice identity and would answer
+			// from the previous contents.
 			grokIntentSourceBody = append(grokIntentSourceBody[:0], body...)
 		}
 		loweredTools := inheritedState.LoweredTools
@@ -483,7 +486,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			LoweredTools:  loweredTools,
 		})
 	}
-	if account.Platform != PlatformGrok && isOpenAIResponsesLiteWebSocketPayload(payload) {
+	if account.Platform != PlatformGrok && isOpenAIResponsesLiteWebSocketPayload(nil, payload) {
 		liteBody, liteChanged, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(body, account)
 		if liteErr != nil {
 			return nil, fmt.Errorf("normalize responses Lite payload: %w", liteErr)
@@ -506,7 +509,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if buildErr != nil {
 			return nil, buildErr
 		}
-		if account.Platform != PlatformGrok && isOpenAIResponsesLiteWebSocketPayload(payload) {
+		if account.Platform != PlatformGrok && isOpenAIResponsesLiteWebSocketPayload(nil, payload) {
 			upstreamReq.Header.Set(responsesLiteHeader, "true")
 		}
 		return upstreamReq, nil
@@ -542,6 +545,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		c.Set("openai_ws_http_bridge", true)
 	}
 
+	bridgeClientCtx := ctx
+	if bridgeClientCtx == nil || bridgeClientCtx.Done() == nil {
+		bridgeClientCtx = openAIClientContext(ctx, c)
+	}
 	turnStart := time.Now()
 	rejectedFieldRetryState := newOpenAIResponsesRejectedFieldRetryState(body)
 	var resp *http.Response
@@ -550,8 +557,16 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if buildErr != nil {
 			return nil, buildErr
 		}
-		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		resp, err = s.doOpenAIUpstreamWithHeaderCancel(bridgeClientCtx, upstreamReq, proxyURL, account)
 		if err != nil {
+			if clientErr := openAIClientErr(bridgeClientCtx); clientErr != nil {
+				if errors.Is(err, errOpenAIRequestNotSent) {
+					return nil, clientErr
+				}
+				return newClientGoneOpenAIForwardResult(
+					c, account, body, originalModel, originalModel, actualModel, nil, true, turnStart,
+				), clientErr
+			}
 			if turn == 1 {
 				return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
 			}
@@ -566,8 +581,19 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			break
 		}
 
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, openAIWSHTTPBridgeErrorBodyLimitBytes))
+		resp.Body = s.openAIBufferedBodyWithCancel(bridgeClientCtx, resp.Body)
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, openAIWSHTTPBridgeErrorBodyLimitBytes))
 		_ = resp.Body.Close()
+		if clientErr := openAIClientErr(bridgeClientCtx); clientErr != nil {
+			return nil, clientErr
+		}
+		if errors.Is(readErr, errOpenAIUpstreamWaitLimit) {
+			result := openAIStreamSilenceResult(resp, s.openAIStreamSilenceUsage(respBody), originalModel, originalModel, originalModel, true, turnStart)
+			if writeErr := writeClientMessage(buildOpenAIWSHTTPBridgeErrorEvent(http.StatusGatewayTimeout, "Upstream did not respond in time")); writeErr != nil {
+				return result, errors.Join(openAIStreamSilenceError(readErr), writeErr)
+			}
+			return result, openAIStreamSilenceError(readErr)
+		}
 		if account.Platform == PlatformGrok && resp.StatusCode == http.StatusForbidden && IsGlobalIPBlacklistResponse(respBody) {
 			// This is a request-scoped Grok refusal. Preserve the real 403 for
 			// the hook's fixed-price settlement without retrying or cooling the account.
@@ -629,8 +655,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		return nil, fmt.Errorf("upstream http bridge error: status=%d message=%s", resp.StatusCode, upstreamMsg)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	stopCancelBody := context.AfterFunc(ctx, func() { _ = resp.Body.Close() })
-	defer stopCancelBody()
+	if bridgeClientCtx != nil && bridgeClientCtx.Done() != nil {
+		stopCancelBody := context.AfterFunc(bridgeClientCtx, func() { _ = resp.Body.Close() })
+		defer stopCancelBody()
+	}
 	if account.Platform == PlatformGrok {
 		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, resolveGrokWSUpstreamModel(account, body, originalModel)), account, resp.Header, resp.StatusCode)
 	}
@@ -647,6 +675,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	// What the upstream produced for this turn, kept in case the client leaves before
 	// the terminal event and the turn has to be billed from an estimate.
 	turnOutput := apicompat.NewBufferedResponseAccumulator()
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(ctx, c)
 	firstEventType := ""
 	lastEventType := ""
 	upstreamTerminalEvent := ""
@@ -682,9 +711,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			UpstreamResponseModel:         responseModelObserver.Model(),
 			UpstreamResponseModelConflict: responseModelObserver.Conflict(),
 			UpstreamResponseServiceTier:   responseModelObserver.ServiceTier(),
-			ServiceTier:                   resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, extractOpenAIServiceTierFromBody(body)),
-			ReasoningEffort:               ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromBody(body, mappedModel, originalModel), body, mappedModel),
-			RequestedReasoningEffort:      CanonicalRequestedReasoningEffort(body, originalModel, mappedModel),
+			ServiceTier:                   resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, extractOpenAIServiceTierFromBody(nil, body)),
+			ReasoningEffort:               ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromBody(nil, body, mappedModel, originalModel), body, mappedModel),
+			RequestedReasoningEffort:      CanonicalRequestedReasoningEffort(nil, body, originalModel, mappedModel),
 			Stream:                        reqStream,
 			OpenAIWSMode:                  true,
 			UpstreamTerminalEvent:         upstreamTerminalEvent,
@@ -718,6 +747,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	scanner := bufio.NewScanner(resp.Body)
 	scanBuf := getSSEScannerBuf64K()
 	attachSSEScannerBuffer(scanner, scanBuf[:], maxLineSize)
+	observeOpenAIStreamSilence(scanner, resp.Body, nil)
 	defer putSSEScannerBuf64K(scanBuf)
 
 	pendingSSEEventType := ""
@@ -969,6 +999,19 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if !clientDisconnected && !suppressClientMessage {
 			markOpenAIWSClientVisibleFailure(c, eventType, upstreamMessage)
 		}
+		if n := responsesSSEDataOutputBytes(eventType, upstreamMessage); n > 0 {
+			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, n); topUpErr != nil {
+				s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI WS HTTP bridge", topUpErr)
+				_ = resp.Body.Close()
+				result := resultWithUsage()
+				applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput, body, incompleteOpenAIWSTurn{
+					mode:       "http_bridge",
+					model:      mappedModel,
+					responseID: responseID,
+				})
+				return result, wrapStreamOutputHoldTopUpFailure(topUpErr)
+			}
+		}
 
 		if upstreamEventErr != nil {
 			return resultWithUsage(), upstreamEventErr
@@ -1015,6 +1058,14 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			return resultWithUsage(), nil
 		}
 	}
+	if err := scanner.Err(); errors.Is(err, errOpenAIUpstreamWaitLimit) {
+		result := resultWithUsage()
+		result.NonBillableUpstreamError = true
+		if writeErr := writeClientMessage(buildOpenAIWSHTTPBridgeErrorEvent(http.StatusGatewayTimeout, "Upstream did not respond in time")); writeErr != nil {
+			return result, errors.Join(openAIStreamSilenceError(err), writeErr)
+		}
+		return result, openAIStreamSilenceError(err)
+	}
 	if bareErrorPending {
 		if finalizeErr := finalizeBareError(); finalizeErr != nil {
 			return resultWithUsage(), finalizeErr
@@ -1023,6 +1074,16 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			return resultWithUsage(), fmt.Errorf("read upstream http bridge stream after error event: %w", scanErr)
 		}
 		return resultWithUsage(), errors.New(bareErrorMessage)
+	}
+	if clientDisconnected || openAIClientErr(bridgeClientCtx) != nil {
+		clientDisconnected = true
+		result := resultWithUsage()
+		applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput, body, incompleteOpenAIWSTurn{
+			mode:       "http_bridge",
+			model:      mappedModel,
+			responseID: responseID,
+		})
+		return result, nil
 	}
 	if err := scanner.Err(); err != nil {
 		streamErr := fmt.Errorf("read upstream http bridge stream: %w", err)

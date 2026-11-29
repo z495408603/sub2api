@@ -47,7 +47,8 @@ export function createFixtures(now = new Date()) {
     id: DEMO_USER_ID, username: '演示用户', email: 'console-preview@example.test',
     role: 'user', status: 'active', balance: 128.64, concurrency: 8,
     allowed_groups: null, balance_notify_enabled: false, balance_notify_threshold: null,
-    balance_notify_extra_emails: [], created_at: timestamp, updated_at: timestamp,
+    balance_notify_extra_emails: [], owns_subsite: true, owned_subsite_id: 101,
+    created_at: timestamp, updated_at: timestamp,
   }
   const groups: Group[] = [
     ['Claude · 演示', 'anthropic'], ['GPT · 演示', 'openai'],
@@ -56,6 +57,7 @@ export function createFixtures(now = new Date()) {
   ].map(([name, platform], i) => ({
     id: i + 1, name, platform: platform as Group['platform'], description: '本地生成的演示分组',
     rate_multiplier: 1, is_exclusive: false, status: 'active', subscription_type: i < 3 ? 'subscription' : 'standard',
+    daily_reset_mode: i === 1 ? 'anchored_24h' : 'calendar',
     daily_limit_usd: i < 3 ? 12 + i * 4 : null, weekly_limit_usd: i < 3 ? 60 + i * 20 : null,
     monthly_limit_usd: i < 3 ? 180 + i * 60 : null,
     long_context_pricing_enabled: false, allow_image_generation: false,
@@ -64,7 +66,9 @@ export function createFixtures(now = new Date()) {
     image_price_1k: null, image_price_2k: null, image_price_4k: null,
     video_rate_independent: false, video_rate_multiplier: 1,
     video_price_480p: null, video_price_720p: null, video_price_1080p: null,
-    web_search_price_per_call: null, search_price_per_1k: null, grok_moderation_refusal_price: null,
+    web_search_price_per_call: null, tool_rate_independent: false, tool_rate_multiplier: 1,
+    search_price_per_1k: null, fetch_price_per_1k: null, ocr_price_per_1k_pages: null,
+    grok_moderation_refusal_price: null,
     audio_realtime_price_per_min: null, audio_tts_price_per_million_chars: null,
     audio_stt_price_per_hour: null, peak_rate_enabled: false, peak_start: '', peak_end: '',
     peak_rate_multiplier: 1, claude_code_only: false, fallback_group_id: null,
@@ -95,9 +99,19 @@ export function createFixtures(now = new Date()) {
       const cacheCreationCost = cacheCreation * 3.75 / 1_000_000
       const cost = inputCost + outputCost + cacheReadCost + cacheCreationCost
       const stream = j % 4 !== 0
+      const seqHex = String(usage.length + 1).padStart(12, '0')
+      const responseRequestId = `4276cee5-69e9-497a-9318-${seqHex}`
+      const clientRequestId = `564966d3-8995-44d3-bc78-${seqHex}`
+      const responseMsgId = group.platform === 'anthropic'
+        ? `msg_01Demo${String(usage.length + 1).padStart(8, '0')}`
+        : null
       usage.push({
         id: usage.length + 1, user_id: user.id, api_key_id: key.id, account_id: null,
-        request_id: `demo-request-${day}-${j}`, model: models[group.id - 1],
+        request_id: `client:${clientRequestId}`,
+        response_request_id: responseRequestId,
+        client_request_id: clientRequestId,
+        response_msg_id: responseMsgId,
+        model: models[group.id - 1],
         inbound_endpoint: group.platform === 'anthropic' ? '/v1/messages' : '/v1/responses',
         upstream_endpoint: null, group_id: group.id, subscription_id: null,
         input_tokens: input, output_tokens: output, cache_creation_tokens: cacheCreation,
@@ -113,6 +127,15 @@ export function createFixtures(now = new Date()) {
         ip_address: '192.0.2.10', cache_ttl_overridden: false, billing_mode: 'token',
         created_at: new Date(created).toISOString(), api_key: key, group,
       })
+    }
+  }
+  for (let i = usage.length - 1; i >= 0; i--) {
+    if (usage[i].group?.platform === 'anthropic') {
+      usage[i].response_request_id = '4276cee5-69e9-497a-9318-f99c84625bac'
+      usage[i].client_request_id = '564966d3-8995-44d3-bc78-b5730b19a922'
+      usage[i].request_id = 'client:564966d3-8995-44d3-bc78-b5730b19a922'
+      usage[i].response_msg_id = 'msg_011ChSwsWaLgTDX3Ay9jabZw'
+      break
     }
   }
   for (const key of keys) {
@@ -136,8 +159,11 @@ export function makeKey(id: number, group: Group | undefined, timestamp: string)
   // One demo key is auto-disabled by the gateway risk control so the console
   // preview can show the "compromised key" hint and the rotate action.
   const riskDisabled = id === 7
+  // 后端只回脱敏视图；只有创建/轮换的响应会临时拼出一次明文（见 mock-api）。
+  const demoCode = String(id).padStart(6, '0')
   return {
-    id, user_id: DEMO_USER_ID, key: `sk-demo-not-valid-${String(id).padStart(6, '0')}`,
+    id, user_id: DEMO_USER_ID, key_prefix: 'sk-demo-',
+    key_masked: `sk-demo-****${demoCode.slice(-4)}`,
     name: `演示密钥 ${String(id).padStart(2, '0')}`, group_id: group?.id ?? null,
     group_ids: group ? [group.id] : [], group, status: id % 7 === 0 ? 'inactive' : 'active',
     ip_whitelist: [], ip_blacklist: [], last_used_at: null, last_used_ip: null,
@@ -193,6 +219,7 @@ function createAdminFixtures(now: Date, groups: Group[], sourceKeys: ApiKey[], s
     profit_safety_buffer: 0.03,
     model_routing: null,
     model_routing_enabled: false,
+    save_response_msg_id: group.platform === 'anthropic',
     mcp_xml_inject: false,
     account_count: 3,
     active_account_count: index === 3 ? 2 : 3,
@@ -300,7 +327,8 @@ function createAdminFixtures(now: Date, groups: Group[], sourceKeys: ApiKey[], s
       id: 940001 + index,
       user_id: owner.id,
       name: `后台演示密钥 ${String(index + 1).padStart(2, '0')}`,
-      key: `sk-admin-demo-not-valid-${String(index + 1).padStart(6, '0')}`,
+      key_prefix: 'sk-admin',
+      key_masked: `sk-admin****${String(index + 1).padStart(6, '0').slice(-4)}`,
       group,
     }
   })
@@ -591,23 +619,87 @@ function createPageFixtures(now: Date, user: User, groups: Group[]) {
       is_exclusive: index === 2,
       image_rate_independent: index === 3,
       image_rate_multiplier: index === 3 ? 2 : 1,
+      video_rate_independent: index === 3,
+      video_rate_multiplier: index === 3 ? 0.5 : 1,
+      tool_rate_independent: false,
+      tool_rate_multiplier: 1,
       long_context_pricing_enabled: index !== 4,
-      models: (plazaCatalog[group.platform] ?? []).map(model => ({
-        name: model.name,
-        platform: group.platform,
-        pricing: plazaTokenPricing(model.input, model.output),
-        official_pricing: {
-          input_price: model.input / 1_000_000,
-          output_price: model.output / 1_000_000,
-          cache_write_price: model.input / 1_000_000 * 1.25,
-          cache_write_1h_price: model.input / 1_000_000 * 2,
-          cache_read_price: model.input / 1_000_000 * 0.1,
-          intervals: index === 4 ? [
-            { min_tokens: 0, max_tokens: 128000, tier_label: '128k', input_price: model.input / 1_000_000, output_price: model.output / 1_000_000, cache_write_price: null, cache_read_price: null, per_request_price: null },
-            { min_tokens: 128000, max_tokens: null, tier_label: '256k', input_price: model.input / 1_000_000 * 2, output_price: model.output / 1_000_000 * 2, cache_write_price: null, cache_read_price: null, per_request_price: null },
-          ] : undefined,
-        },
-      })),
+      models: [
+        ...(plazaCatalog[group.platform] ?? []).map(model => ({
+          name: model.name,
+          platform: group.platform,
+          pricing: plazaTokenPricing(model.input, model.output),
+          official_pricing: {
+            input_price: model.input / 1_000_000,
+            output_price: model.output / 1_000_000,
+            cache_write_price: model.input / 1_000_000 * 1.25,
+            cache_write_1h_price: model.input / 1_000_000 * 2,
+            cache_read_price: model.input / 1_000_000 * 0.1,
+            intervals: index === 4 ? [
+              { min_tokens: 0, max_tokens: 128000, tier_label: '128k', input_price: model.input / 1_000_000, output_price: model.output / 1_000_000, cache_write_price: null, cache_read_price: null, per_request_price: null },
+              { min_tokens: 128000, max_tokens: null, tier_label: '256k', input_price: model.input / 1_000_000 * 2, output_price: model.output / 1_000_000 * 2, cache_write_price: null, cache_read_price: null, per_request_price: null },
+            ] : undefined,
+          },
+        })),
+        ...(group.platform === 'openai' ? [{
+          name: 'doubao-seedance-2.5',
+          platform: 'openai',
+          pricing: {
+            billing_mode: 'per_request' as const,
+            input_price: null,
+            output_price: null,
+            cache_write_price: null,
+            cache_read_price: null,
+            image_input_price: null,
+            image_output_price: null,
+            per_request_price: 10,
+            intervals: [],
+          },
+          official_pricing: null,
+        }] : []),
+        ...(group.platform === 'grok' ? [{
+          name: 'grok-imagine-video-1.5',
+          platform: 'grok',
+          pricing: {
+            billing_mode: 'video' as const,
+            input_price: null,
+            output_price: null,
+            cache_write_price: null,
+            cache_read_price: null,
+            image_input_price: null,
+            image_output_price: null,
+            per_request_price: null,
+            intervals: [
+              { min_tokens: 0, max_tokens: null, tier_label: '480p', input_price: null, output_price: null, cache_write_price: null, cache_read_price: null, per_request_price: 0.08 },
+              { min_tokens: 0, max_tokens: null, tier_label: '720p', input_price: null, output_price: null, cache_write_price: null, cache_read_price: null, per_request_price: 0.14 },
+              { min_tokens: 0, max_tokens: null, tier_label: '1080p', input_price: null, output_price: null, cache_write_price: null, cache_read_price: null, per_request_price: 0.24 },
+            ],
+          },
+          official_pricing: null,
+        }] : []),
+        ...(group.platform === 'deepseek' ? [
+          { name: 'deepseek-tools-search', unitPrice: 0.005 },
+          { name: 'deepseek-tools-fetch', unitPrice: 0.005 },
+          { name: 'deepseek-tools-ocr', unitPrice: 0.0015 },
+          { name: 'deepseek-tools-tts', unitPrice: 300 },
+          { name: 'deepseek-tools-asr', unitPrice: 0.78 },
+        ].map(tool => ({
+          name: tool.name,
+          platform: 'deepseek',
+          pricing: {
+            billing_mode: 'per_request' as const,
+            input_price: null,
+            output_price: null,
+            cache_write_price: null,
+            cache_read_price: null,
+            image_input_price: null,
+            image_output_price: null,
+            per_request_price: tool.unitPrice,
+            intervals: [],
+          },
+          official_pricing: null,
+        })) : []),
+      ],
     })),
   }
 

@@ -41,7 +41,7 @@ func (s *OpenAIGatewayService) IsImageTaskBillingComplete(ctx context.Context, t
 
 type preparedMediaUsage struct{ intent *MediaBillingIntent }
 
-func capturePreparedMediaUsage(ctx context.Context, usage *UsageLog, input *OpenAIRecordUsageInput, cost *CostBreakdown, accountRate float64, subscriptionBill bool) bool {
+func capturePreparedMediaUsage(ctx context.Context, usage *UsageLog, input *OpenAIRecordUsageInput, cost *CostBreakdown, accountRate float64, subscriptionBill bool, subsiteFrozen bool, subsiteEff, subsiteFloor float64, subsiteEligible bool) bool {
 	if ctx == nil {
 		return false
 	}
@@ -57,7 +57,15 @@ func capturePreparedMediaUsage(ctx context.Context, usage *UsageLog, input *Open
 	})
 	if command != nil {
 		_, command.BalancePreauthorized = BalancePreauthorizationGuardFromContext(ctx)
-		capture.intent = &MediaBillingIntent{Command: *command, Usage: *usage, QuotaPlatform: input.QuotaPlatform}
+		capture.intent = &MediaBillingIntent{
+			Command:               *command,
+			Usage:                 *usage,
+			QuotaPlatform:         input.QuotaPlatform,
+			SubsiteHasFrozenRates: subsiteFrozen,
+			SubsiteEffectiveRate:  subsiteEff,
+			SubsiteFloorRate:      subsiteFloor,
+			SubsiteSpreadEligible: subsiteEligible,
+		}
 		capture.intent.Usage.User = nil
 		capture.intent.Usage.APIKey = nil
 		capture.intent.Usage.Account = nil
@@ -76,7 +84,7 @@ func capturePreparedMediaUsage(ctx context.Context, usage *UsageLog, input *Open
 			if input.APIKeyService != nil && input.APIKey.HasRateLimits() {
 				amounts[3] = cost.ActualCost
 			}
-			if input.Account.IsAPIKeyOrBedrock() && input.Account.HasAnyQuotaLimit() {
+			if input.Account.SupportsAccountQuota() && input.Account.HasAnyQuotaLimit() {
 				amounts[4] = cost.TotalCost * accountRate
 			}
 		}
@@ -144,12 +152,70 @@ func (s *OpenAIGatewayService) settleMediaBillingJob(ctx context.Context, job *M
 	if err != nil {
 		return err
 	}
+	job.Status = MediaBillingBilled
 	intent := job.Intent
 	cmd := &intent.Command
+	// Apply all Applied-only accounting side effects (API key quota mirror,
+	// exhausted-key auth eviction, rate-limit counters, and user-platform quota)
+	// as soon as ApplyMediaBillingJob commits, before guard.Finalize / preauth
+	// recovery can fail transiently and return early.
+	if result != nil && result.Applied {
+		if s.billingCacheService != nil && cmd.APIKeyQuotaCost > 0 {
+			s.billingCacheService.IncrementAPIKeyQuotaUsage(cmd.APIKeyID, cmd.APIKeyQuotaCost)
+		}
+		if result.APIKeyQuotaExhausted {
+			invalidateExhaustedAPIKeyAuthCache(ctx, s.getAuthCacheInvalidator(), cmd.UserID, cmd.APIKeyID)
+		}
+		if s.billingCacheService != nil && cmd.APIKeyRateLimitCost > 0 {
+			s.billingCacheService.QueueUpdateAPIKeyRateLimitUsage(cmd.APIKeyID, cmd.APIKeyRateLimitCost)
+		}
+		if s.billingCacheService != nil && s.deferredService != nil {
+			params := s.mediaBillingPostUsageParams(ctx, job)
+			// Balance and subscription caches below are invalidated from the committed
+			// ledger; do not enqueue a second subscription increment here.
+			params.IsSubscriptionBill = false
+			if cmd.SubscriptionID != nil {
+				params.Cost.ActualCost = 0
+			}
+			// API-key rate counters already updated immediately above.
+			if params.APIKey != nil {
+				params.APIKey.RateLimit5h = 0
+			}
+			finalizePostUsageBilling(ctx, params, s.billingDeps(), result, true)
+		}
+		if s.subsiteService != nil {
+			sourceType := SubsiteLedgerSourceMedia
+			if job.Kind == MediaBillingKindGrokVideo {
+				sourceType = SubsiteLedgerSourceVideo
+			}
+			var gidPtr *int64
+			if intent.Usage.GroupID != nil {
+				gidPtr = intent.Usage.GroupID
+			} else if job.GroupID > 0 {
+				g := job.GroupID
+				gidPtr = &g
+			}
+			s.subsiteService.SettleConsumptionSpread(ctx, SubsiteSpreadSettlementInput{
+				UserID:               cmd.UserID,
+				GroupID:              gidPtr,
+				SourceType:           sourceType,
+				SourceRefID:          cmd.RequestID,
+				BaseCostUSD:          intent.Usage.TotalCost,
+				BilledAmountUSD:      intent.Usage.ActualCost,
+				Tokens:               int64(intent.Usage.TotalTokens()),
+				OccurredAt:           intent.Usage.CreatedAt,
+				IsSubscription:       cmd.SubscriptionID != nil,
+				HasFrozenRates:       intent.SubsiteHasFrozenRates,
+				AppliedEffectiveRate: intent.SubsiteEffectiveRate,
+				AppliedFloorRate:     intent.SubsiteFloorRate,
+				SpreadEligible:       intent.SubsiteSpreadEligible,
+			})
+		}
+	}
 	if cmd.BalancePreauthorized {
 		if guard != nil {
 			err = guard.Finalize(ctx, cmd.BalanceCost, cmd.RequestFingerprint)
-		} else {
+		} else if result != nil && (result.Applied || result.BalanceFinalizationPending) {
 			preauthorizer := NewBalancePreauthorizationService(s.cfg, s.billingService, s.billingCacheService, s.usageBillingRepo)
 			err = preauthorizer.RecoverBalancePreauthorization(ctx, BalancePreauthorizationRecord{
 				RequestID: cmd.RequestID, APIKeyID: cmd.APIKeyID, UserID: cmd.UserID,
@@ -164,25 +230,18 @@ func (s *OpenAIGatewayService) settleMediaBillingJob(ctx context.Context, job *M
 		if result != nil && result.NewBalance != nil && s.billingCacheService.balanceBelowEligibilityThreshold(*result.NewBalance) {
 			s.billingCacheService.setBalanceCacheAtMost(ctx, cmd.UserID, *result.NewBalance)
 		} else if !cmd.BalancePreauthorized {
-			_ = s.billingCacheService.InvalidateUserBalance(ctx, cmd.UserID)
+			if result != nil && result.BalanceSettlementDeferred {
+				if result.Applied && cmd.BalanceCost > 0 {
+					s.billingCacheService.deductBalanceCacheRelative(ctx, cmd.UserID, cmd.BalanceCost, "service.media_billing")
+				}
+			} else if s.billingDeps().mergeSettlementEnabled() {
+				s.syncMediaSettlementBalanceCache(ctx, job, cmd, result)
+			} else {
+				_ = s.billingCacheService.InvalidateUserBalance(ctx, cmd.UserID)
+			}
 		}
 		if cmd.SubscriptionID != nil {
 			_ = s.billingCacheService.InvalidateSubscription(ctx, cmd.UserID, job.GroupID)
-			if result != nil && result.Applied && cmd.APIKeyRateLimitCost > 0 {
-				s.billingCacheService.QueueUpdateAPIKeyRateLimitUsage(cmd.APIKeyID, cmd.APIKeyRateLimitCost)
-			}
-		}
-	}
-	if result != nil && result.Applied {
-		params := s.mediaBillingPostUsageParams(ctx, job)
-		// Balance and subscription caches above are invalidated from the committed
-		// ledger; do not enqueue a second subscription increment here.
-		if s.billingCacheService != nil && s.deferredService != nil {
-			params.IsSubscriptionBill = false
-			if cmd.SubscriptionID != nil {
-				params.Cost.ActualCost = 0
-			}
-			finalizePostUsageBilling(ctx, params, s.billingDeps(), result, true)
 		}
 	}
 	if s.usageLogRepo == nil {
@@ -193,6 +252,77 @@ func (s *OpenAIGatewayService) settleMediaBillingJob(ctx context.Context, job *M
 		return err
 	}
 	return s.mediaBillingJobs.CompleteMediaBillingJob(ctx, job.ID)
+}
+
+// SetAuthCacheInvalidator wires the API key auth cache invalidator so async
+// media settlements can immediately evict keys whose USD quota becomes exhausted.
+func (s *OpenAIGatewayService) SetAuthCacheInvalidator(inv APIKeyAuthCacheInvalidator) {
+	if s == nil {
+		return
+	}
+	if inv == nil {
+		s.authCacheInvalidator.Store(nil)
+		return
+	}
+	s.authCacheInvalidator.Store(&inv)
+}
+
+// SetBalancePreauthorizationService wires the shared Redis live_wallet
+// preauthorization service so async video reservations unify onto live_wallet
+// when PREAUTH=true.
+func (s *OpenAIGatewayService) SetBalancePreauthorizationService(svc *BalancePreauthorizationService) {
+	if s == nil {
+		return
+	}
+	s.balancePreauthorization = svc
+}
+
+func (s *OpenAIGatewayService) getAuthCacheInvalidator() APIKeyAuthCacheInvalidator {
+	if s == nil {
+		return nil
+	}
+	if ptr := s.authCacheInvalidator.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
+}
+
+// syncMediaSettlementBalanceCache updates billing:balance:{uid} for synchronous
+// media settlements while merge settlement is enabled without invalidating on
+// debits or no-op retries (which would resurrect unsettled text/image charges).
+func (s *OpenAIGatewayService) syncMediaSettlementBalanceCache(
+	ctx context.Context,
+	job *MediaBillingJob,
+	cmd *UsageBillingCommand,
+	result *UsageBillingApplyResult,
+) {
+	if s == nil || s.billingCacheService == nil || job == nil || cmd == nil || result == nil {
+		return
+	}
+	if job.Kind == MediaBillingKindGrokVideo {
+		if result.Applied {
+			if cmd.SubscriptionID != nil {
+				return
+			}
+			delta := QuantizeUsageBillingAmount(cmd.BalanceCost - job.ReservedAmount)
+			if delta > 0 {
+				s.billingCacheService.deductBalanceCacheRelative(ctx, cmd.UserID, delta, "service.media_billing")
+			} else if delta < 0 {
+				// Partial hold refund increased users.balance: invalidate so the
+				// credit is immediately visible, matching positive outbox deltas.
+				_ = s.billingCacheService.InvalidateUserBalance(ctx, cmd.UserID)
+			}
+			return
+		}
+		if result.NewBalance != nil {
+			// Unclaimed video settlement released the hold back to users.balance.
+			_ = s.billingCacheService.InvalidateUserBalance(ctx, cmd.UserID)
+		}
+		return
+	}
+	if result.Applied && cmd.BalanceCost > 0 {
+		s.billingCacheService.deductBalanceCacheRelative(ctx, cmd.UserID, cmd.BalanceCost, "service.media_billing")
+	}
 }
 
 func (s *OpenAIGatewayService) mediaBillingPostUsageParams(ctx context.Context, job *MediaBillingJob) *postUsageBillingParams {
@@ -222,7 +352,7 @@ func (s *OpenAIGatewayService) mediaBillingPostUsageParams(ctx context.Context, 
 			params.User = user
 		}
 	}
-	if params.Cost.TotalCost > 0 && params.Account.IsAPIKeyOrBedrock() && s.accountRepo != nil {
+	if params.Cost.TotalCost > 0 && params.Account.SupportsAccountQuota() && s.accountRepo != nil {
 		account, err := s.accountRepo.GetByID(lookupCtx, cmd.AccountID)
 		if err != nil {
 			logger.L().Warn("media_billing.notification_account_unavailable", zap.String("job_id", job.ID), zap.Error(err))
@@ -261,6 +391,30 @@ func scaleVideoMediaIntent(unit MediaBillingIntent, factor float64, seconds int)
 	return i
 }
 
+// AsyncVideoTokenBilled reports whether an asynchronous video model is charged
+// by the upstream-reported completion tokens.
+//
+// Only Ark Seedance returns a token usage payload, but the operator tariff
+// decides the billed unit (#436): a group/channel card with per_request (a fixed
+// price per task) or video (a price per output second) mode must take precedence
+// over the provider default. Without any operator card the legacy Seedance token
+// billing is kept, so an unconfigured deployment still fails closed on missing
+// token pricing instead of silently billing zero.
+func (s *OpenAIGatewayService) AsyncVideoTokenBilled(ctx context.Context, provider, billingModel string, apiKey *APIKey) bool {
+	if provider != VideoProviderSeedance {
+		return false
+	}
+	model := strings.TrimSpace(billingModel)
+	if model == "" || apiKey == nil || apiKey.Group == nil {
+		return true
+	}
+	resolved := s.resolveOpenAIChannelPricing(ctx, model, apiKey)
+	if resolved == nil {
+		return true
+	}
+	return resolved.Mode == "" || resolved.Mode == BillingModeToken
+}
+
 func (s *OpenAIGatewayService) CreateGrokVideoBillingJob(ctx context.Context, input *OpenAIRecordUsageInput, pending GrokVideoPendingBilling) (*MediaBillingJob, error) {
 	if !s.HasDurableMediaBilling() {
 		return nil, nil
@@ -274,7 +428,11 @@ func (s *OpenAIGatewayService) CreateGrokVideoBillingJob(ctx context.Context, in
 	result.ResponseID = result.RequestID
 	result.VideoCount, result.VideoDurationSeconds = 1, 1
 	result.VideoResolution = NormalizeVideoBillingResolutionOrDefault(pending.VideoResolution)
-	tokenBilled := pending.Provider == VideoProviderSeedance
+	// Ark reports completion tokens on completion, but the tariff decides the
+	// billed unit. Forcing token billing would reject per_request / video cards
+	// at submission time and made Seedance impossible to price per task/second.
+	tokenBilled := s.AsyncVideoTokenBilled(ctx, pending.Provider,
+		firstNonEmptyString(pending.BillingModel, pending.Model, result.BillingModel, result.Model), input.APIKey)
 	if tokenBilled {
 		result.VideoTokenBilling = true
 		result.Usage = OpenAIUsage{OutputTokens: 1}
@@ -290,6 +448,12 @@ func (s *OpenAIGatewayService) CreateGrokVideoBillingJob(ctx context.Context, in
 	if unit.Usage.BillingMode == nil || (!tokenBilled && *unit.Usage.BillingMode == string(BillingModeToken)) || (tokenBilled && *unit.Usage.BillingMode != string(BillingModeToken)) {
 		return nil, errors.New("asynchronous video requires duration or request pricing")
 	}
+	// A non-token Seedance card must actually carry a price. A card whose mode is
+	// set but whose amount is missing would otherwise freeze a zero-cost tariff
+	// and make every generated video free.
+	if !tokenBilled && pending.Provider == VideoProviderSeedance && unit.Usage.TotalCost <= 0 {
+		return nil, errors.New("asynchronous video price must be greater than zero")
+	}
 	perSecond := false
 	if !tokenBilled && pending.Provider != VideoProviderMiniMaxH3 {
 		result.VideoDurationSeconds = 2
@@ -299,17 +463,23 @@ func (s *OpenAIGatewayService) CreateGrokVideoBillingJob(ctx context.Context, in
 		}
 		perSecond = two.Usage.TotalCost != unit.Usage.TotalCost || two.Usage.ActualCost != unit.Usage.ActualCost
 	}
-	seconds := NormalizeVideoBillingDurationSecondsOrDefault(pending.VideoDurationSeconds)
+	seconds := NormalizeVideoBillingDurationSecondsForProvider(pending.Provider, pending.VideoDurationSeconds)
 	factor := 1.0
 	if perSecond {
 		factor = float64(seconds)
 	}
-	// Ark's final completion usage is unknown at submission. Freeze its token
-	// unit price, but do not pretend the estimate is actual usage.
+	// Ark's final completion tokens are unknown at submission, but freezing zero
+	// lets a $0.01 balance submit unlimited expensive jobs. Reserve a conservative
+	// token estimate based on resolution and duration; final settlement captures
+	// actual upstream completion tokens and refunds any excess hold.
 	if tokenBilled {
-		factor = 0
+		factor = seedanceTokenBillingReserveTokens(pending.VideoResolution, pending.VideoDurationSeconds)
 	}
 	estimated := scaleVideoMediaIntent(*unit, factor, seconds)
+	reservedAmount := estimated.Command.BalanceCost + estimated.Command.SubscriptionCost
+	if tokenBilled && (unit.RawAmounts[0]+unit.RawAmounts[1]) > 0 && reservedAmount <= 0 {
+		reservedAmount = QuantizeUsageBillingAmount(minSeedanceTokenReserveUSD)
+	}
 	snapshot, err := json.Marshal(grokVideoBillingSnapshot{Pending: pending, Unit: *unit, PerSecond: perSecond, TokenBilled: tokenBilled})
 	if err != nil {
 		return nil, err
@@ -317,11 +487,49 @@ func (s *OpenAIGatewayService) CreateGrokVideoBillingJob(ctx context.Context, in
 	job := &MediaBillingJob{ID: "video_" + uuid.NewString(), Kind: MediaBillingKindGrokVideo,
 		UserID: input.User.ID, APIKeyID: input.APIKey.ID, AccountID: input.Account.ID, GroupID: pending.GroupID,
 		SubscriptionID: unit.Command.SubscriptionID, Status: MediaBillingCreating,
-		ReservedAmount: estimated.Command.BalanceCost + estimated.Command.SubscriptionCost, Snapshot: snapshot,
+		ReservedAmount: reservedAmount, Snapshot: snapshot,
 		CreatedAt: time.Now(), AvailableAt: time.Now().Add(time.Minute)}
+	var preauthGuard *BalancePreauthorizationGuard
+	if unit.Command.SubscriptionID == nil && reservedAmount > 0 &&
+		s.balancePreauthorization != nil && s.balancePreauthorization.RequiresPreauthorization(BillingTypeBalance) {
+		preauthGuard, err = s.balancePreauthorization.PreauthorizeDirectPGHold(
+			ctx,
+			"media-video:"+job.ID,
+			job.APIKeyID,
+			job.UserID,
+			reservedAmount,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if preauthGuard != nil {
+			job.PreauthRequestID = preauthGuard.RequestID()
+		}
+	}
 	job, err = s.mediaBillingJobs.CreateMediaBillingJob(ctx, job)
+	if preauthGuard != nil {
+		if err != nil || job == nil || strings.TrimSpace(job.PreauthRequestID) == "" {
+			refundCtx, refundCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if refundErr := preauthGuard.Refund(refundCtx); refundErr != nil && !errors.Is(refundErr, ErrBalancePreauthorizationAlreadyFinalized) {
+				logger.L().Warn("media_billing.direct_pg_hold_refund_failed", zap.Error(refundErr))
+			}
+			refundCancel()
+		} else {
+			finalizeCtx, finalizeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if finErr := preauthGuard.FinalizeDirectPGHold(finalizeCtx); finErr != nil {
+				logger.L().Warn("media_billing.direct_pg_hold_finalize_failed", zap.String("job_id", job.ID), zap.Error(finErr))
+			}
+			finalizeCancel()
+		}
+	}
 	if err == nil && s.billingCacheService != nil {
-		_ = s.billingCacheService.InvalidateUserBalance(ctx, input.User.ID)
+		if s.billingDeps().mergeSettlementEnabled() {
+			if job != nil && job.SubscriptionID == nil && job.ReservedAmount > 0 {
+				s.billingCacheService.deductBalanceCacheRelative(ctx, input.User.ID, job.ReservedAmount, "service.media_billing")
+			}
+		} else {
+			_ = s.billingCacheService.InvalidateUserBalance(ctx, input.User.ID)
+		}
 	}
 	return job, err
 }
@@ -349,9 +557,11 @@ func (s *OpenAIGatewayService) FailGrokVideoBillingJob(ctx context.Context, job 
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_, err := s.mediaBillingJobs.FailMediaBillingJob(ctx, job.ID)
+	result, err := s.mediaBillingJobs.FailMediaBillingJob(ctx, job.ID)
 	if err == nil && s.billingCacheService != nil {
-		_ = s.billingCacheService.InvalidateUserBalance(ctx, job.UserID)
+		if !s.billingDeps().mergeSettlementEnabled() || (result != nil && result.Applied && job.SubscriptionID == nil && job.ReservedAmount > 0) {
+			_ = s.billingCacheService.InvalidateUserBalance(ctx, job.UserID)
+		}
 	}
 	return err
 }
@@ -413,7 +623,7 @@ func (s *OpenAIGatewayService) SettleGrokVideoBillingJob(ctx context.Context, jo
 		if seconds <= 0 {
 			seconds = snapshot.Pending.VideoDurationSeconds
 		}
-		seconds = NormalizeVideoBillingDurationSecondsOrDefault(seconds)
+		seconds = NormalizeVideoBillingDurationSecondsForProvider(snapshot.Pending.Provider, seconds)
 		factor := 1.0
 		if snapshot.PerSecond {
 			factor = float64(seconds)
@@ -447,6 +657,8 @@ func (s *OpenAIGatewayService) SettleGrokVideoBillingJob(ctx context.Context, jo
 		if err != nil {
 			return err
 		}
+		job.Status = MediaBillingReady
+		job.Attempts = 0
 	}
 	return s.settleMediaBillingJob(ctx, job, nil)
 }
@@ -527,6 +739,27 @@ func (s *OpenAIGatewayService) recoverMediaBillingJobs(ctx context.Context) {
 			stop()
 			if err != nil {
 				logger.L().Warn("media_billing.retry", zap.String("job_id", job.ID), zap.Error(err))
+				if shouldAbandonMediaBillingSettlement(job, err) {
+					abandonCtx, abandonCancel := context.WithTimeout(ctx, 3*time.Second)
+					abandoned, abandonErr := s.mediaBillingJobs.AbandonMediaBillingJob(abandonCtx, job.ID)
+					abandonCancel()
+					if abandonErr == nil {
+						if abandoned {
+							logger.L().Error("media_billing.settlement_abandoned_reconciliation_required",
+								zap.String("job_id", job.ID),
+								zap.String("kind", job.Kind),
+								zap.Int64("user_id", job.UserID),
+								zap.Int64("api_key_id", job.APIKeyID),
+								zap.Int("attempts", job.Attempts+1),
+								zap.Float64("reserved_amount", job.ReservedAmount),
+								zap.Error(err),
+							)
+							continue
+						}
+					} else {
+						logger.L().Warn("media_billing.abandon_failed", zap.String("job_id", job.ID), zap.Error(abandonErr))
+					}
+				}
 			}
 			retryCtx, retryCancel := context.WithTimeout(ctx, 3*time.Second)
 			delay := mediaBillingRecoveryDelay(job, err)
@@ -544,7 +777,71 @@ const (
 	grokVideoMissingTaskGrace    = 5 * time.Minute
 	// A job stuck in "creating" never reached the provider; refund after this.
 	mediaBillingCreatingGrace = 10 * time.Minute
+
+	minSeedanceTokenReserveUSD                 = 0.01
+	seedanceTokenReserveDefaultDurationSeconds = 10
+	seedanceTokensPerSecond480P                = 11_000
+	seedanceTokensPerSecond720P                = 24_000
+	seedanceTokensPerSecond1080P               = 50_000
+
+	mediaBillingBalanceWithholdingMaxAttempts = 6
+	mediaBillingTerminalSettlementMaxAttempts = 3
 )
+
+var mediaBillingSettlementBackoff = []time.Duration{
+	1 * time.Minute,
+	2 * time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+	30 * time.Minute,
+	60 * time.Minute,
+}
+
+func seedanceTokenBillingReserveTokens(resolution string, durationSeconds int) float64 {
+	seconds := durationSeconds
+	if seconds <= 0 {
+		seconds = seedanceTokenReserveDefaultDurationSeconds
+	} else {
+		seconds = NormalizeVideoBillingDurationSecondsForProvider(VideoProviderSeedance, seconds)
+	}
+	var tokensPerSecond float64
+	if strings.TrimSpace(resolution) == "" {
+		// Unspecified resolution must not fold down to 480p; reserve conservatively at 720p.
+		tokensPerSecond = seedanceTokensPerSecond720P
+	} else if normalized, ok := LookupVideoBillingResolution(resolution); ok {
+		switch normalized {
+		case VideoBillingResolution480P:
+			tokensPerSecond = seedanceTokensPerSecond480P
+		case VideoBillingResolution1080P:
+			tokensPerSecond = seedanceTokensPerSecond1080P
+		default:
+			tokensPerSecond = seedanceTokensPerSecond720P
+		}
+	} else {
+		// Unknown/higher resolution conservatively defaults to at least 720p.
+		tokensPerSecond = seedanceTokensPerSecond720P
+	}
+	return tokensPerSecond * float64(seconds)
+}
+
+func shouldAbandonMediaBillingSettlement(job *MediaBillingJob, err error) bool {
+	if job == nil || err == nil || job.Status != MediaBillingReady || job.Intent == nil {
+		return false
+	}
+	failedAttempts := job.Attempts + 1
+	switch {
+	case errors.Is(err, ErrBalanceWithholdingFailed):
+		return failedAttempts >= mediaBillingBalanceWithholdingMaxAttempts
+	case errors.Is(err, ErrUsageBillingRequestConflict),
+		errors.Is(err, ErrSubscriptionInvalid),
+		errors.Is(err, ErrMediaBillingJobNotFound):
+		return failedAttempts >= mediaBillingTerminalSettlementMaxAttempts
+	default:
+		// Generic transient DB/network errors stay on bounded 60m exponential backoff
+		// rather than abandoning paid revenue.
+		return false
+	}
+}
 
 func grokVideoAutomaticPollExpired(job *MediaBillingJob, now time.Time) bool {
 	return job != nil && job.Kind == MediaBillingKindGrokVideo &&
@@ -556,21 +853,28 @@ func mediaBillingRecoveryDelay(job *MediaBillingJob, err error) time.Duration {
 	if err == nil {
 		return 15 * time.Second
 	}
-	if job == nil || job.Kind != MediaBillingKindGrokVideo || job.Status != MediaBillingSubmitted || job.Intent != nil {
-		return time.Minute
+	if job != nil && job.Kind == MediaBillingKindGrokVideo && job.Status == MediaBillingSubmitted && job.Intent == nil {
+		// Attempts counts all polls, including successful pending observations.
+		// Use it only to pace retries, never as evidence that a task failed.
+		attempts := job.Attempts
+		delay := time.Minute
+		for attempts > 0 && delay < 15*time.Minute {
+			delay *= 2
+			attempts--
+		}
+		if delay > 15*time.Minute {
+			delay = 15 * time.Minute
+		}
+		return delay
 	}
-	// Attempts counts all polls, including successful pending observations.
-	// Use it only to pace retries, never as evidence that a task failed.
-	attempts := job.Attempts
-	delay := time.Minute
-	for attempts > 0 && delay < 15*time.Minute {
-		delay *= 2
-		attempts--
+	attempts := 0
+	if job != nil && job.Attempts > 0 {
+		attempts = job.Attempts
 	}
-	if delay > 15*time.Minute {
-		delay = 15 * time.Minute
+	if attempts >= len(mediaBillingSettlementBackoff) {
+		attempts = len(mediaBillingSettlementBackoff) - 1
 	}
-	return delay
+	return mediaBillingSettlementBackoff[attempts]
 }
 
 func (s *OpenAIGatewayService) reconcileGrokVideoBillingJob(ctx context.Context, job *MediaBillingJob, reason string) error {

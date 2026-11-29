@@ -36,19 +36,20 @@
         <template #actions="{ row }">
           <div class="flex items-center gap-0.5">
             <AdminRowAction :label="t('common.view')" icon="eye" @click="showOrderDetail(row)" />
-            <UButton v-if="row.status === 'PENDING'" color="warning" variant="ghost" size="xs" icon="i-lucide-x" :label="t('payment.orders.cancel')" @click="handleCancelOrder(row)" />
-            <UButton v-if="row.status === 'FAILED'" color="info" variant="ghost" size="xs" icon="i-lucide-rotate-cw" :label="t('payment.admin.retry')" @click="handleRetryOrder(row)" />
+            <UButton v-if="row.status === 'PENDING'" color="warning" variant="ghost" size="xs" icon="i-lucide-x" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.orders.cancel')" @click="handleCancelOrder(row)" />
+            <UButton v-if="row.status === 'FAILED'" color="info" variant="ghost" size="xs" icon="i-lucide-rotate-cw" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.admin.retry')" @click="handleRetryOrder(row)" />
             <template v-if="row.status === 'REFUND_REQUESTED'">
               <UBadge v-if="row.refund_amount" color="neutral" variant="subtle" class="tabular-nums" :label="`${creditedAmountSymbol}${row.refund_amount.toFixed(2)}`" />
-              <UButton color="primary" variant="ghost" size="xs" icon="i-lucide-check" :label="t('payment.admin.approveRefund')" @click="openRefundDialog(row)" />
+              <UButton color="primary" variant="ghost" size="xs" icon="i-lucide-check" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.admin.approveRefund')" @click="openRefundDialog(row)" />
             </template>
-            <UButton v-else-if="row.status === 'REFUND_FAILED'" color="primary" variant="ghost" size="xs" icon="i-lucide-rotate-cw" :label="t('payment.admin.retryRefund')" @click="openRefundDialog(row)" />
+            <UButton v-else-if="row.status === 'REFUND_FAILED'" color="primary" variant="ghost" size="xs" icon="i-lucide-rotate-cw" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('payment.admin.retryRefund')" @click="openRefundDialog(row)" />
             <UButton
               v-else-if="row.status === 'REFUND_PENDING'"
               color="warning"
               variant="ghost"
               size="xs"
               icon="i-lucide-refresh-cw"
+              class="max-sm:min-h-11 pointer-coarse:min-h-11"
               :disabled="refundQueryingIds.has(row.id)"
               :ui="{ leadingIcon: refundQueryingIds.has(row.id) ? 'animate-spin' : '' }"
               :label="t('payment.admin.queryRefundStatus')"
@@ -60,6 +61,7 @@
               variant="ghost"
               size="xs"
               icon="i-lucide-circle-dollar-sign"
+              class="max-sm:min-h-11 pointer-coarse:min-h-11"
               :label="t('payment.admin.refund')"
               @click="openRefundDialog(row)"
             />
@@ -73,16 +75,16 @@
     <BaseDialog :show="showDetailDialog" :title="t('payment.admin.orderDetail')" width="wide" @close="showDetailDialog = false">
       <div v-if="selectedOrder" class="space-y-4">
         <dl class="grid grid-cols-2 gap-x-6 gap-y-3 text-sm">
-          <div><dt class="text-xs text-muted">{{ t('payment.orders.orderId') }}</dt><dd class="font-mono font-medium text-highlighted">#{{ selectedOrder.id }}</dd></div>
+          <div><dt class="text-xs text-muted">{{ t('payment.orders.orderId') }}</dt><dd class="font-mono font-medium tabular-nums text-highlighted">#{{ selectedOrder.id }}</dd></div>
           <div><dt class="text-xs text-muted">{{ t('payment.orders.orderNo') }}</dt><dd class="font-medium text-highlighted">{{ selectedOrder.out_trade_no }}</dd></div>
           <div><dt class="text-xs text-muted">{{ t('payment.orders.status') }}</dt><dd><OrderStatusBadge :status="selectedOrder.status" /></dd></div>
           <div><dt class="text-xs text-muted">{{ t('payment.orders.amount') }}</dt><dd class="font-medium tabular-nums text-highlighted">{{ creditedAmountSymbol }}{{ selectedOrder.amount.toFixed(2) }}</dd></div>
           <div><dt class="text-xs text-muted">{{ t('payment.orders.payAmount') }}</dt><dd class="font-medium tabular-nums text-highlighted">{{ paymentAmountSymbol(selectedOrder) }}{{ selectedOrder.pay_amount.toFixed(2) }}</dd></div>
           <div><dt class="text-xs text-muted">{{ t('payment.orders.paymentMethod') }}</dt><dd class="text-default">{{ t('payment.methods.' + selectedOrder.payment_type, selectedOrder.payment_type) }}</dd></div>
-          <div><dt class="text-xs text-muted">{{ t('payment.admin.feeRate') }}</dt><dd class="text-default">{{ selectedOrder.fee_rate }}%</dd></div>
-          <div><dt class="text-xs text-muted">{{ t('payment.orders.createdAt') }}</dt><dd class="text-default">{{ formatDateTime(selectedOrder.created_at) }}</dd></div>
-          <div><dt class="text-xs text-muted">{{ t('payment.admin.expiresAt') }}</dt><dd class="text-default">{{ formatDateTime(selectedOrder.expires_at) }}</dd></div>
-          <div v-if="selectedOrder.paid_at"><dt class="text-xs text-muted">{{ t('payment.admin.paidAt') }}</dt><dd class="text-default">{{ formatDateTime(selectedOrder.paid_at) }}</dd></div>
+          <div><dt class="text-xs text-muted">{{ t('payment.admin.feeRate') }}</dt><dd class="tabular-nums text-default">{{ selectedOrder.fee_rate }}%</dd></div>
+          <div><dt class="text-xs text-muted">{{ t('payment.orders.createdAt') }}</dt><dd class="tabular-nums text-default">{{ formatDateTime(selectedOrder.created_at) }}</dd></div>
+          <div><dt class="text-xs text-muted">{{ t('payment.admin.expiresAt') }}</dt><dd class="tabular-nums text-default">{{ formatDateTime(selectedOrder.expires_at) }}</dd></div>
+          <div v-if="selectedOrder.paid_at"><dt class="text-xs text-muted">{{ t('payment.admin.paidAt') }}</dt><dd class="tabular-nums text-default">{{ formatDateTime(selectedOrder.paid_at) }}</dd></div>
           <div v-if="selectedOrder.refund_amount"><dt class="text-xs text-muted">{{ t('payment.admin.refundAmount') }}</dt><dd class="font-medium tabular-nums text-error">{{ creditedAmountSymbol }}{{ selectedOrder.refund_amount.toFixed(2) }}</dd></div>
           <div v-if="selectedOrder.refund_reason" class="col-span-2"><dt class="text-xs text-muted">{{ t('payment.admin.refundReason') }}</dt><dd class="text-default">{{ selectedOrder.refund_reason }}</dd></div>
         </dl>
@@ -90,8 +92,8 @@
         <template v-if="selectedOrder.refund_requested_at">
           <USeparator :label="t('payment.admin.refundRequestInfo')" />
           <dl class="grid grid-cols-2 gap-x-6 gap-y-3 text-sm">
-            <div><dt class="text-xs text-muted">{{ t('payment.admin.refundRequestedAt') }}</dt><dd class="text-default">{{ formatDateTime(selectedOrder.refund_requested_at) }}</dd></div>
-            <div><dt class="text-xs text-muted">{{ t('payment.admin.refundRequestedBy') }}</dt><dd class="text-default">#{{ selectedOrder.refund_requested_by }}</dd></div>
+            <div><dt class="text-xs text-muted">{{ t('payment.admin.refundRequestedAt') }}</dt><dd class="tabular-nums text-default">{{ formatDateTime(selectedOrder.refund_requested_at) }}</dd></div>
+            <div><dt class="text-xs text-muted">{{ t('payment.admin.refundRequestedBy') }}</dt><dd class="tabular-nums text-default">#{{ selectedOrder.refund_requested_by }}</dd></div>
             <div class="col-span-2"><dt class="text-xs text-muted">{{ t('payment.admin.refundRequestReason') }}</dt><dd class="text-default">{{ selectedOrder.refund_request_reason }}</dd></div>
           </dl>
         </template>
@@ -102,9 +104,9 @@
             <li v-for="log in orderAuditLogs" :key="log.id" class="py-2">
               <div class="flex items-center justify-between gap-2">
                 <span class="text-xs font-medium text-default">{{ log.action }}</span>
-                <span class="text-xs text-dimmed">{{ formatDateTime(log.created_at) }}</span>
+                <span class="text-xs tabular-nums text-dimmed">{{ formatDateTime(log.created_at) }}</span>
               </div>
-              <p v-if="log.detail" class="mt-1 break-all text-xs text-muted">{{ log.detail }}</p>
+              <p v-if="log.detail" class="mt-1 wrap-anywhere text-xs text-muted">{{ log.detail }}</p>
               <p v-if="log.operator" class="mt-1 text-xs text-dimmed">{{ t('payment.admin.operator') }}: {{ log.operator }}</p>
             </li>
           </ul>
@@ -114,6 +116,7 @@
 
     <AdminRefundDialog :show="showRefundDialog" :order="selectedOrder" :submitting="refundSubmitting" :require-force="refundRequireForce" :warning="refundWarning" @confirm="handleRefund" @cancel="closeRefundDialog" />
   </AppLayout>
+  <TotpStepUpDialog :controller="stepUp" />
 </template>
 
 <script setup lang="ts">
@@ -135,6 +138,8 @@ import AdminRefundDialog from '@/components/admin/payment/AdminRefundDialog.vue'
 import OrderStatusBadge from '@/components/payment/OrderStatusBadge.vue'
 import OrderTable from '@/components/payment/OrderTable.vue'
 import { currencySymbol } from '@/components/payment/currency'
+import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
+import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 
 interface AuditLog {
   id: number
@@ -146,6 +151,8 @@ interface AuditLog {
 
 const { t } = useI18n()
 const appStore = useAppStore()
+// 退款/退款确认会改变资金状态：后端要求 step-up 二次验证，这里负责弹码并重试一次。
+const stepUp = useStepUp()
 
 const ordersLoading = ref(false)
 const orders = ref<PaymentOrder[]>([])
@@ -262,7 +269,8 @@ async function handleRefund(data: { amount: number; reason: string; deduct_balan
   if (!selectedOrder.value) return
   refundSubmitting.value = true
   try {
-    const res = await adminPaymentAPI.refundOrder(selectedOrder.value.id, { amount: data.amount, reason: data.reason, deduct_balance: data.deduct_balance, force: data.force })
+    const orderID = selectedOrder.value.id
+    const res = await stepUp.run(() => adminPaymentAPI.refundOrder(orderID, { amount: data.amount, reason: data.reason, deduct_balance: data.deduct_balance, force: data.force }))
     if (res.data.success) {
       appStore.showSuccess(t('payment.admin.refundSuccess'))
       closeRefundDialog()
@@ -284,14 +292,24 @@ async function handleRefund(data: { amount: number; reason: string; deduct_balan
       return
     }
     appStore.showError(res.data.warning || t('common.error'))
-  } catch (err: unknown) { appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error'))) }
-  finally { refundSubmitting.value = false }
+  } catch (err: unknown) {
+    if (isStepUpCancelled(err)) return
+    if (isStepUpBlocked(err)) {
+      appStore.showError(
+        stepUpBlockReason(err) === 'STEP_UP_ADMIN_API_KEY_FORBIDDEN'
+          ? t('stepUp.adminApiKeyForbidden')
+          : t('stepUp.notEnabled')
+      )
+      return
+    }
+    appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+  } finally { refundSubmitting.value = false }
 }
 
 async function handleQueryRefund(order: PaymentOrder) {
   refundQueryingIds.value = new Set(refundQueryingIds.value).add(order.id)
   try {
-    const res = await adminPaymentAPI.queryRefund(order.id)
+    const res = await stepUp.run(() => adminPaymentAPI.queryRefund(order.id))
     if (res.data.success) {
       appStore.showSuccess(t('payment.admin.refundSuccess'))
     } else if (isRefundPendingWarning(res.data.warning)) {
@@ -301,7 +319,17 @@ async function handleQueryRefund(order: PaymentOrder) {
     }
     loadOrders()
   } catch (err: unknown) {
-    appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+    if (isStepUpCancelled(err) || isStepUpBlocked(err)) {
+      if (isStepUpBlocked(err)) {
+        appStore.showError(
+          stepUpBlockReason(err) === 'STEP_UP_ADMIN_API_KEY_FORBIDDEN'
+            ? t('stepUp.adminApiKeyForbidden')
+            : t('stepUp.notEnabled')
+        )
+      }
+    } else {
+      appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+    }
   } finally {
     const next = new Set(refundQueryingIds.value)
     next.delete(order.id)

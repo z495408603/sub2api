@@ -73,6 +73,79 @@ describe('buildModelOffers', () => {
     ])
     expect(offers[0].requestPrice).toBeCloseTo(0.002)
   })
+
+  it('uses the independent video rate and lowest tier for tiered video billing', () => {
+    const offers = buildModelOffers([
+      group({
+        rate_multiplier: 2,
+        video_rate_independent: true,
+        video_rate_multiplier: 0.5,
+        models: [{
+          name: 'grok-imagine-video-1.5',
+          platform: 'grok',
+          pricing: {
+            ...tokenPricing(0, 0),
+            billing_mode: 'video',
+            per_request_price: null,
+            intervals: [
+              { min_tokens: 0, max_tokens: null, tier_label: '720p', input_price: null, output_price: null, cache_write_price: null, cache_read_price: null, per_request_price: 0.14 },
+              { min_tokens: 0, max_tokens: null, tier_label: '480p', input_price: null, output_price: null, cache_write_price: null, cache_read_price: null, per_request_price: 0.08 },
+            ],
+          },
+          official_pricing: null,
+        }],
+      }),
+    ])
+    expect(offers[0].billingMode).toBe('video')
+    expect(offers[0].requestPrice).toBeCloseTo(0.04)
+    expect(offers[0].multiTier).toBe(true)
+  })
+
+  it('applies group rate or independent tool rate to DeepSeek tool models', () => {
+    const offers = buildModelOffers([
+      group({
+        id: 10,
+        name: 'ds-follow',
+        platform: 'deepseek',
+        rate_multiplier: 0.05,
+        tool_rate_independent: false,
+        tool_rate_multiplier: 1,
+        models: [{
+          name: 'deepseek-tools-ocr',
+          platform: 'deepseek',
+          pricing: {
+            ...tokenPricing(0, 0),
+            billing_mode: 'per_request',
+            per_request_price: 0.0015,
+          },
+          official_pricing: null,
+        }],
+      }),
+      group({
+        id: 20,
+        name: 'ds-independent',
+        platform: 'deepseek',
+        rate_multiplier: 0.3,
+        tool_rate_independent: true,
+        tool_rate_multiplier: 1,
+        models: [{
+          name: 'deepseek-tools-ocr',
+          platform: 'deepseek',
+          pricing: {
+            ...tokenPricing(0, 0),
+            billing_mode: 'per_request',
+            per_request_price: 0.00045,
+          },
+          official_pricing: null,
+        }],
+      }),
+    ])
+    expect(offers).toHaveLength(2)
+    expect(offers[0].groupRate).toBeCloseTo(0.05)
+    expect(offers[0].requestPrice).toBeCloseTo(0.000075)
+    expect(offers[1].groupRate).toBeCloseTo(1)
+    expect(offers[1].requestPrice).toBeCloseTo(0.00045)
+  })
 })
 
 describe('compareModels', () => {

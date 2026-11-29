@@ -13,6 +13,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -183,6 +184,8 @@ type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[i
 // SettingService 系统设置服务
 type SettingService struct {
 	requestCaptureRuntime *captureRuntime
+	smallRequestRecorder  *requestcapture.SmallRecorder
+	scopedAdminKeyRepo    ScopedAdminKeyRepository
 	settingRepo           SettingRepository
 	defaultSubGroupReader DefaultSubscriptionGroupReader
 	proxyRepo             ProxyRepository // for resolving websearch provider proxy URLs
@@ -217,10 +220,22 @@ type SettingService struct {
 
 	// panelRateLimitCache 面板 API 限流配置进程内缓存（*cachedPanelRateLimitSettings）。
 	// 面板每个认证请求都会读取，禁止在热路径上直接访问 DB。
-	panelRateLimitCache  atomic.Value
-	panelRateLimitSF     singleflight.Group
+	panelRateLimitCache atomic.Value
+	panelRateLimitSF    singleflight.Group
+	// adminAuthProbeCache 管理端 401/403 探测告警配置（*cachedAdminAuthProbeSettings）。
+	// 鉴权失败路径每请求都会读取，同样禁止直连 DB。
+	adminAuthProbeCache  atomic.Value
+	adminAuthProbeSF     singleflight.Group
 	tablePaginationCache atomic.Pointer[cachedTablePaginationLimits]
 	tablePaginationMu    sync.Mutex
+
+	// registrationEmailBlacklistCache 精确邮箱黑名单进程内缓存（*registrationEmailBlacklistIndex，60s TTL）。
+	// 公开的注册与发码接口每次请求都会读取，禁止在热路径上直接访问 DB。
+	// registrationEmailBlacklistMu 串行化刷新时的「读 DB + 写缓存」与保存后的写缓存，
+	// 避免进行中的刷新用旧名单覆盖刚保存的名单。
+	registrationEmailBlacklistMu    sync.Mutex
+	registrationEmailBlacklistCache atomic.Value
+	registrationEmailBlacklistSF    singleflight.Group
 
 	// openAIQuotaAutoPauseSettingsCache holds the most recently observed quota auto-pause
 	// settings. GetOpenAIQuotaAutoPauseSettings reads this atomic.Value on the request hot
@@ -276,6 +291,19 @@ type SettingService struct {
 	gatewayIPNoticeCache      atomic.Pointer[cachedGatewayIPNotice]
 	gatewayIPNoticeMu         sync.Mutex
 	gatewayIPNoticeRefreshing atomic.Bool
+
+	// Cross-instance settings invalidation. settingsVersion is bumped on every
+	// settings change this process observes (local write or peer broadcast) and
+	// keys the embedded frontend server's rendered-HTML cache. The subscriber
+	// fields follow the API key auth invalidation pattern: one retrying
+	// goroutine, started once, stopped on shutdown.
+	settingsInvalidationBusMu  sync.RWMutex
+	settingsInvalidationBus    SettingCacheInvalidationBus
+	settingsVersion            atomic.Uint64
+	settingsInvalidationStart  sync.Once
+	settingsInvalidationStop   sync.Once
+	settingsInvalidationCancel context.CancelFunc
+	settingsInvalidationWG     sync.WaitGroup
 }
 
 // settingRefreshBackoff gates stale-while-revalidate attempts.  It is kept
@@ -613,9 +641,8 @@ func (s *SettingService) SetRawSetting(ctx context.Context, key, value string) e
 	if err := s.settingRepo.Set(ctx, key, value); err != nil {
 		return err
 	}
-	if s.onUpdate != nil {
-		s.onUpdate()
-	}
+	s.notifySettingsChanged()
+	s.broadcastSettingsChanged(ctx)
 	return nil
 }
 
