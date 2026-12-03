@@ -70,7 +70,7 @@
               {{ t('common.contactSupport') }}
             </a>
           </p>
-          <p>&copy; {{ currentYear }} {{ siteName }}. All rights reserved.</p>
+          <p>&copy; {{ currentYear }} {{ siteName }}. {{ t('home.footer.allRightsReserved') }}</p>
         </div>
       </div>
     </div>
@@ -85,13 +85,20 @@ import LegalFooterLinks from '@/components/legal/LegalFooterLinks.vue'
 import '@/styles/console-elevation.css'
 import '@/styles/auth-quiet.css'
 import { sanitizeHttpsUrl, sanitizeUrl } from '@/utils/url'
+import { resolveSiteDisplayName } from '@/utils/siteBrand'
 
 const { t } = useI18n()
 const appStore = useAppStore()
 
-const siteName = computed(() => appStore.siteName || 'Sub2API')
+const isSubsite = computed(() => (appStore.subsiteId ?? 0) > 0)
+const siteName = computed(() =>
+  resolveSiteDisplayName(appStore.cachedPublicSettings?.site_name || appStore.siteName, {
+    isSubsite: isSubsite.value,
+    subsiteDomain: appStore.subsiteDomain,
+  }),
+)
 const siteLogo = computed(() => sanitizeUrl(appStore.siteLogo || '', { allowRelative: true, allowDataUrl: true }))
-const siteSubtitle = computed(() => appStore.cachedPublicSettings?.site_subtitle || 'Subscription to API Conversion Platform')
+const siteSubtitle = computed(() => appStore.cachedPublicSettings?.site_subtitle || t('auth.defaultSubtitle'))
 const subsiteFooterText = computed(() => (appStore.subsiteFooterText || '').trim())
 const subsiteContactUrl = computed(() => sanitizeHttpsUrl(appStore.subsiteContactUrl))
 const settingsLoaded = computed(() => appStore.publicSettingsLoaded)

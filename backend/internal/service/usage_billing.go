@@ -34,6 +34,7 @@ type UsageBillingCommand struct {
 	RequestPayloadHash string
 
 	UserID              int64
+	TeamID              *int64 `json:"team_id,omitempty"`
 	AccountID           int64
 	SubscriptionID      *int64
 	AccountType         string
@@ -58,6 +59,27 @@ type UsageBillingCommand struct {
 	APIKeyQuotaCost      float64
 	APIKeyRateLimitCost  float64
 	AccountQuotaCost     float64
+
+	// TeamUsageBucketDate/TotalCost/ActualCost carry the daily rollup delta so
+	// UsageBillingRepository.Apply persists team_usage_daily in the same
+	// transaction as usage_billing_dedup (exact-once, crash-recoverable).
+	// Excluded from buildUsageBillingFingerprint for cross-version retry compatibility.
+	TeamUsageBucketDate string  `json:"team_usage_bucket_date,omitempty"`
+	TeamUsageTotalCost  float64 `json:"team_usage_total_cost,omitempty"`
+	TeamUsageActualCost float64 `json:"team_usage_actual_cost,omitempty"`
+
+	// Self-operated subsite funding isolation (R4): bonus_only debits subsite_bonus_wallets
+	// inside the same dedup tx and skips users.balance / billing_balance_settlements.
+	SubsiteID           *int64  `json:"subsite_id,omitempty"`
+	SubsiteSelfOperated bool    `json:"subsite_self_operated,omitempty"`
+	SubsiteFundingMode  string  `json:"subsite_funding_mode,omitempty"`
+	SubsiteBonusCost    float64 `json:"subsite_bonus_cost,omitempty"`
+
+	// SyncBalanceForSubsiteSpread forces synchronous users.balance deduction even when
+	// balance merge settlement is enabled so subsite spread settlement always receives
+	// an authoritative CollectedAmount and never credits uncapped overdraft commissions.
+	// Excluded from buildUsageBillingFingerprint for cross-version retry compatibility.
+	SyncBalanceForSubsiteSpread bool `json:"sync_balance_for_subsite_spread,omitempty"`
 }
 
 func (c *UsageBillingCommand) Normalize() {
@@ -98,6 +120,7 @@ const UsageBillingMonetaryScale = 8
 // 存储阶段不再发生任何舍入，delta 精确相等。
 func (c *UsageBillingCommand) quantizeMonetaryFields() {
 	c.BalanceCost = QuantizeUsageBillingAmount(c.BalanceCost)
+	c.SubsiteBonusCost = QuantizeUsageBillingAmount(c.SubsiteBonusCost)
 	c.SubscriptionCost = QuantizeUsageBillingAmount(c.SubscriptionCost)
 	c.APIKeyQuotaCost = QuantizeUsageBillingAmount(c.APIKeyQuotaCost)
 	c.APIKeyRateLimitCost = QuantizeUsageBillingAmount(c.APIKeyRateLimitCost)
@@ -157,6 +180,12 @@ func buildUsageBillingFingerprint(c *UsageBillingCommand) string {
 	if payloadHash := strings.TrimSpace(c.RequestPayloadHash); payloadHash != "" {
 		raw += "|" + payloadHash
 	}
+	if c.TeamID != nil && *c.TeamID > 0 {
+		raw += fmt.Sprintf("|team:%d", *c.TeamID)
+	}
+	if c.SubsiteSelfOperated && c.SubsiteFundingMode == SubsiteFundingModeBonusOnly {
+		raw += fmt.Sprintf("|subsite_bonus:%d:%0.10f", valueOrZero(c.SubsiteID), c.SubsiteBonusCost)
+	}
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
 }
@@ -196,15 +225,23 @@ type UsageBillingApplyResult struct {
 	// persisted and will be applied by the settlement worker; NewBalance is nil.
 	BalanceSettlementDeferred bool
 	APIKeyQuotaExhausted      bool
+	TeamBudgetExhausted       bool
+	TeamMemberQuotaExhausted  bool
+	TeamUsageDailyRecorded    bool
 	NewBalance                *float64           // post-deduction balance (nil = no balance deduction)
 	BalanceOverdrafted        bool               // true when the sufficient-balance guard missed and debt was still recorded
+	CollectedAmount           *float64           // portion of BalanceCost collected from non-negative balance (nil = unknown/not applicable)
+	FallbackChargedUserID     int64              // owner user ID charged when a dissolved team fell back to owner balance
 	QuotaState                *AccountQuotaState // post-increment quota state (nil = no quota increment)
+	SubsiteBonusDeducted      float64            // actual deducted bonus amount (clamped if AllowPartialClamp)
+	SubsiteBonusAfter         *float64           // post-deduction bonus wallet balance
 }
 
 type BalancePreauthorizationCommand struct {
 	RequestID                string
 	APIKeyID                 int64
 	UserID                   int64
+	TeamID                   *int64
 	AuthorizationFingerprint string
 	HoldAmount               float64
 	ExpiresAt                time.Time
@@ -214,6 +251,7 @@ type BalancePreauthorizationRecord struct {
 	RequestID                string
 	APIKeyID                 int64
 	UserID                   int64
+	TeamID                   *int64
 	RequestFingerprint       string
 	AuthorizationFingerprint string
 	HoldAmount               float64
@@ -230,6 +268,7 @@ type BatchImageBalanceHoldCommand struct {
 	RequestFingerprint string
 	RequestPayloadHash string
 	UserID             int64
+	TeamID             *int64
 	BatchID            string
 	HoldAmount         float64
 	ActualAmount       float64
@@ -265,6 +304,9 @@ func buildBatchImageBalanceHoldFingerprint(c *BatchImageBalanceHoldCommand) stri
 	)
 	if payloadHash := strings.TrimSpace(c.RequestPayloadHash); payloadHash != "" {
 		raw += "|" + payloadHash
+	}
+	if c.TeamID != nil && *c.TeamID > 0 {
+		raw += fmt.Sprintf("|team:%d", *c.TeamID)
 	}
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
@@ -311,6 +353,7 @@ type UsageBillingRepository interface {
 // multiple immutable request charges have been coalesced.
 type UsageBalanceSettlementResult struct {
 	UserID     int64
+	TeamID     *int64
 	EventCount int
 	Amount     float64
 	// NewBalance is the user's balance right after the settlement UPDATE (read via
@@ -324,6 +367,10 @@ type UsageBalanceSettlementResult struct {
 	NotifyThreshold     *float64
 	NotifyThresholdType string
 	TotalRecharged      float64
+	// BarkNotifyEnabled reports whether the user has Bark push notifications
+	// enabled with a non-empty encrypted device key, read from the same
+	// UPDATE ... RETURNING row so repeat low-balance pushes need no extra DB read.
+	BarkNotifyEnabled bool
 }
 
 // UsageBalanceSettlementRepository is the durable consumer side of balance

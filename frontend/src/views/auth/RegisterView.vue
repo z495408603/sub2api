@@ -440,7 +440,8 @@ import {
   loadAffiliateReferralCode,
   resolveAffiliateReferralCode
 } from '@/utils/oauthAffiliate'
-import { sanitizeInternalRedirectPath } from '@/utils/url'
+import { sanitizeInternalRedirectPath, sanitizeOAuthAuthorizeUrl } from '@/utils/url'
+import { resolveSiteDisplayName } from '@/utils/siteBrand'
 import type { LoginAgreementDocument, RegisterRequest } from '@/types'
 
 const { t, locale } = useI18n()
@@ -481,8 +482,12 @@ const emailVerifyEnabled = ref<boolean>(false)
 const promoCodeEnabled = ref<boolean>(
   appStore.cachedPublicSettings?.promo_code_enabled === true
 )
-const invitationCodeEnabled = ref<boolean>(false)
-const affiliateEnabled = ref<boolean>(false)
+const invitationCodeEnabled = ref<boolean>(
+  appStore.cachedPublicSettings?.invitation_code_enabled === true
+)
+const affiliateEnabled = ref<boolean>(
+  appStore.cachedPublicSettings?.affiliate_enabled === true
+)
 const turnstileEnabled = ref<boolean>(false)
 const subsiteBroker = ref<SubsiteOAuthBrokerContext | undefined>(undefined)
 const turnstileSiteKey = ref<string>('')
@@ -493,7 +498,12 @@ const aliyunCaptchaEnabled = ref<boolean>(false)
 const aliyunCaptchaSceneId = ref<string>('')
 const aliyunCaptchaPrefix = ref<string>('')
 const aliyunCaptchaRegion = ref<string>('cn')
-const siteName = ref<string>('Sub2API')
+const siteName = ref<string>(
+  resolveSiteDisplayName(appStore.cachedPublicSettings?.site_name || appStore.siteName, {
+    isSubsite: (appStore.subsiteId ?? 0) > 0,
+    subsiteDomain: appStore.subsiteDomain,
+  }),
+)
 const linuxdoOAuthEnabled = ref<boolean>(false)
 const wechatOAuthEnabled = ref<boolean>(false)
 const oidcOAuthEnabled = ref<boolean>(false)
@@ -803,7 +813,10 @@ onMounted(async () => {
     aliyunCaptchaSceneId.value = settings.aliyun_captcha_scene_id || ''
     aliyunCaptchaPrefix.value = settings.aliyun_captcha_prefix || ''
     aliyunCaptchaRegion.value = settings.aliyun_captcha_region || 'cn'
-    siteName.value = settings.site_name || 'Sub2API'
+    siteName.value = resolveSiteDisplayName(settings.site_name, {
+      isSubsite: (settings.subsite_id ?? appStore.subsiteId ?? 0) > 0,
+      subsiteDomain: settings.subsite_domain || appStore.subsiteDomain,
+    })
     linuxdoOAuthEnabled.value = settings.linuxdo_oauth_enabled
     wechatOAuthEnabled.value = isWeChatWebOAuthEnabled(settings)
     oidcOAuthEnabled.value = settings.oidc_oauth_enabled
@@ -815,11 +828,16 @@ onMounted(async () => {
     )
     emailDomainQuotaEnabled.value = settings.registration_email_domain_quota_enabled === true
     emailAliasBlockEnabled.value = settings.registration_email_alias_block_enabled === true
-    if (settings.subsite_id && settings.subsite_id > 0 && settings.oauth_broker_origin) {
+    if (
+      settings.subsite_id &&
+      settings.subsite_id > 0 &&
+      (settings.oauth_broker_origin || settings.oauth_custom_providers?.length)
+    ) {
       subsiteBroker.value = {
         subsite_id: settings.subsite_id,
         subsite_domain: settings.subsite_domain,
-        oauth_broker_origin: settings.oauth_broker_origin
+        oauth_broker_origin: settings.oauth_broker_origin,
+        oauth_custom_providers: settings.oauth_custom_providers
       }
     }
     applyLoginAgreementSettings(settings)
@@ -1111,15 +1129,24 @@ async function acquireActionProof(): Promise<boolean> {
 
 function activeSubsiteBroker(): SubsiteOAuthBrokerContext | undefined {
   const fromLocal = subsiteBroker.value
-  if (fromLocal?.subsite_id && fromLocal.subsite_id > 0 && fromLocal.oauth_broker_origin) {
+  if (
+    fromLocal?.subsite_id &&
+    fromLocal.subsite_id > 0 &&
+    (fromLocal.oauth_broker_origin || fromLocal.oauth_custom_providers?.length)
+  ) {
     return fromLocal
   }
   const fromStore = appStore.cachedPublicSettings
-  if (fromStore?.subsite_id && fromStore.subsite_id > 0 && fromStore.oauth_broker_origin) {
+  if (
+    fromStore?.subsite_id &&
+    fromStore.subsite_id > 0 &&
+    (fromStore.oauth_broker_origin || fromStore.oauth_custom_providers?.length)
+  ) {
     return {
       subsite_id: fromStore.subsite_id,
       subsite_domain: fromStore.subsite_domain,
-      oauth_broker_origin: fromStore.oauth_broker_origin
+      oauth_broker_origin: fromStore.oauth_broker_origin,
+      oauth_custom_providers: fromStore.oauth_custom_providers
     }
   }
   return undefined
@@ -1148,7 +1175,11 @@ async function handleOAuthStart(request: OAuthLoginStart): Promise<void> {
     const result = broker
       ? await startOAuthLogin(request, proofPayload, broker)
       : await startOAuthLogin(request, proofPayload)
-    window.location.href = result.authorize_url
+    const safeAuthorizeUrl = sanitizeOAuthAuthorizeUrl(result?.authorize_url)
+    if (!safeAuthorizeUrl) {
+      throw new Error(t('auth.invalidAuthorizeUrl'))
+    }
+    window.location.href = safeAuthorizeUrl
   } catch (error: unknown) {
     errorMessage.value = extractI18nErrorMessage(
       error,

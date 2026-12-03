@@ -11,6 +11,7 @@ import type {
   ApiKey,
 } from '../src/types'
 import type { MonitorMatrixGroupBy, MonitorMatrixRow } from '../src/api/channelMonitorV2'
+import { VENDOR_STATUS_CATALOG, type VendorStatusSnapshot } from '../src/api/vendorStatusCatalog'
 import type { DashboardStats as PaymentDashboardStats, PaymentOrder } from '../src/types/payment'
 import type { PluginInstallation } from '../src/api/admin/plugins'
 import type { TrafficDeliveryHealth, TrafficPeriod, TrafficReport } from '../src/api/traffic'
@@ -24,7 +25,9 @@ import type { DepositNetworkStatus } from '../src/api/crypto'
 import type {
   AdminAddressSummary,
   ChainStatusReport,
+  CreditRateMode,
   CryptoConfig,
+  CryptoCreditRatePreview,
   DepositSummary,
   HotWalletAddress,
   PoolStatus,
@@ -72,12 +75,18 @@ const qualityDemoEvents = [
 }))
 import { createSmallRetentionDemo } from './small-retention'
 import { createSubsiteMock } from './subsite-mock'
+import { createTeamsMock } from './teams-mock'
 import { createFixtures, makeKey, settings } from './fixtures'
 import { createUsageDraft, supportsCustomUsage, usagePayload, usageTemplate, validateUsageDraft } from '../src/utils/customUsage'
 import type { CustomUsageConfig, CustomUsageResult, CustomUsageTemplate } from '../src/api/admin/customUsage'
 
 export class PreviewError extends Error {
-  constructor(public status: number, message: string, public reason?: string) { super(message) }
+  constructor(
+    public status: number,
+    message: string,
+    public reason?: string,
+    public metadata?: Record<string, unknown>,
+  ) { super(message) }
 }
 
 function integer(value: string | null, fallback: number, max: number) {
@@ -151,6 +160,7 @@ export function createMockApi(now = new Date()) {
   const data = createFixtures(now)
   const smallRetention = createSmallRetentionDemo(now)
   const subsiteMock = createSubsiteMock(now, data.user, data.groups)
+  const teamsMock = createTeamsMock(now, data.user, data.groups, data.adminUsers)
   const customUsageConfigs = new Map<number, CustomUsageConfig>()
   const customUsageCache = new Map<number, CustomUsageResult>()
   const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
@@ -294,6 +304,7 @@ export function createMockApi(now = new Date()) {
   let demoPersonalApiKey: {
     exists: boolean
     key_prefix?: string
+    allow_api_key_write: boolean
     created_at?: string | null
     updated_at?: string | null
     last_used_at?: string | null
@@ -302,6 +313,7 @@ export function createMockApi(now = new Date()) {
     write_rate_limit_rpm: number
   } = {
     exists: false,
+    allow_api_key_write: false,
     rate_limit_rpm: 240,
     write_rate_limit_rpm: 60,
   }
@@ -369,7 +381,16 @@ export function createMockApi(now = new Date()) {
       }
     }
     if (start && end && start > end) throw new PreviewError(400, '开始日期不能晚于结束日期')
-    return data.usage.filter(row => {
+    const teamIdRaw = query.get('team_id')
+    let sourceUsage = data.usage
+    if (teamIdRaw !== null && teamIdRaw !== '') {
+      const teamId = Number(teamIdRaw)
+      if (!Number.isSafeInteger(teamId) || teamId <= 0) {
+        throw new PreviewError(400, 'Invalid team_id')
+      }
+      sourceUsage = teamsMock.getTeamUsageLogs(teamId)
+    }
+    return sourceUsage.filter(row => {
       for (const field of ['api_key_id', 'group_id', 'billing_type', 'billing_mode', 'request_type', 'stream', 'native_compaction_v2'] as const) {
         const filter = query.get(field)
         if (filter !== null && filter !== '' && String(row[field]) !== filter) return false
@@ -660,29 +681,57 @@ export function createMockApi(now = new Date()) {
     })
   }
   // Stateful backup, usage cleanup, and ticket preview stores so every upgraded workflow works interactively.
+  let demoBackupGitHubConfig = {
+    repository: 'kedaya-ops/sub2api-backups-private',
+    token_configured: true,
+    tag_prefix: 'sub2api-backup',
+    api_base_url: 'https://api.github.com',
+  }
   let demoBackupSchedule = {
     enabled: true,
-    cron_expr: '0 3 * * *',
+    cron_expr: '2 * * * *',
     retain_days: 7,
-    retain_count: 5,
+    retain_count: 35,
+    disable_cleanup: false,
+    storage_provider: 's3' as 's3' | 'github',
     critical_only: true,
-    age_recipients: [] as string[],
-    max_rate_mbps: 10,
+    age_recipients: [`age1${'q'.repeat(58)}`] as string[],
+    max_rate_mbps: 15,
     server_critical_forced: false,
-    age_encryption_enabled: false,
+    age_encryption_enabled: true,
     server_age_encryption_forced: false,
     server_age_recipient_count: 0,
+    s3_configured: true,
+    github_configured: true,
   }
   const demoBackups: Array<Record<string, unknown>> = [
+    {
+      id: 'bk-demo-gh',
+      status: 'completed',
+      backup_type: 'postgres',
+      scope: 'critical',
+      encrypted: true,
+      storage_provider: 'github',
+      storage_location: 'kedaya-ops/sub2api-backups-private@sub2api-backup-2026-12',
+      preserve_remote: true,
+      file_name: `sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_040200.critical.sql.gz.age`,
+      s3_key: `asset:9001/sub2api-backup-2026-12/sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_040200_bk-demo-gh.critical.sql.gz.age`,
+      size_bytes: 78_019_550,
+      triggered_by: 'scheduled',
+      started_at: new Date(now.getTime() - 2 * 3600_000).toISOString(),
+      finished_at: new Date(now.getTime() - 2 * 3600_000 + 31_000).toISOString(),
+      expires_at: '',
+    },
     {
       id: 'bk-demo-crit',
       status: 'completed',
       backup_type: 'postgres',
       scope: 'critical',
-      encrypted: false,
-      file_name: `sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_030000.critical.sql.gz`,
-      s3_key: `backups/2026/11/26/sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_030000.critical.sql.gz`,
-      size_bytes: 18_420_736,
+      encrypted: true,
+      storage_provider: 's3',
+      file_name: `sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_030200.critical.sql.gz.age`,
+      s3_key: `backups/2026/12/01/sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_030200.critical.sql.gz.age`,
+      size_bytes: 78_019_550,
       triggered_by: 'scheduled',
       started_at: new Date(now.getTime() - 6 * 3600_000).toISOString(),
       finished_at: new Date(now.getTime() - 6 * 3600_000 + 24_000).toISOString(),
@@ -694,8 +743,9 @@ export function createMockApi(now = new Date()) {
       backup_type: 'postgres',
       scope: '',
       encrypted: false,
+      storage_provider: 's3',
       file_name: `sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_010000.sql.gz`,
-      s3_key: `backups/2026/11/25/sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_010000.sql.gz`,
+      s3_key: `backups/2026/12/01/sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_010000.sql.gz`,
       size_bytes: 642_180_096,
       triggered_by: 'manual',
       started_at: new Date(now.getTime() - 26 * 3600_000).toISOString(),
@@ -822,7 +872,8 @@ export function createMockApi(now = new Date()) {
       ],
     },
   ]
-  function ticketStatsSnapshot() {
+  const TICKET_MIN_CREATE_BALANCE = 20
+  function ticketStatsSnapshot(admin = false) {
     const counts: Record<string, number> = {
       total: demoTickets.length,
       unread: 0,
@@ -837,7 +888,18 @@ export function createMockApi(now = new Date()) {
       if (st in counts) counts[st] += 1
       if (Number(entry.ticket.unread_count || 0) > 0) counts.unread += 1
     }
-    return { ...counts, can_create: true }
+    if (admin) {
+      return { ...counts, can_create: true }
+    }
+    const currentBalance = Number(data.user.balance || 0)
+    const balanceInsufficient = data.user.role !== 'admin' && currentBalance < TICKET_MIN_CREATE_BALANCE
+    return {
+      ...counts,
+      can_create: !balanceInsufficient,
+      min_create_balance: TICKET_MIN_CREATE_BALANCE,
+      current_balance: currentBalance,
+      balance_insufficient: balanceInsufficient,
+    }
   }
   function resolveCleanupWindow(payload: Record<string, unknown>) {
     const startRaw = typeof payload.start_date === 'string' && payload.start_date.trim()
@@ -884,6 +946,24 @@ export function createMockApi(now = new Date()) {
     },
     unregisterTicketAttachment(id: number) {
       demoTicketAttachmentMeta.delete(id)
+    },
+    assertCanUploadTicketAttachment(admin = false) {
+      if (admin || data.user.role === 'admin') return
+      const currentBalance = Number(data.user.balance || 0)
+      const userTicketCount = demoTickets.filter(
+        (item) => Number(item.ticket.user_id) === Number(data.user.id),
+      ).length
+      if (userTicketCount === 0 && currentBalance < TICKET_MIN_CREATE_BALANCE) {
+        throw new PreviewError(
+          403,
+          `账户余额满 ${TICKET_MIN_CREATE_BALANCE} 元才可发起工单，请先充值后再提交`,
+          'TICKET_MIN_BALANCE_REQUIRED',
+          {
+            min_balance: String(TICKET_MIN_CREATE_BALANCE),
+            current_balance: currentBalance.toFixed(2),
+          },
+        )
+      }
     },
     handle(
       method: string,
@@ -973,15 +1053,23 @@ export function createMockApi(now = new Date()) {
       }
       const subsiteResult = subsiteMock.handle(method, path, query, body)
       if (subsiteResult !== undefined) return subsiteResult
+      const teamsResult = teamsMock.handle(method, path, query, body)
+      if (teamsResult !== undefined) return teamsResult
       if (method === 'GET') {
         const operations = operationsPreviewRead(path, query, now.toISOString())
         if (operations !== undefined) return operations
         if (path === '/setup/status') return { needs_setup: false, step: 'complete' }
-        if (path === '/api/v1/settings/public') return settings
+        if (path === '/api/v1/settings/public') {
+          return {
+            ...settings,
+            affiliate_enabled: settings.affiliate_enabled && subsiteMock.getAffiliateEnabled(),
+            subsite_self_apply_enabled: subsiteMock.getSelfApplyEnabled(),
+          }
+        }
         if (path === '/api/v1/announcements/summary') return { total: 0, unread: 0 }
         if (path === '/api/v1/announcements/popups') return []
         if (path === '/api/v1/tickets/stats' || path === '/api/v1/admin/tickets/stats') {
-          return ticketStatsSnapshot()
+          return ticketStatsSnapshot(path.startsWith('/api/v1/admin/'))
         }
         if (path === '/api/v1/tickets' || path === '/api/v1/admin/tickets') {
           const status = query.get('status') || ''
@@ -1014,7 +1102,13 @@ export function createMockApi(now = new Date()) {
               : undefined,
           })
         }
-        if (['/api/v1/auth/me', '/api/v1/user/profile'].includes(path)) return { ...data.user, run_mode: 'standard' }
+        if (['/api/v1/auth/me', '/api/v1/user/profile'].includes(path)) {
+          return {
+            ...data.user,
+            run_mode: 'standard',
+            is_subsite_user: Boolean(data.user.subsite_id && data.user.subsite_id > 0),
+          }
+        }
         if (path === '/api/v1/admin/compliance') return {
           required: false, version: 'local-preview', document_path_zh: '', document_path_en: '',
           document_url_zh: '', document_url_en: '', ack_phrase_zh: '', ack_phrase_en: '',
@@ -1042,6 +1136,7 @@ export function createMockApi(now = new Date()) {
         if (path === '/api/v1/admin/settings/gateway-ip-notice') return { enabled: false, ips: [], message: '', rpm: 0, auto_add_enabled: false, sharing_window_minutes: 60, sharing_threshold: 3, key_disable_enabled: false, auto_entries: [] }
         if (path === '/api/v1/admin/settings/key-rotation-risk-ack') return { enabled: false, hours: 24 }
         if (path === '/api/v1/admin/backups/s3-config') return { endpoint: 'https://demo.r2.cloudflarestorage.com', region: 'auto', bucket: 'kedaya-preview-backups', access_key_id: 'DEMOKEY', prefix: 'backups/', force_path_style: false }
+        if (path === '/api/v1/admin/backups/github-config') return copy(demoBackupGitHubConfig)
         if (path === '/api/v1/admin/backups/image-storage') return { config: { enabled: false, reuse_backup_s3: false, bucket: '', prefix: '', public_base_url: '', presign_expiry_hours: 24, max_download_bytes: 10485760, endpoint: '', region: '', access_key_id: '', force_path_style: false }, secret_configured: false }
         if (path === '/api/v1/admin/backups/schedule') return copy(demoBackupSchedule)
         if (path === '/api/v1/admin/backups') return { items: copy(demoBackups) }
@@ -1508,20 +1603,76 @@ export function createMockApi(now = new Date()) {
             rpc_configured: ['ethereum', 'bsc', 'polygon'],
             sweep_global_threshold: 50,
             sweep_min_per_address: { ethereum: 10, bsc: 5, polygon: 5 },
-            gas_topup: { ethereum: 0.005, bsc: 0.005, polygon: 1 },
+            gas_topup: { ethereum: 0.008, bsc: 0.002, polygon: 0.5 },
             hot_wallet_evm: demoDepositAddress,
             hot_wallet_solana: '',
             hot_index: 0,
             sweep_auto: false,
+            auto_gas_on_deposit: true,
+            sweep_concurrency: 4,
             confirmations: { ethereum: 12, bsc: 3, polygon: 30 },
             scan_range: { ethereum: 500, bsc: 1000, polygon: 1000 },
             scan_concurrency: { ethereum: 2, bsc: 2, polygon: 2 },
+            scan_interval_seconds: 5,
+            scan_interval_by_chain: { ethereum: 12 },
+            observe_head_enabled: true,
+            observe_head_interval_seconds: 5,
+            recent_replay_interval_seconds: 20,
+            recent_replay_window: 2000,
+            recent_replay_batch_blocks: 500,
+            get_logs_address_batch_size: 200,
+            credited_recheck_interval_seconds: 60,
+            provisional_recheck_interval_seconds: 10,
+            credited_recheck_window_minutes: 60,
+            idle_guard_interval_seconds: 5,
+            chain_proof_ttl_seconds: 300,
+            node_status_tick_seconds: 15,
+            node_status_cache_ttl_seconds: 5,
             credit_min_amount: 0.001,
             credit_max_amount: 10000,
             credit_multiplier: 6.7,
+            credit_bonus_percent: 1,
+            credit_rate_mode: 'okx_c2c',
+            okx_c2c_price_url: '',
             native_price_url: '',
           }
           return { data: cfg }
+        }
+        if (path === '/api/v1/admin/crypto/rate') {
+          const requestedMode = (query.get('mode') === 'custom' || query.get('mode') === 'okx_c2c'
+            ? query.get('mode')
+            : 'okx_c2c') as CreditRateMode
+          const refresh = query.get('refresh') === '1' || query.get('refresh') === 'true'
+          const observedMs = Math.max(now.getTime(), Date.now()) - (refresh ? 0 : 2 * 60_000)
+          const preview: CryptoCreditRatePreview = requestedMode === 'custom'
+            ? {
+                mode: 'custom',
+                configured_mode: 'okx_c2c',
+                custom_rate: 6.7,
+                bonus_percent: 1,
+                base_rate: 6.7,
+                effective_rate: 6.767,
+                source: 'custom',
+                cached: false,
+                cache_ttl_seconds: 600,
+              }
+            : {
+                mode: 'okx_c2c',
+                configured_mode: 'okx_c2c',
+                custom_rate: 6.7,
+                bonus_percent: 1,
+                base_rate: 6.617,
+                effective_rate: 6.68317,
+                source: 'okx_c2c',
+                cached: !refresh,
+                cache_ttl_seconds: 600,
+                observed_at: new Date(observedMs).toISOString(),
+                expires_at: new Date(observedMs + 10 * 60_000).toISOString(),
+                sample_count: 10,
+                total_orders: 190,
+                sample_prices: ['6.61', '6.61', '6.61', '6.62', '6.62', '6.62', '6.62', '6.62', '6.62', '6.62'],
+              }
+          return { data: preview }
         }
         if (path === '/api/v1/admin/crypto/addresses') {
           if (query.has('user_id') && !query.has('page')) return { data: [] }
@@ -1739,8 +1890,9 @@ export function createMockApi(now = new Date()) {
             (!search || `${group.name} ${group.description ?? ''}`.toLowerCase().includes(search)) &&
             (!query.get('platform') || group.platform === query.get('platform')) &&
             (!query.get('status') || group.status === query.get('status')) &&
-            (!query.get('is_exclusive') || String(group.is_exclusive) === query.get('is_exclusive')))
-          return page(sort(items, query, ['id', 'name', 'platform', 'status', 'rate_multiplier', 'sort_order', 'created_at'], 'sort_order'), query, 1000)
+            (!query.get('is_exclusive') || String(group.is_exclusive) === query.get('is_exclusive')) &&
+            (!query.get('redact_upstream_errors') || String(Boolean(group.redact_upstream_errors)) === query.get('redact_upstream_errors')))
+          return page(sort(items, query, ['id', 'name', 'platform', 'status', 'rate_multiplier', 'redact_upstream_errors', 'sort_order', 'created_at'], 'sort_order'), query, 1000)
         }
         if (path === '/api/v1/admin/groups/all') return data.adminGroups.filter(group =>
           (query.get('include_inactive') === 'true' || group.status === 'active') &&
@@ -1750,9 +1902,29 @@ export function createMockApi(now = new Date()) {
           group_id: group.id, today_cost: 3.4 + index * 1.7, yesterday_cost: 4.1 + index * 1.5, total_cost: 420 + index * 187,
         }))
         if (path === '/api/v1/admin/groups/capacity-summary') return data.adminGroups.map((group, index) => ({
-          group_id: group.id, concurrency_used: 4 + index, concurrency_max: 24 + index * 4,
+          group_id: group.id, concurrency_used: 4 + index * 18, concurrency_max: 24 + index * 100,
           sessions_used: 9 + index * 2, sessions_max: 60, rpm_used: 42 + index * 11, rpm_max: group.rpm_limit ?? 0,
+          active_users: 12 + index * 5, active_users_known: true, active_users_window_seconds: 300, runtime_known: true,
         }))
+        const groupLoad = path.match(/^\/api\/v1\/admin\/groups\/(\d+)\/load$/)
+        if (groupLoad) {
+          const groupId = Number(groupLoad[1])
+          const group = data.adminGroups.find(item => item.id === groupId)
+          if (!group) throw new PreviewError(404, '本地演示分组不存在')
+          const demoUsers = [
+            { user_id: 1001, email: 'studio-ops@demo.local', inflight: 18, models: ['claude-opus-4-6', 'claude-sonnet-4-6'] },
+            { user_id: 1008, email: 'builder-team@demo.local', inflight: 13, models: ['gpt-5', 'gpt-5-mini'] },
+            { user_id: 1015, email: 'agent-runner@demo.local', inflight: 10, models: ['claude-sonnet-4-6'] },
+            { user_id: 1024, email: 'coding-cli@demo.local', inflight: 8, models: ['gpt-5'] },
+            { user_id: 1039, email: 'qa-bot@demo.local', inflight: 5, models: ['claude-haiku-4-5'] },
+          ]
+          return {
+            group_id: groupId,
+            total_inflight: 68,
+            active_user_count: 14,
+            top_users: demoUsers,
+          }
+        }
         const modelCandidates = path.match(/^\/api\/v1\/admin\/groups\/(\d+)\/model-allowlist-candidates$/)
         if (modelCandidates) {
           const group = data.adminGroups.find(item => item.id === Number(modelCandidates[1]))
@@ -1812,9 +1984,14 @@ export function createMockApi(now = new Date()) {
           return { ...summarize(rows), total_account_cost: rows.reduce((sum, row) => sum + (row.account_stats_cost ?? row.total_cost), 0), endpoints, upstream_endpoints: [], endpoint_paths: [] }
         }
         if (path === '/api/v1/admin/usage/search-users') {
-          const keyword = query.get('q')?.toLowerCase() ?? ''
-          return data.adminUsers.filter(user => !keyword || user.email.toLowerCase().includes(keyword)).slice(0, 30)
-            .map(user => ({ id: user.id, email: user.email, deleted: Boolean(user.deleted_at) }))
+          const keyword = (query.get('q') ?? '').trim().toLowerCase()
+          return data.adminUsers.filter(user =>
+            !keyword ||
+            user.email.toLowerCase().includes(keyword) ||
+            (user.username || '').toLowerCase().includes(keyword) ||
+            String(user.id) === keyword
+          ).slice(0, 30)
+            .map(user => ({ id: user.id, email: user.email, username: user.username || '', deleted: Boolean(user.deleted_at) }))
         }
         if (path === '/api/v1/admin/usage/search-api-keys') {
           const exactId = query.get('api_key_id') ? Number(query.get('api_key_id')) : null
@@ -1950,6 +2127,42 @@ export function createMockApi(now = new Date()) {
         if (path === '/api/v1/user/platform-quotas') return { platform_quotas: [] }
         if (['/api/v1/announcements', '/api/v1/user/custom-endpoints'].includes(path)) return []
         if (path === '/api/v1/channel-monitors') return { items: data.monitorViews }
+        if (path === '/api/v1/vendor-status') {
+          const checkedAt = now.toISOString()
+          const vendors = VENDOR_STATUS_CATALOG.map((item) => {
+            if (item.probe_mode === 'link_only') {
+              return { ...item, platforms: [...item.platforms] }
+            }
+            if (item.id === 'anthropic') {
+              return {
+                ...item,
+                platforms: [...item.platforms],
+                status: 'degraded' as const,
+                status_description: 'Minor Service Outage',
+                incident_title: 'Elevated error rates on Claude API (preview fixture)',
+                incident_url: 'https://status.claude.com',
+                checked_at: checkedAt,
+                stale: false,
+              }
+            }
+            return {
+              ...item,
+              platforms: [...item.platforms],
+              status: 'operational' as const,
+              status_description: 'All Systems Operational',
+              checked_at: checkedAt,
+              stale: false,
+            }
+          })
+          const snapshot: VendorStatusSnapshot = {
+            updated_at: checkedAt,
+            stale: false,
+            refreshing: false,
+            active_incident_count: vendors.filter((v) => v.status === 'degraded' || v.status === 'outage').length,
+            vendors,
+          }
+          return snapshot
+        }
         const monitorDetail = path.match(/^\/api\/v1\/channel-monitors\/(\d+)\/status$/)
         if (monitorDetail) {
           const detail = data.monitorDetails[Number(monitorDetail[1])]
@@ -2004,7 +2217,8 @@ export function createMockApi(now = new Date()) {
         // asset, a native coin is market-priced (rate null, display-only quote)
         // and there is no response-wide rate any more.
         if (path === '/api/v1/crypto/deposit-info') {
-          const stable = { market_priced: false, rate: 6.7 }
+          const stable = { market_priced: false, rate: 6.68317 }
+          const rateUpdatedAt = new Date(Math.max(now.getTime(), Date.now()) - 2 * 60_000).toISOString()
           return { data: {
             enabled: true,
             chains: [
@@ -2026,7 +2240,10 @@ export function createMockApi(now = new Date()) {
                   { symbol: 'USDC', native: false, ...stable }
                 ] }
             ],
-            min_amount: 0.001, max_amount: 10000
+            min_amount: 0.001, max_amount: 10000,
+            rate_source: 'okx_c2c',
+            rate_updated_at: rateUpdatedAt,
+            bonus_percent: 1
           } }
         }
         if (path === '/api/v1/crypto/deposit-history') {
@@ -2108,7 +2325,12 @@ export function createMockApi(now = new Date()) {
         if (path === '/api/v1/redeem/history') {
           return query.has('page') || query.has('page_size') ? page(data.redeemHistory, query) : data.redeemHistory
         }
-        if (path === '/api/v1/user/aff') return data.affiliateDetail
+        if (path === '/api/v1/user/aff') {
+          return {
+            ...data.affiliateDetail,
+            effective_rebate_rate_percent: subsiteMock.getEffectiveAffiliateRate(),
+          }
+        }
         if (path === '/api/v1/user/totp/status') return { enabled: false, enabled_at: null, feature_enabled: false }
         if (path === '/api/v1/user/totp/verification-method') return { method: 'password' }
         if (path === '/api/v1/user/passkeys') return []
@@ -2218,8 +2440,48 @@ export function createMockApi(now = new Date()) {
           return key
         }
         if (path === '/api/v1/usage/errors') return page([], query)
-        if (path === '/api/v1/usage') return page(sort(filteredUsage(query), query,
-          ['id', 'created_at', 'model', 'input_tokens', 'output_tokens', 'actual_cost', 'total_cost', 'duration_ms', 'first_token_ms'], 'created_at'), query)
+        if (path === '/api/v1/usage') {
+          const sorted = sort(filteredUsage(query), query,
+            ['id', 'created_at', 'model', 'input_tokens', 'output_tokens', 'actual_cost', 'total_cost', 'duration_ms', 'first_token_ms'], 'created_at')
+          const rawCursorMode = query.get('cursor_mode')?.trim() || ''
+          const rawCursor = query.get('cursor')?.trim() || ''
+          let cursorMode = false
+          let cursorModeExplicitFalse = false
+          if (rawCursorMode !== '') {
+            const lower = rawCursorMode.toLowerCase()
+            if (lower === 'true' || lower === '1') {
+              cursorMode = true
+            } else if (lower === 'false' || lower === '0') {
+              cursorModeExplicitFalse = true
+            } else {
+              throw new PreviewError(400, 'Invalid cursor_mode value, use true or false')
+            }
+          }
+          if (rawCursor !== '') {
+            if (cursorModeExplicitFalse) throw new PreviewError(400, 'cursor cannot be combined with cursor_mode=false')
+            cursorMode = true
+          }
+          if (!cursorMode) return page(sorted, query)
+          const rawPage = query.get('page')?.trim() || ''
+          if (rawPage !== '' && rawPage !== '1') {
+            throw new PreviewError(400, 'cursor cannot be combined with page')
+          }
+          const rawInflightOnly = query.get('inflight_only')?.trim().toLowerCase() || ''
+          if (rawInflightOnly === 'true' || rawInflightOnly === '1') {
+            throw new PreviewError(400, 'cursor cannot be combined with inflight_only')
+          }
+          const size = integer(query.get('page_size'), 20, 100)
+          const startIdx = rawCursor ? sorted.findIndex(item => String(item.id) === rawCursor) + 1 : 0
+          if (rawCursor && startIdx === 0) throw new PreviewError(400, 'Invalid cursor')
+          const slice = sorted.slice(startIdx, startIdx + size)
+          const hasMore = startIdx + size < sorted.length
+          return {
+            items: slice,
+            page_size: size,
+            has_more: hasMore,
+            ...(hasMore && slice.length > 0 ? { next_cursor: String(slice[slice.length - 1].id) } : {}),
+          }
+        }
         if (/^\/api\/v1\/usage\/\d+$/.test(path)) {
           const row = data.usage.find(item => item.id === Number(path.split('/').pop()))
           if (!row) throw new PreviewError(404, '演示记录不存在')
@@ -2387,7 +2649,26 @@ export function createMockApi(now = new Date()) {
       }
       if (method === 'POST' && path === '/api/v1/redeem') {
         const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : ''
-        if (!['DEMO-BALANCE-10', 'DEMO-SUB-30'].includes(code)) throw new PreviewError(422, '请输入本地演示兑换码 DEMO-BALANCE-10 或 DEMO-SUB-30')
+        const bonusRedeemed = subsiteMock.tryRedeemBonusCode(code)
+        if (bonusRedeemed) {
+          data.redeemHistory.unshift({
+            id: nextRedeemId++,
+            code,
+            type: 'subsite_bonus',
+            value: bonusRedeemed.value,
+            status: 'used',
+            used_at: now.toISOString(),
+            created_at: now.toISOString(),
+          })
+          return {
+            message: '本地演示分站赠金已到账',
+            type: 'subsite_bonus',
+            value: bonusRedeemed.value,
+            new_subsite_bonus_balance: bonusRedeemed.new_subsite_bonus_balance,
+            subsite_id: bonusRedeemed.subsite_id,
+          }
+        }
+        if (!['DEMO-BALANCE-10', 'DEMO-SUB-30'].includes(code)) throw new PreviewError(422, '请输入本地演示兑换码 DEMO-BALANCE-10、DEMO-SUB-30 或 DEMO-BONUS-15')
         if (usedDemoCodes.has(code)) throw new PreviewError(409, '该本地演示兑换码已在当前进程使用')
         usedDemoCodes.add(code)
         if (code === 'DEMO-BALANCE-10') {
@@ -2426,6 +2707,27 @@ export function createMockApi(now = new Date()) {
         data.user.balance = Math.round((data.user.balance + amount) * 100) / 100
         return { transferred_quota: amount, balance: data.user.balance }
       }
+      if (method === 'PUT' && path === '/api/v1/admin/backups/github-config') {
+        const repo = typeof body.repository === 'string' ? body.repository.trim() : ''
+        const token = typeof body.token === 'string' ? body.token.trim() : ''
+        const tagPrefix = typeof body.tag_prefix === 'string' && body.tag_prefix.trim() ? body.tag_prefix.trim() : 'sub2api-backup'
+        const apiBaseUrl = typeof body.api_base_url === 'string' && body.api_base_url.trim() ? body.api_base_url.trim() : 'https://api.github.com'
+        demoBackupGitHubConfig = {
+          repository: repo,
+          token_configured: Boolean(token) || (demoBackupGitHubConfig.token_configured && apiBaseUrl === demoBackupGitHubConfig.api_base_url),
+          tag_prefix: tagPrefix,
+          api_base_url: apiBaseUrl,
+        }
+        demoBackupSchedule.github_configured = Boolean(demoBackupGitHubConfig.repository && demoBackupGitHubConfig.token_configured)
+        return copy(demoBackupGitHubConfig)
+      }
+      if (method === 'POST' && path === '/api/v1/admin/backups/github-config/test') {
+        const repo = typeof body.repository === 'string' ? body.repository.trim() : ''
+        if (!repo || !repo.includes('/')) {
+          return { ok: false, message: 'repository must be in owner/repo format' }
+        }
+        return { ok: true, message: 'connection successful' }
+      }
       if (method === 'PUT' && path === '/api/v1/admin/backups/schedule') {
         const rawRecipients = Array.isArray(body.age_recipients) ? body.age_recipients : []
         for (const item of rawRecipients) {
@@ -2454,12 +2756,16 @@ export function createMockApi(now = new Date()) {
         if (!Number.isInteger(rawRate) || rawRate < 0 || rawRate > 500) {
           throw new PreviewError(400, 'max_rate_mbps must be between 0 and 500')
         }
+        const disableCleanup = Boolean(body.disable_cleanup)
+        const storageProvider = body.storage_provider === 'github' ? 'github' : 's3'
         demoBackupSchedule = {
           ...demoBackupSchedule,
           enabled: Boolean(body.enabled),
           cron_expr: typeof body.cron_expr === 'string' && body.cron_expr.trim() ? body.cron_expr.trim() : demoBackupSchedule.cron_expr,
-          retain_days: Number.isFinite(Number(body.retain_days)) ? Number(body.retain_days) : demoBackupSchedule.retain_days,
-          retain_count: Number.isFinite(Number(body.retain_count)) ? Number(body.retain_count) : demoBackupSchedule.retain_count,
+          retain_days: disableCleanup ? 0 : (Number.isFinite(Number(body.retain_days)) ? Number(body.retain_days) : demoBackupSchedule.retain_days),
+          retain_count: disableCleanup ? 0 : (Number.isFinite(Number(body.retain_count)) ? Number(body.retain_count) : demoBackupSchedule.retain_count),
+          disable_cleanup: disableCleanup,
+          storage_provider: storageProvider,
           critical_only: Boolean(body.critical_only),
           age_recipients: recipients,
           max_rate_mbps: rawRate,
@@ -2469,6 +2775,7 @@ export function createMockApi(now = new Date()) {
       }
       if (method === 'POST' && path === '/api/v1/admin/backups') {
         const critical = Boolean(body.critical_only)
+        const storageProvider = body.storage_provider === 'github' ? 'github' : 's3'
         const encrypted = Boolean(demoBackupSchedule.age_encryption_enabled)
         const expireDays = Number.isFinite(Number(body.expire_days)) ? Number(body.expire_days) : 14
         const id = `bk-demo-${nextBackupSeq++}`
@@ -2481,9 +2788,12 @@ export function createMockApi(now = new Date()) {
           backup_type: 'postgres',
           scope: critical ? 'critical' : '',
           encrypted,
+          storage_provider: storageProvider,
+          storage_location: storageProvider === 'github' ? `${demoBackupGitHubConfig.repository}@${demoBackupGitHubConfig.tag_prefix}-${now.toISOString().slice(0, 7)}` : '',
+          preserve_remote: storageProvider === 'github' && expireDays === 0,
           file_name: fileName,
-          s3_key: `backups/2026/11/26/${fileName}`,
-          size_bytes: critical ? 19_120_000 : 655_000_000,
+          s3_key: storageProvider === 'github' ? `asset:${9100 + nextBackupSeq}/${demoBackupGitHubConfig.tag_prefix}-${now.toISOString().slice(0, 7)}/${fileName}` : `backups/2026/12/01/${fileName}`,
+          size_bytes: critical ? 78_019_550 : 655_000_000,
           triggered_by: 'manual',
           started_at: new Date().toISOString(),
           finished_at: new Date().toISOString(),
@@ -2548,6 +2858,20 @@ export function createMockApi(now = new Date()) {
       }
       if (method === 'POST' && (path === '/api/v1/tickets' || path === '/api/v1/admin/tickets')) {
         const isAdminRoute = path.startsWith('/api/v1/admin/')
+        if (!isAdminRoute && data.user.role !== 'admin') {
+          const currentBalance = Number(data.user.balance || 0)
+          if (currentBalance < TICKET_MIN_CREATE_BALANCE) {
+            throw new PreviewError(
+              403,
+              `账户余额满 ${TICKET_MIN_CREATE_BALANCE} 元才可发起工单，请先充值后再提交`,
+              'TICKET_MIN_BALANCE_REQUIRED',
+              {
+                min_balance: String(TICKET_MIN_CREATE_BALANCE),
+                current_balance: currentBalance.toFixed(2),
+              },
+            )
+          }
+        }
         const attachmentIds = Array.isArray(body.attachment_ids) ? body.attachment_ids.map(Number).filter(n => Number.isSafeInteger(n) && n > 0) : []
         const content = typeof body.content === 'string' && body.content.trim() ? body.content.trim() : (attachmentIds.length > 0 ? '[图片]' : '')
         const ticketId = nextTicketId++
@@ -2745,6 +3069,7 @@ export function createMockApi(now = new Date()) {
         if (!hasVerification) {
           throw new PreviewError(400, '请先完成身份验证', 'VERIFY_REQUIRED')
         }
+        const allowWrite = body.allow_api_key_write === true
         const regenerated = demoPersonalApiKey.exists
         const suffix = String(demoPersonalKeySeq++).padStart(8, '0')
         const hexBody = `${suffix}${'a1b2c3d4e5f60718'.repeat(3)}${suffix}`.slice(0, 64)
@@ -2753,6 +3078,7 @@ export function createMockApi(now = new Date()) {
         demoPersonalApiKey = {
           exists: true,
           key_prefix: `${plaintext.slice(0, 12)}...${plaintext.slice(-4)}`,
+          allow_api_key_write: allowWrite,
           created_at: nowIso,
           updated_at: nowIso,
           last_used_at: null,
@@ -2766,10 +3092,38 @@ export function createMockApi(now = new Date()) {
           status: copy(demoPersonalApiKey),
         }
       }
+      if (method === 'PUT' && path === '/api/v1/user/personal-api-key') {
+        if (typeof body.allow_api_key_write !== 'boolean') {
+          throw new PreviewError(400, 'Invalid request')
+        }
+        if (!demoPersonalApiKey.exists) {
+          throw new PreviewError(404, 'Personal API key not found', 'PERSONAL_API_KEY_NOT_FOUND')
+        }
+        const desired = body.allow_api_key_write
+        if (desired && !demoPersonalApiKey.allow_api_key_write) {
+          const verification = body.verification as Record<string, unknown> | undefined
+          const hasVerification = Boolean(
+            verification &&
+              typeof verification === 'object' &&
+              typeof verification.method === 'string' &&
+              verification.method.trim(),
+          )
+          if (!hasVerification) {
+            throw new PreviewError(400, '请先完成身份验证', 'VERIFY_REQUIRED')
+          }
+        }
+        demoPersonalApiKey = {
+          ...demoPersonalApiKey,
+          allow_api_key_write: desired,
+          updated_at: new Date().toISOString(),
+        }
+        return copy(demoPersonalApiKey)
+      }
       if (method === 'DELETE' && path === '/api/v1/user/personal-api-key') {
         const deleted = demoPersonalApiKey.exists
         demoPersonalApiKey = {
           exists: false,
+          allow_api_key_write: false,
           rate_limit_rpm: 240,
           write_rate_limit_rpm: 60,
         }

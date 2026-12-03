@@ -23,12 +23,12 @@ func expectBalanceSettlementTransaction(mock sqlmock.Sqlmock) {
 // the new balance plus the low-balance alert preferences of the same row.
 var settlementReturningColumns = []string{
 	"id", "balance", "balance_notify_enabled", "balance_notify_threshold",
-	"balance_notify_threshold_type", "total_recharged",
+	"balance_notify_threshold_type", "total_recharged", "bark_notify_enabled",
 }
 
 // settledRow builds one RETURNING row for a user with default alert preferences.
 func settledRow(rows *sqlmock.Rows, id int64, balance float64) *sqlmock.Rows {
-	return rows.AddRow(id, balance, true, nil, "fixed", 0.0)
+	return rows.AddRow(id, balance, true, nil, "fixed", 0.0, false)
 }
 
 func TestFlushPendingBalanceSettlementsCoalescesUsers(t *testing.T) {
@@ -37,12 +37,12 @@ func TestFlushPendingBalanceSettlementsCoalescesUsers(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 
 	expectBalanceSettlementTransaction(mock)
-	mock.ExpectQuery(`(?s)SELECT id, user_id, amount_usd::text.*FOR UPDATE SKIP LOCKED`).
+	mock.ExpectQuery(`(?s)SELECT id, user_id, team_id, amount_usd::text.*FOR UPDATE SKIP LOCKED`).
 		WithArgs(100, 3).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "amount", "wallet_preapplied"}).
-			AddRow(1, 42, "0.10000000", true).
-			AddRow(2, 42, "0.25000000", true).
-			AddRow(3, 77, "0.50000000", true))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "amount", "wallet_preapplied"}).
+			AddRow(1, 42, nil, "0.10000000", true).
+			AddRow(2, 42, nil, "0.25000000", true).
+			AddRow(3, 77, nil, "0.50000000", true))
 	mock.ExpectExec(`SET LOCAL sub2api.skip_live_balance_outbox`).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`(?s)WITH deltas\(user_id, amount_usd\).*UPDATE users`).
@@ -71,12 +71,12 @@ func TestFlushPendingBalanceSettlementsSkipsOutboxOnlyForRedisPreappliedRows(t *
 	t.Cleanup(func() { _ = db.Close() })
 
 	expectBalanceSettlementTransaction(mock)
-	mock.ExpectQuery(`(?s)SELECT id, user_id, amount_usd::text, wallet_preapplied.*FOR UPDATE SKIP LOCKED`).
+	mock.ExpectQuery(`(?s)SELECT id, user_id, team_id, amount_usd::text, wallet_preapplied.*FOR UPDATE SKIP LOCKED`).
 		WithArgs(100, 3).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "amount", "wallet_preapplied"}).
-			AddRow(1, 42, "0.10000000", true).
-			AddRow(2, 42, "0.20000000", false).
-			AddRow(3, 77, "0.50000000", false))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "amount", "wallet_preapplied"}).
+			AddRow(1, 42, nil, "0.10000000", true).
+			AddRow(2, 42, nil, "0.20000000", false).
+			AddRow(3, 77, nil, "0.50000000", false))
 	// Non-preapplied rows update first with the trigger enabled, producing the
 	// durable live-wallet delta for legacy/uncovered billing paths.
 	mock.ExpectQuery(`(?s)WITH deltas\(user_id, amount_usd\).*UPDATE users`).
@@ -110,11 +110,11 @@ func TestFlushPendingBalanceSettlementsQuarantinesDeletedUser(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 
 	expectBalanceSettlementTransaction(mock)
-	mock.ExpectQuery(`(?s)SELECT id, user_id, amount_usd::text.*FOR UPDATE SKIP LOCKED`).
+	mock.ExpectQuery(`(?s)SELECT id, user_id, team_id, amount_usd::text.*FOR UPDATE SKIP LOCKED`).
 		WithArgs(100, 3).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "amount", "wallet_preapplied"}).
-			AddRow(10, 42, "0.10000000", true).
-			AddRow(11, 99, "0.20000000", true))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "amount", "wallet_preapplied"}).
+			AddRow(10, 42, nil, "0.10000000", true).
+			AddRow(11, 99, nil, "0.20000000", true))
 	mock.ExpectExec(`SET LOCAL sub2api.skip_live_balance_outbox`).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`(?s)WITH deltas\(user_id, amount_usd\).*UPDATE users`).
@@ -123,7 +123,7 @@ func TestFlushPendingBalanceSettlementsQuarantinesDeletedUser(t *testing.T) {
 	mock.ExpectExec(`(?s)UPDATE billing_balance_settlements.*applied_at = NOW`).
 		WithArgs(sqlmock.AnyArg(), 4, 3).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(`(?s)UPDATE billing_balance_settlements.*user is missing or deleted`).
+	mock.ExpectExec(`(?s)UPDATE billing_balance_settlements.*user or team is missing or deleted`).
 		WithArgs(sqlmock.AnyArg(), 6, 3).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
@@ -142,9 +142,9 @@ func TestFlushPendingBalanceSettlementsBacksOffSelectedRows(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 
 	expectBalanceSettlementTransaction(mock)
-	mock.ExpectQuery(`(?s)SELECT id, user_id, amount_usd::text.*FOR UPDATE SKIP LOCKED`).
+	mock.ExpectQuery(`(?s)SELECT id, user_id, team_id, amount_usd::text.*FOR UPDATE SKIP LOCKED`).
 		WithArgs(100, 3).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "amount", "wallet_preapplied"}).AddRow(1, 42, "0.10000000", true))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "amount", "wallet_preapplied"}).AddRow(1, 42, nil, "0.10000000", true))
 	mock.ExpectExec(`SET LOCAL sub2api.skip_live_balance_outbox`).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`(?s)WITH deltas\(user_id, amount_usd\).*UPDATE users`).
@@ -184,9 +184,9 @@ func TestFlushPendingBalanceSettlementsCommitsEmptyBatch(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 
 	expectBalanceSettlementTransaction(mock)
-	mock.ExpectQuery(`(?s)SELECT id, user_id, amount_usd::text.*ORDER BY available_at, id.*FOR UPDATE SKIP LOCKED`).
+	mock.ExpectQuery(`(?s)SELECT id, user_id, team_id, amount_usd::text.*ORDER BY available_at, id.*FOR UPDATE SKIP LOCKED`).
 		WithArgs(1000, 3).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "amount"}))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "amount", "wallet_preapplied"}))
 	mock.ExpectCommit()
 
 	repo := &usageBalanceSettlementRepository{db: db}
@@ -221,23 +221,23 @@ func TestFlushPendingBalanceSettlementsReturnsAlertPreferences(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 
 	expectBalanceSettlementTransaction(mock)
-	mock.ExpectQuery(`(?s)SELECT id, user_id, amount_usd::text.*FOR UPDATE SKIP LOCKED`).
+	mock.ExpectQuery(`(?s)SELECT id, user_id, team_id, amount_usd::text.*FOR UPDATE SKIP LOCKED`).
 		WithArgs(100, 3).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "amount", "wallet_preapplied"}).
-			AddRow(1, 42, "0.10000000", false).
-			AddRow(2, 42, "0.20000000", true).
-			AddRow(3, 77, "0.50000000", false))
-	mock.ExpectQuery(`(?s)WITH deltas\(user_id, amount_usd\).*UPDATE users.*RETURNING u\.id, u\.balance, u\.balance_notify_enabled, u\.balance_notify_threshold,\s+u\.balance_notify_threshold_type, u\.total_recharged`).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "amount", "wallet_preapplied"}).
+			AddRow(1, 42, nil, "0.10000000", false).
+			AddRow(2, 42, nil, "0.20000000", true).
+			AddRow(3, 77, nil, "0.50000000", false))
+	mock.ExpectQuery(`(?s)WITH deltas\(user_id, amount_usd\).*UPDATE users.*RETURNING u\.id, u\.balance, u\.balance_notify_enabled, u\.balance_notify_threshold,\s+u\.balance_notify_threshold_type, u\.total_recharged,\s+\(u\.bark_notify_enabled AND u\.bark_device_key_encrypted <> ''\)`).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows(settlementReturningColumns).
-			AddRow(42, 9.9, true, 12.5, "fixed", 100.0).
-			AddRow(77, 4.5, false, nil, "percentage", 250.0))
+			AddRow(42, 9.9, true, 12.5, "fixed", 100.0, true).
+			AddRow(77, 4.5, false, nil, "percentage", 250.0, false))
 	mock.ExpectExec(`SET LOCAL sub2api.skip_live_balance_outbox`).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`(?s)WITH deltas\(user_id, amount_usd\).*UPDATE users`).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows(settlementReturningColumns).
-			AddRow(42, 9.7, true, 12.5, "fixed", 100.0))
+			AddRow(42, 9.7, true, 12.5, "fixed", 100.0, true))
 	mock.ExpectExec(`(?s)UPDATE billing_balance_settlements.*applied_at = NOW`).
 		WithArgs(sqlmock.AnyArg(), 4, 3).
 		WillReturnResult(sqlmock.NewResult(0, 3))
@@ -257,6 +257,7 @@ func TestFlushPendingBalanceSettlementsReturnsAlertPreferences(t *testing.T) {
 	require.InDelta(t, 12.5, *first.NotifyThreshold, 1e-12)
 	require.Equal(t, "fixed", first.NotifyThresholdType)
 	require.InDelta(t, 100.0, first.TotalRecharged, 1e-12)
+	require.True(t, first.BarkNotifyEnabled)
 
 	second := results[1]
 	require.Equal(t, int64(77), second.UserID)
@@ -264,6 +265,7 @@ func TestFlushPendingBalanceSettlementsReturnsAlertPreferences(t *testing.T) {
 	require.Nil(t, second.NotifyThreshold, "a NULL per-user threshold means the global default applies")
 	require.Equal(t, "percentage", second.NotifyThresholdType)
 	require.InDelta(t, 250.0, second.TotalRecharged, 1e-12)
+	require.False(t, second.BarkNotifyEnabled)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

@@ -286,6 +286,24 @@ func (s *AccountTestService) accountTestPrivateTargetsAllowed() bool {
 	return s != nil && s.cfg != nil && s.cfg.Security.URLAllowlist.Enabled && s.cfg.Security.URLAllowlist.AllowPrivateHosts
 }
 
+func (s *AccountTestService) guardTestOutboundContext(ctx context.Context, account *Account) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = WithHTTPUpstreamRedirectsDisabled(ctx)
+	if (account != nil && account.SubsiteID != nil) || !s.accountTestPrivateTargetsAllowed() {
+		ctx = WithHTTPUpstreamPublicHostsOnly(ctx)
+	}
+	return ctx
+}
+
+func (s *AccountTestService) guardTestOutboundRequest(req *http.Request, account *Account) *http.Request {
+	if req == nil {
+		return nil
+	}
+	return req.WithContext(s.guardTestOutboundContext(req.Context(), account))
+}
+
 func (s *AccountTestService) validateUpstreamBaseURL(raw string) (string, error) {
 	if s.cfg == nil {
 		return "", errors.New("config is not available")
@@ -563,7 +581,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	}
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	// Get proxy URL
 	proxyURL := ""
@@ -571,6 +589,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		proxyURL = account.Proxy.URL()
 	}
 
+	req = s.guardTestOutboundRequest(req, account)
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
@@ -643,6 +662,7 @@ func (s *AccountTestService) testClaudeVertexServiceAccountConnection(c *gin.Con
 		proxyURL = account.Proxy.URL()
 	}
 
+	req = s.guardTestOutboundRequest(req, account)
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
@@ -663,7 +683,10 @@ func (s *AccountTestService) testClaudeVertexServiceAccountConnection(c *gin.Con
 
 // testBedrockAccountConnection tests a Bedrock (SigV4 or API Key) account using non-streaming invoke
 func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx context.Context, account *Account, testModelID string, prompt string) error {
-	region := bedrockRuntimeRegion(account)
+	region, err := resolveBedrockRuntimeRegion(account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid AWS region: %s", err.Error()))
+	}
 	resolvedModelID, ok := ResolveBedrockModelID(account, testModelID)
 	if !ok {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Unsupported Bedrock model: %s", testModelID))
@@ -704,7 +727,10 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 	bedrockBody, _ := json.Marshal(bedrockPayload)
 
 	// Use non-streaming endpoint (response is standard Claude JSON)
-	apiURL := BuildBedrockURL(region, testModelID, false)
+	apiURL, err := BuildBedrockURLSafe(region, testModelID, false)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid AWS region: %s", err.Error()))
+	}
 
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 
@@ -940,7 +966,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	credentialAccount.ApplyHeaderOverrides(req.Header)
+	credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	// Get proxy URL
 	proxyURL := ""
@@ -1140,6 +1166,7 @@ func (s *AccountTestService) resolveTestTLSProfile(account *Account) *tlsfingerp
 }
 
 func (s *AccountTestService) doTestRequest(req *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	req = s.guardTestOutboundRequest(req, account)
 	return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.resolveTestTLSProfile(account))
 }
 
@@ -1174,7 +1201,7 @@ func (s *AccountTestService) applyGrokTestRequestHeaders(req *http.Request, acco
 	if account.IsGrokOAuth() && req.URL != nil && isGrokCLIProxyTarget(req.URL.String()) {
 		applyGrokCLIHeaders(req.Header)
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 }
 
 func (s *AccountTestService) observeGrokTestResponse(ctx context.Context, account *Account, resp *http.Response) {
@@ -1834,7 +1861,7 @@ func (s *AccountTestService) testGrokSTT(c *gin.Context, ctx context.Context, ac
 	if account.IsGrokOAuth() {
 		applyGrokCLIHeaders(req.Header)
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	resp, err := s.grokTestDo(req, account)
 	if err != nil {
@@ -1907,14 +1934,14 @@ func (s *AccountTestService) testGrokRealtime(c *gin.Context, ctx context.Contex
 	if account.IsGrokOAuth() {
 		applyGrokCLIHeaders(headers)
 	}
-	account.ApplyHeaderOverrides(headers)
+	account.ApplyHeaderOverrides(ctx, headers)
 
 	dialer := s.grokWSDialer
 	if dialer == nil {
-		dialer = newDefaultOpenAIWSClientDialer()
+		dialer = newOpenAIWSClientDialer(s.cfg)
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, grokRealtimeProbeTimeout)
+	dialCtx, cancel := context.WithTimeout(s.guardTestOutboundContext(ctx, account), grokRealtimeProbeTimeout)
 	defer cancel()
 
 	conn, status, _, dialErr := dialer.Dial(dialCtx, wsURL, headers, s.grokTestProxyURL(account))
@@ -2195,13 +2222,14 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	req.Header.Set("Authorization", "Bearer "+authToken)
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 
+	req = s.guardTestOutboundRequest(req, account)
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) request failed: %s", err.Error()))
@@ -2341,7 +2369,7 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	}
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -2492,6 +2520,7 @@ func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account
 		proxyURL = account.Proxy.URL()
 	}
 
+	req = s.guardTestOutboundRequest(req, account)
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
@@ -3141,13 +3170,14 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	req.Header.Set("Authorization", "Bearer "+authToken)
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 
+	req = s.guardTestOutboundRequest(req, account)
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))

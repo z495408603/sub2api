@@ -128,6 +128,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		}
 		requestIDHeader = idHeader
 
+		upstreamReq = applySelfOperatedAccountOutboundGuard(upstreamReq, account)
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		releaseUpstreamRequestPayload(upstreamReq, resp)
 		if err != nil {
@@ -259,6 +260,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 			})
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
+				ResponseHeaders:        resp.Header.Clone(),
 				ResponseBody:           evBody,
 				RetryableOnSameAccount: PoolModeSameAccountRetry(account, resp.StatusCode, resp.Header, evBody),
 			}

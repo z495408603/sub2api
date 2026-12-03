@@ -385,7 +385,7 @@ func buildOpenAIWSHTTPBridgeFailedEvent(responseID, model string, source []byte,
 	if code == "" {
 		code = "upstream_error"
 	}
-	message := extractOpenAISSEErrorMessage(source)
+	message := extractOpenAISSEErrorMessageRaw(source)
 	if message == "" {
 		message = strings.TrimSpace(fallbackMessage)
 	}
@@ -557,6 +557,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if buildErr != nil {
 			return nil, buildErr
 		}
+		SetActualOpenAIUpstreamEndpoint(c, openAIActualResponsesUpstreamEndpoint(c))
 		resp, err = s.doOpenAIUpstreamWithHeaderCancel(bridgeClientCtx, upstreamReq, proxyURL, account)
 		if err != nil {
 			if clientErr := openAIClientErr(bridgeClientCtx); clientErr != nil {
@@ -628,7 +629,8 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			continue
 		}
 
-		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
+		rawUpstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
+		upstreamMsg := sanitizeUpstreamErrorMessage(rawUpstreamMsg)
 		if upstreamMsg == "" {
 			upstreamMsg = http.StatusText(resp.StatusCode)
 		}
@@ -645,7 +647,17 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if account.Platform != PlatformGrok && (shouldFailover || shouldCooldownOpenAITransientUpstreamError(resp.StatusCode, respBody)) {
 			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, actualModel)
 		}
-		clientError := buildOpenAIWSHTTPBridgeErrorEvent(resp.StatusCode, upstreamMsg)
+		clientStatus := resp.StatusCode
+		clientMsg := rawUpstreamMsg
+		if IsUpstreamFinancialError(resp.StatusCode, respBody) || upstreamFinancialMessage(rawUpstreamMsg) {
+			clientStatus = http.StatusBadGateway
+			clientMsg = UpstreamUnavailableMessage
+		} else if ContextShouldRedactUpstreamErrors(c) {
+			clientMsg = ClientUpstreamErrorMessage(upstreamMsg)
+		} else if clientMsg == "" {
+			clientMsg = http.StatusText(resp.StatusCode)
+		}
+		clientError := buildOpenAIWSHTTPBridgeErrorEvent(clientStatus, clientMsg)
 		if writeErr := writeClientMessage(clientError); writeErr == nil {
 			markOpenAIWSClientVisibleFailure(c, "error", clientError)
 		}
@@ -679,6 +691,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	firstEventType := ""
 	lastEventType := ""
 	upstreamTerminalEvent := ""
+	nonBillableUpstreamError := false
 	sawDone := false
 	wroteDownstream := false
 	pendingClientMessages := make([][]byte, 0, 4)
@@ -711,12 +724,14 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			UpstreamResponseModel:         responseModelObserver.Model(),
 			UpstreamResponseModelConflict: responseModelObserver.Conflict(),
 			UpstreamResponseServiceTier:   responseModelObserver.ServiceTier(),
+			UpstreamEndpoint:              openAIActualResponsesUpstreamEndpoint(c),
 			ServiceTier:                   resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, extractOpenAIServiceTierFromBody(nil, body)),
 			ReasoningEffort:               ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromBody(nil, body, mappedModel, originalModel), body, mappedModel),
 			RequestedReasoningEffort:      CanonicalRequestedReasoningEffort(nil, body, originalModel, mappedModel),
 			Stream:                        reqStream,
 			OpenAIWSMode:                  true,
 			UpstreamTerminalEvent:         upstreamTerminalEvent,
+			NonBillableUpstreamError:      nonBillableUpstreamError,
 			ResponseHeaders:               cloneHeader(resp.Header),
 			Duration:                      time.Since(turnStart),
 			FirstTokenMs:                  firstTokenMs,
@@ -769,7 +784,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		} else if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 			clientMessage = rewritten
 		}
-		clientMessage = clientprivacy.JSON(clientMessage)
+		if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(clientMessage); changed {
+			clientMessage = stripped
+		}
+		if ContextShouldRedactUpstreamErrors(c) {
+			clientMessage = clientprivacy.JSON(clientMessage)
+		}
 		messages := append(pendingClientMessages, clientMessage)
 		pendingClientMessages = nil
 		pendingClientMessageBytes = 0
@@ -836,8 +856,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if openAIWSMessageShouldParseUsage(eventType, upstreamMessage) {
 			parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
 		}
-		if eventType == "error" || eventType == "response.failed" {
-			markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
+		cyberHit := false
+		failedTerminal := openAIWSMessageIsFailedTerminal(eventType, upstreamMessage)
+		if eventType == "error" || eventType == "response.failed" || failedTerminal {
+			cyberHit = markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
 		}
 		imageCounter.AddSSEData(upstreamMessage)
 
@@ -854,7 +876,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		replayCollector.AddEvent(eventType, upstreamMessage)
 
 		var upstreamEventErr error
-		if officialOpenAIResponses && bareErrorPending && (eventType == "response.completed" || eventType == "response.done") {
+		if (eventType == "response.completed" || eventType == "response.done") && !failedTerminal {
+			nonBillableUpstreamError = false
+		}
+		if officialOpenAIResponses && bareErrorPending && (eventType == "response.completed" || eventType == "response.done") && !failedTerminal {
 			// Some upstreams emit a recoverable bare error before the authoritative
 			// successful terminal. Do not replace that terminal with a synthetic
 			// failure or retain side effects from the superseded error.
@@ -862,8 +887,20 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			bareErrorPayload = nil
 			bareErrorMessage = ""
 		}
-		suppressClientMessage := officialOpenAIResponses && bareErrorPending && eventType != "response.failed"
+		suppressClientMessage := officialOpenAIResponses && bareErrorPending && eventType != "response.failed" && !failedTerminal
 		grokModerationRefusal := false
+		if failedTerminal {
+			grokModerationRefusal = IsGrokModerationRefusalFailure(account.Platform, upstreamMessage, nil)
+			nonBillableUpstreamError = !cyberHit && !grokModerationRefusal
+			bareErrorPending = false
+			if grokModerationRefusal {
+				errMessage := extractOpenAISSEErrorMessage(upstreamMessage)
+				if errMessage == "" {
+					errMessage = "upstream error event"
+				}
+				upstreamEventErr = fmt.Errorf("%s %s", grokContentPolicyRejectionPrefix, errMessage)
+			}
+		}
 		if eventType == "error" || eventType == "response.failed" {
 			errMessage := extractOpenAISSEErrorMessage(upstreamMessage)
 			if errMessage == "" {
@@ -890,6 +927,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			if grokModerationRefusal {
 				shouldFailover = false
 			}
+			nonBillableUpstreamError = !cyberHit && !grokModerationRefusal
 			if account.Platform == PlatformGrok && eventType == "error" && !grokModerationRefusal {
 				// A recognized safety event without a protocol HTTP status stays
 				// terminal, but cannot trigger a fee or permanent conversation block.
@@ -935,13 +973,22 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		// 重试。账号状态与终止事件判定（下方 handleOpenAIWSTerminalTransientFailure）
 		// 仍使用未改写的 upstreamMessage。
 		clientMessage := upstreamMessage
-		if eventType == "error" || eventType == "response.failed" {
+		if eventType == "error" || eventType == "response.failed" || failedTerminal {
 			if IsUpstreamFinancialError(0, clientMessage) {
-				clientMessage = redactUpstreamFinancialEvent(clientMessage, eventType)
+				redactType := eventType
+				if redactType != "error" {
+					redactType = "response.failed"
+				}
+				clientMessage = redactUpstreamFinancialEvent(clientMessage, redactType)
 			} else if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 				clientMessage = rewritten
 			}
-			clientMessage = clientprivacy.JSON(clientMessage)
+			if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(clientMessage); changed {
+				clientMessage = stripped
+			}
+			if ContextShouldRedactUpstreamErrors(c) {
+				clientMessage = clientprivacy.JSON(clientMessage)
+			}
 		}
 		if !clientDisconnected && !suppressClientMessage {
 			stageBeforeSemanticOutput := turn == 1 && account.Platform == PlatformOpenAI && !wroteDownstream
@@ -1003,6 +1050,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, n); topUpErr != nil {
 				s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI WS HTTP bridge", topUpErr)
 				_ = resp.Body.Close()
+				nonBillableUpstreamError = false
 				result := resultWithUsage()
 				applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput, body, incompleteOpenAIWSTurn{
 					mode:       "http_bridge",
@@ -1022,6 +1070,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			// upstream had produced from an estimate.
 			_ = resp.Body.Close()
 			result := resultWithUsage()
+			if !bareErrorPending || turnOutput.HasContent() {
+				result.NonBillableUpstreamError = false
+			}
 			applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput, body, incompleteOpenAIWSTurn{
 				mode:       "http_bridge",
 				model:      mappedModel,

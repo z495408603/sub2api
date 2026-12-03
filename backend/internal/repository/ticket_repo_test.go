@@ -304,9 +304,11 @@ func TestTicketRepositoryReplyRollsBackStatusAndEvent(t *testing.T) {
 func TestTicketRepositoryStatsUsesShanghaiDayAndUTCReset(t *testing.T) {
 	for _, canCreate := range []bool{false, true} {
 		r, mock := ticketSQLMock(t)
-		mock.ExpectQuery(`SELECT COUNT\(\*\),.*m.author_role = 'admin'.*FROM support_tickets t WHERE t.user_id = \$1`).WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"total", "open", "progress", "waiting", "resolved", "closed", "unread"}).AddRow(2, 0, 0, 0, 1, 1, 1))
 		midnight := time.Date(2026, 9, 25, 0, 0, 0, 0, time.FixedZone("CST", 8*3600))
-		mock.ExpectQuery(`SELECT NOT EXISTS .*creation_day = \(statement_timestamp\(\) AT TIME ZONE 'Asia/Shanghai'\)::date`).WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"can_create", "next"}).AddRow(canCreate, midnight))
+		mock.ExpectQuery(`SELECT COUNT\(\*\),.*t\.last_message_id > t\.user_read_id AND EXISTS .*m.author_role = 'admin'.*creation_day = \(statement_timestamp\(\) AT TIME ZONE 'Asia/Shanghai'\)::date.*FROM support_tickets t WHERE t.user_id = \$1`).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"total", "open", "progress", "waiting", "resolved", "closed", "unread", "can_create", "next"}).
+				AddRow(2, 0, 0, 0, 1, 1, 1, canCreate, midnight))
 		stats, err := r.Stats(context.Background(), ticketSQLActor)
 		require.NoError(t, err)
 		require.Equal(t, canCreate, stats.CanCreate)
@@ -387,10 +389,10 @@ func TestTicketRepositoryUnreadListFilterMatchesActorRole(t *testing.T) {
 			r, mock := ticketSQLMock(t)
 			actor := service.TicketActor{UserID: 7, Admin: admin}
 			scope := `t.user_id = \$1`
-			unread := `EXISTS \(SELECT 1 FROM support_ticket_messages m WHERE m.ticket_id = t.id AND m.kind = 'reply' AND m.author_role = 'admin' AND m.id > t.user_read_id\)`
+			unread := `t\.last_message_id > t\.user_read_id AND EXISTS \(SELECT 1 FROM support_ticket_messages m WHERE m.ticket_id = t.id AND m.kind = 'reply' AND m.author_role = 'admin' AND m.id > t.user_read_id\)`
 			if admin {
 				scope = "TRUE"
-				unread = `EXISTS \(SELECT 1 FROM support_ticket_messages m WHERE m.ticket_id = t.id AND m.kind = 'reply' AND m.author_role = 'user' AND m.id > t.admin_read_id\)`
+				unread = `t\.last_message_id > t\.admin_read_id AND EXISTS \(SELECT 1 FROM support_ticket_messages m WHERE m.ticket_id = t.id AND m.kind = 'reply' AND m.author_role = 'user' AND m.id > t.admin_read_id\)`
 			}
 			count := mock.ExpectQuery(`SELECT COUNT\(\*\).*WHERE ` + scope + ` AND ` + unread)
 			list := mock.ExpectQuery(`SELECT t.id,.*WHERE ` + scope + ` AND ` + unread + `.*ORDER BY t.updated_at DESC, t.id DESC LIMIT .* OFFSET`)
@@ -415,10 +417,10 @@ func TestTicketRepositoryAttachmentsLifecycleAndIsolation(t *testing.T) {
 	// UploadAttachment enforces rate limit, cleans expired orphans, checks pending quota, and inserts.
 	t.Run("upload", func(t *testing.T) {
 		r, mock := ticketSQLMock(t)
+		mock.ExpectExec("DELETE FROM support_ticket_attachments.*FOR UPDATE SKIP LOCKED").WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectBegin()
 		mock.ExpectQuery("INSERT INTO support_ticket_rate_limits.*RETURNING count").WithArgs(int64(7), "write", 20).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-		mock.ExpectExec("DELETE FROM support_ticket_attachments.*FOR UPDATE SKIP LOCKED").WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM support_ticket_attachments").WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
+		mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM support_ticket_attachments.*created_at >= clock_timestamp\\(\\) - INTERVAL '24 hours'").WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
 		mock.ExpectQuery("INSERT INTO support_ticket_attachments").
 			WithArgs(int64(7), "shot.png", "image/png", 4, 2, 2, "abc", []byte{1, 2, 3, 4}).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(55, ticketSQLTime))
@@ -434,10 +436,10 @@ func TestTicketRepositoryAttachmentsLifecycleAndIsolation(t *testing.T) {
 	// UploadAttachment rejects when uploader exceeds pending unattached cap.
 	t.Run("pending_cap", func(t *testing.T) {
 		r, mock := ticketSQLMock(t)
+		mock.ExpectExec("DELETE FROM support_ticket_attachments.*FOR UPDATE SKIP LOCKED").WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectBegin()
 		mock.ExpectQuery("INSERT INTO support_ticket_rate_limits.*RETURNING count").WithArgs(int64(7), "write", 20).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-		mock.ExpectExec("DELETE FROM support_ticket_attachments.*FOR UPDATE SKIP LOCKED").WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM support_ticket_attachments").WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(service.TicketMaxPendingAttachmentsPerUser))
+		mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM support_ticket_attachments.*created_at >= clock_timestamp\\(\\) - INTERVAL '24 hours'").WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(service.TicketMaxPendingAttachmentsPerUser))
 		mock.ExpectRollback()
 
 		_, err := r.UploadAttachment(context.Background(), ticketSQLActor, service.TicketAttachmentRecord{FileName: "shot.png", ContentType: "image/png", SizeBytes: 4, Width: 2, Height: 2, SHA256: "abc", Data: []byte{1, 2, 3, 4}})

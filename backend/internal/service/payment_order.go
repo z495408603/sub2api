@@ -21,6 +21,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/shopspring/decimal"
+	"golang.org/x/sync/errgroup"
 )
 
 // --- Order Creation ---
@@ -178,9 +179,35 @@ func (s *PaymentService) validateSubOrder(ctx context.Context, req CreateOrderRe
 }
 
 func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderRequest, user *User, plan *dbent.SubscriptionPlan, cfg *PaymentConfig, orderAmount, limitAmount, feeRate, payAmount float64, sel *payment.InstanceSelection) (*dbent.PaymentOrder, error) {
+	var lastErr error
+	for attempt := 0; attempt < payment.MaxOrderIDAllocationAttempts; attempt++ {
+		order, orderID, outTradeNo, err := s.createOrderInSingleTx(ctx, req, user, plan, cfg, orderAmount, limitAmount, feeRate, payAmount, sel)
+		if err == nil {
+			return order, nil
+		}
+		lastErr = err
+		if !dbent.IsConstraintError(err) || attempt+1 >= payment.MaxOrderIDAllocationAttempts {
+			return nil, err
+		}
+		// Only retry when the rolled-back insert raced against another order
+		// claiming the same random primary key or out_trade_no.
+		collided, checkErr := s.entClient.PaymentOrder.Query().Where(
+			paymentorder.Or(
+				paymentorder.IDEQ(orderID),
+				paymentorder.OutTradeNoEQ(outTradeNo),
+			),
+		).Exist(ctx)
+		if checkErr != nil || !collided {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func (s *PaymentService) createOrderInSingleTx(ctx context.Context, req CreateOrderRequest, user *User, plan *dbent.SubscriptionPlan, cfg *PaymentConfig, orderAmount, limitAmount, feeRate, payAmount float64, sel *payment.InstanceSelection) (*dbent.PaymentOrder, int64, string, error) {
 	tx, err := s.entClient.Tx(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("begin transaction: %w", err)
+		return nil, 0, "", fmt.Errorf("begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	// The pending/daily checks are read-then-write. Serialize every order
@@ -188,23 +215,28 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 	// the previous one commits; the transaction-scoped lock is released on
 	// commit/rollback and different users hash to different keys.
 	if err := lockPaymentOrderCreateForUser(ctx, s.entClient, tx, req.UserID); err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	if err := s.checkPendingLimit(ctx, tx, req.UserID, cfg.MaxPendingOrders); err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	if err := s.checkDailyLimit(ctx, tx, req.UserID, limitAmount, cfg.DailyLimit); err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	tm := cfg.OrderTimeoutMin
 	if tm <= 0 {
 		tm = defaultOrderTimeoutMin
 	}
 	exp := time.Now().Add(time.Duration(tm) * time.Minute)
+	orderID, err := s.allocateOrderID(ctx, tx)
+	if err != nil {
+		return nil, 0, "", err
+	}
 	outTradeNo, err := s.allocateOutTradeNo(ctx, tx)
 	if err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
+	code := fmt.Sprintf("PAY-%d-%d", orderID, time.Now().UnixNano()%100000)
 	providerSnapshot := buildPaymentOrderProviderSnapshot(sel, req)
 	selectedInstanceID := ""
 	selectedProviderKey := ""
@@ -213,6 +245,7 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 		selectedProviderKey = strings.TrimSpace(sel.ProviderKey)
 	}
 	b := tx.PaymentOrder.Create().
+		SetID(orderID).
 		SetUserID(req.UserID).
 		SetUserEmail(user.Email).
 		SetUserName(user.Username).
@@ -220,7 +253,7 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 		SetAmount(orderAmount).
 		SetPayAmount(payAmount).
 		SetFeeRate(feeRate).
-		SetRechargeCode("").
+		SetRechargeCode(code).
 		SetOutTradeNo(outTradeNo).
 		SetPaymentType(req.PaymentType).
 		SetPaymentTradeNo("").
@@ -249,17 +282,36 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 	}
 	order, err := b.Save(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("create order: %w", err)
-	}
-	code := fmt.Sprintf("PAY-%d-%d", order.ID, time.Now().UnixNano()%100000)
-	order, err = tx.PaymentOrder.UpdateOneID(order.ID).SetRechargeCode(code).Save(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("set recharge code: %w", err)
+		return nil, orderID, outTradeNo, fmt.Errorf("create order: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit order transaction: %w", err)
+		return nil, orderID, outTradeNo, fmt.Errorf("commit order transaction: %w", err)
 	}
-	return order, nil
+	return order, orderID, outTradeNo, nil
+}
+
+func (s *PaymentService) nextOrderID() (int64, error) {
+	if s != nil && s.orderIDGen != nil {
+		return s.orderIDGen()
+	}
+	return payment.GenerateRandomOrderID()
+}
+
+func (s *PaymentService) allocateOrderID(ctx context.Context, tx *dbent.Tx) (int64, error) {
+	for attempt := 0; attempt < payment.MaxOrderIDAllocationAttempts; attempt++ {
+		candidate, err := s.nextOrderID()
+		if err != nil {
+			return 0, err
+		}
+		exists, err := tx.PaymentOrder.Query().Where(paymentorder.IDEQ(candidate)).Exist(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("check order id uniqueness: %w", err)
+		}
+		if !exists {
+			return candidate, nil
+		}
+	}
+	return 0, fmt.Errorf("generate unique order id: exhausted %d attempts", payment.MaxOrderIDAllocationAttempts)
 }
 
 func (s *PaymentService) allocateOutTradeNo(ctx context.Context, tx *dbent.Tx) (string, error) {
@@ -524,17 +576,37 @@ func (s *PaymentService) canonicalizeOrderReturnURL(ctx context.Context, req Cre
 // tryCanonicalizeActiveSubsiteReturnURL permits an HTTPS return URL pointing to
 // /payment/result on a verified active subsite domain belonging to the current
 // verified subsite tenant or the paying user's attributed subsite.
+// When raw is empty or the relative default /payment/result on an active subsite,
+// it defaults to https://<verified-subsite-domain>/payment/result instead of leaking
+// the main site's frontend_url.
 // Rejects control chars, backslashes, credentials, queries, HTTP downgrade, and
 // unverified/inactive domains.
 func (s *PaymentService) tryCanonicalizeActiveSubsiteReturnURL(ctx context.Context, raw string, user *User) (string, bool, error) {
 	if hasUnsafePaymentRedirectChars(raw) {
 		return "", false, infraerrors.BadRequest("INVALID_RETURN_URL", "return_url contains invalid characters")
 	}
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if s == nil || s.subsiteService == nil {
 		return "", false, nil
 	}
-	if s == nil || s.subsiteService == nil {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == paymentResultReturnPath {
+		if reqTenant, ok := SubsiteTenantFromContext(ctx); ok && reqTenant != nil && reqTenant.IsActive() {
+			userBelongsToOtherSubsite := user != nil && user.SubsiteID != nil && *user.SubsiteID > 0 && *user.SubsiteID != reqTenant.ID
+			if !userBelongsToOtherSubsite {
+				if normDomain, err := NormalizeSubsiteDomain(reqTenant.Domain); err == nil {
+					if resolved, err := s.subsiteService.ResolveActiveTenantByDomain(ctx, normDomain); err == nil && resolved != nil && resolved.IsActive() && resolved.ID == reqTenant.ID {
+						return "https://" + resolved.Domain + paymentResultReturnPath, true, nil
+					}
+				}
+			}
+		}
+		if user != nil && user.SubsiteID != nil && *user.SubsiteID > 0 && !user.IsAdmin() {
+			if tenant, ok := s.subsiteService.GetActiveTenantByID(ctx, *user.SubsiteID); ok && tenant != nil && tenant.IsActive() {
+				if normDomain, err := NormalizeSubsiteDomain(tenant.Domain); err == nil {
+					return "https://" + normDomain + paymentResultReturnPath, true, nil
+				}
+			}
+		}
 		return "", false, nil
 	}
 	parsed, err := url.Parse(raw)
@@ -592,7 +664,7 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 		return nil, infraerrors.ServiceUnavailable("PAYMENT_PROVIDER_MISCONFIGURED", "provider_misconfigured").
 			WithMetadata(map[string]string{"provider": sel.ProviderKey, "instance_id": sel.InstanceID})
 	}
-	subject := s.buildPaymentSubject(plan, limitAmount, cfg, sel)
+	subject := s.buildPaymentSubjectForOrder(ctx, order, plan, limitAmount, cfg, sel)
 	outTradeNo := order.OutTradeNo
 	resumeToken := ""
 	if resume := s.paymentResume(); resume != nil {
@@ -738,6 +810,49 @@ func selectedInstanceSupportedTypes(sel *payment.InstanceSelection) string {
 }
 
 func (s *PaymentService) buildPaymentSubject(plan *dbent.SubscriptionPlan, limitAmount float64, cfg *PaymentConfig, sel *payment.InstanceSelection) string {
+	return s.buildPaymentSubjectForOrder(context.Background(), nil, plan, limitAmount, cfg, sel)
+}
+
+func (s *PaymentService) resolveActiveSubsiteTenantForPayment(ctx context.Context, order *dbent.PaymentOrder) *SubsiteTenant {
+	if order != nil && order.SubsiteID != nil && *order.SubsiteID > 0 {
+		if s != nil && s.subsiteService != nil {
+			if tenant, ok := s.subsiteService.GetActiveTenantByID(ctx, *order.SubsiteID); ok && tenant != nil && tenant.IsActive() {
+				return tenant
+			}
+		}
+		if reqTenant, ok := SubsiteTenantFromContext(ctx); ok && reqTenant != nil && reqTenant.IsActive() && reqTenant.ID == *order.SubsiteID {
+			return reqTenant
+		}
+	}
+	if reqTenant, ok := SubsiteTenantFromContext(ctx); ok && reqTenant != nil && reqTenant.IsActive() {
+		return reqTenant
+	}
+	return nil
+}
+
+func (s *PaymentService) buildPaymentSubjectForOrder(ctx context.Context, order *dbent.PaymentOrder, plan *dbent.SubscriptionPlan, limitAmount float64, cfg *PaymentConfig, sel *payment.InstanceSelection) string {
+	subsiteTenant := s.resolveActiveSubsiteTenantForPayment(ctx, order)
+	if subsiteTenant != nil {
+		brand := subsiteTenant.DisplayName()
+		if brand == "" {
+			brand = defaultSiteName
+		}
+		if plan != nil {
+			productName := strings.TrimSpace(plan.ProductName)
+			if productName == "" {
+				productName = brand + " Subscription " + plan.Name
+			}
+			// Never prepend/append main-site ProductNamePrefix/Suffix onto subsite orders.
+			return productName
+		}
+		currency := payment.DefaultPaymentCurrency
+		if sel != nil {
+			currency = paymentProviderConfigCurrency(sel.ProviderKey, sel.Config)
+		}
+		amountStr := payment.FormatAmountForCurrency(limitAmount, currency)
+		return brand + " " + amountStr + " " + currency
+	}
+
 	if plan != nil {
 		productName := plan.ProductName
 		if productName == "" {
@@ -906,7 +1021,7 @@ func (s *PaymentService) getWeChatPaymentOAuthCredential(ctx context.Context) (s
 			"wechat in-app payment requires a complete WeChat MP OAuth credential",
 		)
 	}
-	cfg, err := (&SettingService{settingRepo: s.configService.settingRepo}).GetWeChatConnectOAuthConfig(ctx)
+	cfg, err := (&SettingService{settingRepo: s.configService.settingRepo}).GetPlatformWeChatConnectOAuthConfig(ctx)
 	appID := strings.TrimSpace(cfg.AppIDForMode("mp"))
 	appSecret := strings.TrimSpace(cfg.AppSecretForMode("mp"))
 	if err != nil || !cfg.SupportsMode("mp") || appID == "" || appSecret == "" {
@@ -1062,6 +1177,9 @@ func (s *PaymentService) GetOrderByID(ctx context.Context, orderID int64) (*dben
 }
 
 func (s *PaymentService) GetUserOrders(ctx context.Context, userID int64, p OrderListParams) ([]*dbent.PaymentOrder, int, error) {
+	if s == nil || s.entClient == nil {
+		return nil, 0, errors.New("payment service is not initialized")
+	}
 	q := s.entClient.PaymentOrder.Query().Where(paymentorder.UserIDEQ(userID))
 	if p.Status != "" {
 		q = q.Where(paymentorder.StatusEQ(p.Status))
@@ -1072,20 +1190,51 @@ func (s *PaymentService) GetUserOrders(ctx context.Context, userID int64, p Orde
 	if p.PaymentType != "" {
 		q = q.Where(paymentorder.PaymentTypeEQ(p.PaymentType))
 	}
-	total, err := q.Clone().Count(ctx)
-	if err != nil {
-		return nil, 0, fmt.Errorf("count user orders: %w", err)
-	}
 	ps, pg := applyPagination(p.PageSize, p.Page)
-	orders, err := q.Order(dbent.Desc(paymentorder.FieldCreatedAt)).Limit(ps).Offset((pg - 1) * ps).All(ctx)
-	if err != nil {
-		return nil, 0, fmt.Errorf("query user orders: %w", err)
+	listQ := q.Clone().Order(dbent.Desc(paymentorder.FieldCreatedAt), dbent.Desc(paymentorder.FieldID)).Limit(ps).Offset((pg - 1) * ps)
+	if !canParallelizePaymentClient(ctx, s.entClient) {
+		total, err := q.Clone().Count(ctx)
+		if err != nil {
+			return nil, 0, fmt.Errorf("count user orders: %w", err)
+		}
+		orders, err := listQ.All(ctx)
+		if err != nil {
+			return nil, 0, fmt.Errorf("query user orders: %w", err)
+		}
+		return orders, total, nil
+	}
+	var (
+		total  int
+		orders []*dbent.PaymentOrder
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		total, err = q.Clone().Count(gctx)
+		if err != nil {
+			return fmt.Errorf("count user orders: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		var err error
+		orders, err = listQ.All(gctx)
+		if err != nil {
+			return fmt.Errorf("query user orders: %w", err)
+		}
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return nil, 0, err
 	}
 	return orders, total, nil
 }
 
 // AdminListOrders returns a paginated list of orders. If userID > 0, filters by user.
 func (s *PaymentService) AdminListOrders(ctx context.Context, userID int64, p OrderListParams) ([]*dbent.PaymentOrder, int, error) {
+	if s == nil || s.entClient == nil {
+		return nil, 0, errors.New("payment service is not initialized")
+	}
 	q := s.entClient.PaymentOrder.Query()
 	if userID > 0 {
 		q = q.Where(paymentorder.UserIDEQ(userID))
@@ -1112,14 +1261,42 @@ func (s *PaymentService) AdminListOrders(ctx context.Context, userID int64, p Or
 	if p.EndTime != nil {
 		q = q.Where(paymentorder.CreatedAtLT(*p.EndTime))
 	}
-	total, err := q.Clone().Count(ctx)
-	if err != nil {
-		return nil, 0, fmt.Errorf("count admin orders: %w", err)
-	}
 	ps, pg := applyPagination(p.PageSize, p.Page)
-	orders, err := q.Order(dbent.Desc(paymentorder.FieldCreatedAt)).Limit(ps).Offset((pg - 1) * ps).All(ctx)
-	if err != nil {
-		return nil, 0, fmt.Errorf("query admin orders: %w", err)
+	listQ := q.Clone().Order(dbent.Desc(paymentorder.FieldCreatedAt), dbent.Desc(paymentorder.FieldID)).Limit(ps).Offset((pg - 1) * ps)
+	if !canParallelizePaymentClient(ctx, s.entClient) {
+		total, err := q.Clone().Count(ctx)
+		if err != nil {
+			return nil, 0, fmt.Errorf("count admin orders: %w", err)
+		}
+		orders, err := listQ.All(ctx)
+		if err != nil {
+			return nil, 0, fmt.Errorf("query admin orders: %w", err)
+		}
+		return orders, total, nil
+	}
+	var (
+		total  int
+		orders []*dbent.PaymentOrder
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		total, err = q.Clone().Count(gctx)
+		if err != nil {
+			return fmt.Errorf("count admin orders: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		var err error
+		orders, err = listQ.All(gctx)
+		if err != nil {
+			return fmt.Errorf("query admin orders: %w", err)
+		}
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return nil, 0, err
 	}
 	return orders, total, nil
 }

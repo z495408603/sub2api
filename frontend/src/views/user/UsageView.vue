@@ -27,9 +27,19 @@
               @change="onDateRangeChange"
             />
           </div>
+          <div
+            v-if="teamsEnabled && teamsStore && teamsStore.myTeams.length > 0 && activeTab !== 'errors'"
+            class="flex items-center gap-2"
+            data-test="usage-team-scope"
+          >
+            <span class="text-sm font-medium text-muted">{{ t('teams.adapters.scopeLabel') }}</span>
+            <div class="min-w-40 w-auto sm:w-48">
+              <Select v-model="selectedTeamId" :options="teamScopeOptions" @change="onTeamScopeChange" />
+            </div>
+          </div>
           <div class="ml-auto flex items-center gap-2">
             <span class="text-sm font-medium text-muted">{{ t('admin.dashboard.granularity') }}</span>
-            <div class="min-w-28 w-auto sm:w-32">
+            <div class="min-w-32 w-auto sm:w-36">
               <Select v-model="granularity" :options="granularityOptions" @change="loadChartData" />
             </div>
           </div>
@@ -118,7 +128,7 @@
           <UFormField :label="t('admin.usage.requestId')">
             <UInput v-model="filters.request_id" type="text" name="usage-request-id" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" size="lg" class="w-full" :ui="{ base: 'py-[11px]' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyRequestIdFilter" @keyup.enter="applyRequestIdFilter" />
           </UFormField>
-          <UFormField :label="t('usage.apiKeyFilter')">
+          <UFormField v-if="selectedTeamId === null || teamApiKeys.length > 0" :label="t('usage.apiKeyFilter')">
             <Select v-model="filters.api_key_id" :options="apiKeyOptions" @change="applyFilters" />
           </UFormField>
           <UFormField :label="t('usage.model')">
@@ -283,8 +293,11 @@
 import '@/styles/console-workspace.css'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { getActivePinia } from 'pinia'
 import { useAppStore } from '@/stores/app'
+import { useTeamsStore } from '@/stores/teams'
 import { keysAPI, usageAPI, userGroupsAPI } from '@/api'
+import { teamsAPI } from '@/api/teams'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
@@ -317,10 +330,23 @@ import type {
   UserErrorRequest,
 } from '@/types'
 import type { Column } from '@/components/common/types'
+import type { TeamAPIKey } from '@/types/teams'
 import { COMMON_ERROR_STATUS_CODES } from '@/utils/errorBadges'
 
 const { t } = useI18n()
 const appStore = useAppStore()
+const teamsStore = getActivePinia() ? useTeamsStore() : null
+const teamsEnabled = computed(() => appStore.cachedPublicSettings?.teams_enabled !== false)
+const selectedTeamId = ref<number | null>(null)
+const teamScopeOptions = computed<SelectOption[]>(() => [
+  { value: null, label: t('teams.adapters.scopePersonal'), icon: 'i-lucide-user' },
+  ...(teamsStore?.myTeams ?? []).map((team) => ({
+    value: team.id,
+    label: t('teams.adapters.scopeTeamOption', { name: team.name }),
+    icon: 'i-lucide-users-round',
+    iconClass: 'text-primary',
+  })),
+])
 const chartAnimationDuration = 0
 
 type DistributionMetric = 'tokens' | 'actual_cost'
@@ -376,11 +402,22 @@ const errorModelOptions = computed<SelectOption[]>(() => {
   return opts
 })
 
+const errorCategoryIcons: Record<string, { icon: string; iconClass?: string }> = {
+  auth: { icon: 'i-lucide-lock' },
+  rate_limit: { icon: 'i-lucide-gauge', iconClass: 'text-amber-500' },
+  quota: { icon: 'i-lucide-wallet' },
+  invalid_request: { icon: 'i-lucide-file-warning' },
+  model_not_found: { icon: 'i-lucide-search-x' },
+  service_unavailable: { icon: 'i-lucide-server-off', iconClass: 'text-amber-500' },
+  upstream: { icon: 'i-lucide-cloud-off' },
+  internal: { icon: 'i-lucide-bug', iconClass: 'text-error' },
+  cyber: { icon: 'i-lucide-shield-ban', iconClass: 'text-error' },
+}
 const errorCategoryCodes = ['auth', 'rate_limit', 'quota', 'invalid_request', 'model_not_found', 'service_unavailable', 'upstream', 'internal', 'cyber']
 
 const errorCategoryOptions = computed<SelectOption[]>(() => [
-  { value: '', label: t('usage.errors.allCategories') },
-  ...errorCategoryCodes.map((c) => ({ value: c, label: t('usage.errors.categories.' + c) })),
+  { value: '', label: t('usage.errors.allCategories'), icon: 'i-lucide-layers' },
+  ...errorCategoryCodes.map((c) => ({ value: c, label: t('usage.errors.categories.' + c), ...errorCategoryIcons[c] })),
 ])
 
 // 状态码候选用固定常用列表(与管理端 UsageFilters 共用常量),不受当前页数据限制:
@@ -491,44 +528,50 @@ const sortState = reactive({
 })
 
 const granularityOptions = computed<SelectOption[]>(() => [
-  { value: 'day', label: t('admin.dashboard.day') },
-  { value: 'hour', label: t('admin.dashboard.hour') },
+  { value: 'day', label: t('admin.dashboard.day'), icon: 'i-lucide-calendar-days' },
+  { value: 'hour', label: t('admin.dashboard.hour'), icon: 'i-lucide-clock' },
 ])
 const requestTypeOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('admin.usage.allTypes') },
-  { value: 'ws_v2', label: t('usage.ws') },
-  { value: 'live', label: t('usage.live') },
-  { value: 'stream', label: t('usage.stream') },
-  { value: 'sync', label: t('usage.sync') },
+  { value: null, label: t('admin.usage.allTypes'), icon: 'i-lucide-layers' },
+  { value: 'ws_v2', label: t('usage.ws'), icon: 'i-lucide-cable' },
+  { value: 'live', label: t('usage.live'), icon: 'i-lucide-radio' },
+  { value: 'stream', label: t('usage.stream'), icon: 'i-lucide-waves' },
+  { value: 'sync', label: t('usage.sync'), icon: 'i-lucide-arrow-left-right' },
 ])
 const compactionOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('usage.allCompactionTypes') },
-  { value: true, label: t('usage.compactionOnly') },
+  { value: null, label: t('usage.allCompactionTypes'), icon: 'i-lucide-layers' },
+  { value: true, label: t('usage.compactionOnly'), icon: 'i-lucide-minimize-2' },
 ])
 const billingTypeOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('admin.usage.allBillingTypes') },
-  { value: 0, label: t('admin.usage.billingTypeBalance') },
-  { value: 1, label: t('admin.usage.billingTypeSubscription') },
+  { value: null, label: t('admin.usage.allBillingTypes'), icon: 'i-lucide-layers' },
+  { value: 0, label: t('admin.usage.billingTypeBalance'), icon: 'i-lucide-wallet' },
+  { value: 1, label: t('admin.usage.billingTypeSubscription'), icon: 'i-lucide-credit-card' },
 ])
 const billingModeOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('admin.usage.allBillingModes') },
-  { value: 'token', label: t('admin.usage.billingModeToken') },
-  { value: 'per_request', label: t('admin.usage.billingModePerRequest') },
-  { value: 'image', label: t('admin.usage.billingModeImage') },
-  { value: 'video', label: t('admin.usage.billingModeVideo') },
+  { value: null, label: t('admin.usage.allBillingModes'), icon: 'i-lucide-layers' },
+  { value: 'token', label: t('admin.usage.billingModeToken'), icon: 'i-lucide-coins' },
+  { value: 'per_request', label: t('admin.usage.billingModePerRequest'), icon: 'i-lucide-hash' },
+  { value: 'image', label: t('admin.usage.billingModeImage'), icon: 'i-lucide-image' },
+  { value: 'video', label: t('admin.usage.billingModeVideo'), icon: 'i-lucide-video' },
 ])
 
 const apiKeys = ref<ApiKey[]>([])
+const teamApiKeys = ref<TeamAPIKey[]>([])
+let teamKeysReqSeq = 0
 const groups = ref<Group[]>([])
 const modelOptionValues = ref<string[]>([])
 
+const scopedApiKeys = computed<ApiKey[]>(() =>
+  selectedTeamId.value !== null ? teamApiKeys.value : apiKeys.value,
+)
+
 const apiKeyOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('usage.allApiKeys') },
-  ...apiKeys.value.map((key) => ({ value: key.id, label: key.name })),
+  ...scopedApiKeys.value.map((key) => ({ value: key.id, label: key.name })),
 ])
 const groupOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('admin.usage.allGroups') },
-  ...groups.value.map((group) => ({ value: group.id, label: group.name })),
+  { value: null, label: t('admin.usage.allGroups'), icon: 'i-lucide-layers' },
+  ...groups.value.map((group) => ({ value: group.id, label: group.name, platformIcon: group.platform })),
 ])
 const modelOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('admin.usage.allModels') },
@@ -541,6 +584,7 @@ const normalizedFilters = computed<UsageQueryParams>(() => {
   const { request_id: _ignoredRequestId, ...rest } = filters.value
   return {
     ...rest,
+    ...(selectedTeamId.value ? { team_id: selectedTeamId.value } : {}),
     start_date: startDate.value,
     end_date: endDate.value,
     stream: legacyStream === null ? undefined : legacyStream,
@@ -759,10 +803,80 @@ const refreshData = () => {
   if (activeTab.value === 'errors') void loadErrors()
 }
 
+const loadScopedTeamKeys = async (teamId: number) => {
+  const seq = ++teamKeysReqSeq
+  try {
+    const firstPage = await teamsAPI.listTeamAPIKeys(teamId, { page: 1, page_size: 100 })
+    if (seq !== teamKeysReqSeq || selectedTeamId.value !== teamId) return
+    const keys = [...(firstPage?.items ?? [])]
+    const totalPages = firstPage?.pages ?? 1
+    for (let page = 2; page <= totalPages && keys.length > 0; page++) {
+      const response = await teamsAPI.listTeamAPIKeys(teamId, { page, page_size: 100 })
+      if (seq !== teamKeysReqSeq || selectedTeamId.value !== teamId) return
+      if (!response?.items?.length) break
+      keys.push(...response.items)
+    }
+    teamApiKeys.value = keys
+  } catch (error) {
+    if (seq !== teamKeysReqSeq || selectedTeamId.value !== teamId) return
+    console.error('Failed to load team API keys:', error)
+    teamApiKeys.value = []
+  }
+}
+
+const clearUsageStateForScopeSwitch = () => {
+  abortController?.abort()
+  logsGeneration += 1
+  summaryReqSeq += 1
+  statsReqSeq += 1
+  modelStatsReqSeq += 1
+  chartReqSeq += 1
+  inflightGeneration += 1
+  teamKeysReqSeq += 1
+
+  filters.value.api_key_id = undefined
+  filters.value.model = undefined
+  modelOptionValues.value = []
+  teamApiKeys.value = []
+
+  usageStats.value = null
+  usageLogs.value = []
+  pagination.total = 0
+  trendData.value = []
+  requestedModelStats.value = []
+  groupStats.value = []
+  inboundEndpointStats.value = []
+  upstreamEndpointStats.value = []
+  endpointPathStats.value = []
+
+  inflightLoading.value = false
+  inflightLoaded.value = false
+  inflightError.value = ''
+  inflightRows.value = []
+  inflightTotal.value = 0
+  inflightPage.value = 1
+}
+
+const onTeamScopeChange = () => {
+  clearUsageStateForScopeSwitch()
+  if (selectedTeamId.value !== null) {
+    void loadScopedTeamKeys(selectedTeamId.value)
+  }
+  applyFilters()
+  if (inflightOpen.value) {
+    void loadInflight(false)
+  }
+}
+
 const resetFilters = () => {
+  const wasTeamScoped = selectedTeamId.value !== null
   const range = getLast24HoursRangeDates()
   startDate.value = range.start
   endDate.value = range.end
+  selectedTeamId.value = null
+  if (wasTeamScoped) {
+    clearUsageStateForScopeSwitch()
+  }
   filters.value = {
     start_date: range.start,
     end_date: range.end,
@@ -773,6 +887,9 @@ const resetFilters = () => {
   }
   granularity.value = getGranularityForRange(range.start, range.end)
   applyFilters()
+  if (wasTeamScoped && inflightOpen.value) {
+    void loadInflight(false)
+  }
   if (activeTab.value === 'errors') {
     errorFilter.value = { model: '', category: '', api_key_id: null, status_code: null, request_id: '' }
     applyErrorFilters()
@@ -859,8 +976,26 @@ const exportToCSV = async () => {
   try {
     const { signal } = controller
     const exportParams = buildUsageListParams(1, 100)
+    // Only request cursor_mode on page 1 (or when advancing an explicit cursor). If any node in a
+    // mixed-version rollout answers without has_more, drop cursor_mode for subsequent offset pages
+    // so new nodes never reject page>1 + cursor_mode=true with 400 Bad Request.
+    let preferCursorMode = true
     const allLogs = await collectUsageForExport(
-      (page, pageSize) => usageAPI.query({ ...exportParams, page, page_size: pageSize }, { signal }),
+      async (page, pageSize, cursor) => {
+        const useCursor = cursor !== undefined || (preferCursorMode && page === 1)
+        const res = await usageAPI.query(
+          cursor !== undefined
+            ? { ...exportParams, page: undefined, page_size: pageSize, cursor_mode: true, cursor }
+            : useCursor
+              ? { ...exportParams, page, page_size: pageSize, cursor_mode: true }
+              : { ...exportParams, page, page_size: pageSize },
+          { signal },
+        )
+        if (useCursor && typeof res?.has_more !== 'boolean') {
+          preferCursorMode = false
+        }
+        return res
+      },
       signal,
       (waiting) => { exportWaiting.value = waiting },
     )
@@ -1202,6 +1337,9 @@ onMounted(() => {
   window.addEventListener('resize', handleColumnDropdownReposition)
   window.addEventListener('scroll', handleColumnDropdownReposition, true)
   void loadFilterOptions()
+  if (teamsEnabled.value && teamsStore) {
+    void teamsStore.fetchMyTeams().catch(() => {})
+  }
   refreshData()
 })
 

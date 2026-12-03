@@ -178,8 +178,12 @@ import {
   loadAffiliateReferralCode,
   oauthAffiliatePayload
 } from '@/utils/oauthAffiliate'
-import { completeSubsiteHandoffIfNeeded } from '@/utils/oauthCallback'
+import {
+  completeSubsiteHandoffIfNeeded,
+  maybePerformSubsiteHandoff
+} from '@/utils/oauthCallback'
 import { sanitizeRedirectPath } from '@/utils/url'
+import { resolveSiteDisplayName } from '@/utils/siteBrand'
 
 const { t, locale } = useI18n()
 
@@ -219,12 +223,18 @@ type PendingAuthSessionSummary = {
 }
 type PendingOAuthCreateAccountResponse = {
   auth_result?: string
-  access_token: string
+  access_token?: string
   refresh_token?: string
   expires_in?: number
   token_type?: string
+  session_managed?: boolean
   provider?: string
   redirect?: string
+  subsite_domain?: string
+  subsite_callback_url?: string
+  subsite_handoff_url?: string
+  subsite_ticket?: string
+  callback_url?: string
 }
 
 const email = ref<string>('')
@@ -238,6 +248,7 @@ const pendingAuthToken = ref<string>('')
 const pendingAuthTokenField = ref<PendingAuthTokenField>('pending_auth_token')
 const pendingProvider = ref<string>('')
 const pendingRedirect = ref<string>('')
+const pendingSubsiteDomain = ref<string>('')
 const pendingAdoptionDecision = ref<{
   adoptDisplayName?: boolean
   adoptAvatar?: boolean
@@ -254,7 +265,12 @@ const aliyunCaptchaEnabled = ref<boolean>(false)
 const aliyunCaptchaSceneId = ref<string>('')
 const aliyunCaptchaPrefix = ref<string>('')
 const aliyunCaptchaRegion = ref<string>('cn')
-const siteName = ref<string>('Sub2API')
+const siteName = ref<string>(
+  resolveSiteDisplayName(appStore.cachedPublicSettings?.site_name || appStore.siteName, {
+    isSubsite: (appStore.subsiteId ?? 0) > 0,
+    subsiteDomain: appStore.subsiteDomain,
+  }),
+)
 const registrationEmailSuffixWhitelist = ref<string[]>([])
 // 域名限量注册开关：开启时非白名单域名可注册 1 个账户（由后端判定），前端不做白名单预检。
 const emailDomainQuotaEnabled = ref<boolean>(false)
@@ -357,6 +373,8 @@ async function loadRegistrationState(): Promise<void> {
         registerData.pending_provider || activePendingSession?.provider || ''
       pendingRedirect.value =
         registerData.pending_redirect || activePendingSession?.redirect || ''
+      pendingSubsiteDomain.value =
+        (typeof registerData.subsite_domain === 'string' ? registerData.subsite_domain.trim().toLowerCase() : '') || ''
       pendingAdoptionDecision.value = registerData.pending_adoption_decision
         ? {
             adoptDisplayName: registerData.pending_adoption_decision.adopt_display_name === true,
@@ -387,7 +405,10 @@ async function loadPublicSettings(): Promise<void> {
     aliyunCaptchaSceneId.value = settings.aliyun_captcha_scene_id || ''
     aliyunCaptchaPrefix.value = settings.aliyun_captcha_prefix || ''
     aliyunCaptchaRegion.value = settings.aliyun_captcha_region || 'cn'
-    siteName.value = settings.site_name || 'Sub2API'
+    siteName.value = resolveSiteDisplayName(settings.site_name, {
+      isSubsite: (settings.subsite_id ?? appStore.subsiteId ?? 0) > 0,
+      subsiteDomain: settings.subsite_domain || appStore.subsiteDomain,
+    })
     registrationEmailSuffixWhitelist.value = normalizeRegistrationEmailSuffixWhitelist(
       settings.registration_email_suffix_whitelist || []
     )
@@ -778,10 +799,32 @@ async function handleVerify(): Promise<void> {
         await router.push(resolvePendingOAuthCallbackRoute(data.provider || pendingProvider.value))
         return
       }
-      if (!isOAuthLoginCompletion(data)) {
+      if (
+        maybePerformSubsiteHandoff(data, {
+          expectedDomain: pendingSubsiteDomain.value || undefined,
+        })
+      ) {
+        sessionStorage.removeItem('register_data')
+        clearAllAffiliateReferralCodes()
+        authStore.clearPendingAuthSession?.()
+        return
+      }
+      if (
+        Boolean(
+          data.subsite_handoff_url?.trim() ||
+            data.subsite_callback_url?.trim() ||
+            data.callback_url?.trim()
+        ) ||
+        !isOAuthLoginCompletion(data)
+      ) {
         throw new Error(t('auth.verifyFailed'))
       }
-      if (await completeSubsiteHandoffIfNeeded(data, { redirect: pendingRedirect.value })) {
+      if (
+        await completeSubsiteHandoffIfNeeded(data, {
+          fallbackSubsiteDomain: pendingSubsiteDomain.value || undefined,
+          redirect: pendingRedirect.value,
+        })
+      ) {
         sessionStorage.removeItem('register_data')
         clearAllAffiliateReferralCodes()
         authStore.clearPendingAuthSession?.()

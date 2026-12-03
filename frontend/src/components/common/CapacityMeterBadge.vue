@@ -22,12 +22,15 @@ const props = withDefaults(defineProps<{
   showMax?: boolean
   /** Explicit state, for callers with their own thresholds. Auto-derived when omitted. */
   tone?: Tone | null
+  /** Suppress the native browser `title` tooltip when wrapped inside a rich popover. */
+  suppressNativeTooltip?: boolean
 }>(), {
   max: undefined,
   icon: 'i-lucide-gauge',
   suffix: '',
   showMax: true,
   tone: null,
+  suppressNativeTooltip: false,
 })
 
 const isUnknown = computed(() => props.used === null || props.used === undefined || props.used === '')
@@ -58,9 +61,9 @@ const toneClass = computed(() => {
     case 'active':
       return 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400'
     case 'unknown':
-      return 'bg-elevated text-dimmed dark:bg-gray-800 dark:text-gray-500'
+      return 'bg-elevated text-dimmed'
     default:
-      return 'bg-elevated text-muted dark:bg-gray-800 dark:text-gray-400'
+      return 'bg-elevated text-muted'
   }
 })
 
@@ -71,7 +74,7 @@ const description = computed(() => `${props.label} · ${props.hint}`)
   <span
     class="inline-flex max-w-full items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-current motion-reduce:transition-none"
     :class="toneClass"
-    :title="description"
+    :title="suppressNativeTooltip ? undefined : description"
     :aria-label="description"
     :data-tone="resolvedTone"
     tabindex="0"

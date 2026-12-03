@@ -1620,16 +1620,51 @@ func FilterSignatureSensitiveBlocksForRetry(body []byte, mappedModel string) []b
 //     上游对历史 thinking 签名独立校验，顶层是否声明 thinking 不影响结论；把真实但
 //     非法的签名剥掉会让上游的 400 消失，客户端于是拿到 200 却看不到预期的
 //     "Invalid signature in thinking block" 报错（P0 不支持错误签名）。
-//   - 仅移除签名缺失 / 空串 / dummy 占位 的 thinking 块：保留对「客户端回传历史不带
-//     签名」（Claude Code 常见）的兼容，避免这类请求被上游 400。
+//   - assistant 消息里「data 非空」的 redacted_thinking 块一律保留：Anthropic 官方
+//     redacted_thinking 仅含加密 data 字段而无 signature 字段，误删会破坏后续 prompt
+//     缓存前缀，并导致前缀绑定的后续 thinking 块验签 400。
+//   - 仅移除签名缺失 / 空串 / dummy 占位 的 thinking 块，以及缺 data / 空 data / 非
+//     assistant 角色的 redacted_thinking 块。
+var (
+	thinkingPatternNeedle         = []byte(`thinking"`)
+	thinkingTypePrefixCompact     = []byte(`"type":"`)
+	thinkingTypePrefixSpaced      = []byte(`"type": "`)
+	redactedThinkingPrefixCompact = []byte(`"type":"redacted_`)
+	redactedThinkingPrefixSpaced  = []byte(`"type": "redacted_`)
+)
+
+// bodyMayContainThinkingPattern merges the six thinking/redacted_thinking
+// bytes.Contains prefilters into a single SIMD scan over body.
+func bodyMayContainThinkingPattern(body []byte) bool {
+	offset := 0
+	for {
+		idx := bytes.Index(body[offset:], thinkingPatternNeedle)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		after := pos + len(thinkingPatternNeedle)
+		if pos >= 1 && body[pos-1] == '"' {
+			if after < len(body) && body[after] == ':' {
+				return true
+			}
+			if after+1 < len(body) && body[after] == ' ' && body[after+1] == ':' {
+				return true
+			}
+		}
+		if bytes.HasSuffix(body[:pos], thinkingTypePrefixCompact) ||
+			bytes.HasSuffix(body[:pos], thinkingTypePrefixSpaced) ||
+			bytes.HasSuffix(body[:pos], redactedThinkingPrefixCompact) ||
+			bytes.HasSuffix(body[:pos], redactedThinkingPrefixSpaced) {
+			return true
+		}
+		offset = after
+	}
+}
+
 func filterThinkingBlocksInternal(body []byte, _ bool) []byte {
-	// Fast path: if body doesn't contain "thinking", skip parsing
-	if !bytes.Contains(body, []byte(`"type":"thinking"`)) &&
-		!bytes.Contains(body, []byte(`"type": "thinking"`)) &&
-		!bytes.Contains(body, []byte(`"type":"redacted_thinking"`)) &&
-		!bytes.Contains(body, []byte(`"type": "redacted_thinking"`)) &&
-		!bytes.Contains(body, []byte(`"thinking":`)) &&
-		!bytes.Contains(body, []byte(`"thinking" :`)) {
+	// Fast path: if body doesn't contain any thinking pattern, skip parsing
+	if !bodyMayContainThinkingPattern(body) {
 		return body
 	}
 	// History that only carries signed thinking blocks (the usual Claude Code
@@ -1673,7 +1708,7 @@ func filterThinkingBlocksInternal(body []byte, _ bool) []byte {
 
 			blockType, _ := blockMap["type"].(string)
 
-			if blockType == "thinking" || blockType == "redacted_thinking" {
+			if blockType == "thinking" {
 				// Keep assistant thinking blocks that carry a non-empty, non-dummy
 				// signature so the upstream can validate it and reply with its own 400
 				// (e.g. "Invalid signature in thinking block") when the signature is foreign
@@ -1684,6 +1719,23 @@ func filterThinkingBlocksInternal(body []byte, _ bool) []byte {
 				if role == "assistant" {
 					signature, _ := blockMap["signature"].(string)
 					if signature != "" && signature != antigravity.DummyThoughtSignature {
+						newContent = append(newContent, block)
+						continue
+					}
+				}
+				filtered = true
+				filteredThisMessage = true
+				continue
+			}
+
+			if blockType == "redacted_thinking" {
+				// Anthropic's redacted_thinking block carries an encrypted "data"
+				// payload and has no "signature" field. Dropping it mutates the
+				// conversation prefix, invalidating prompt caches and breaking
+				// prefix-bound signatures on subsequent thinking blocks.
+				if role == "assistant" {
+					data, _ := blockMap["data"].(string)
+					if data != "" {
 						newContent = append(newContent, block)
 						continue
 					}

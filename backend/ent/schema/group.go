@@ -296,6 +296,9 @@ func (Group) Fields() []ent.Field {
 		field.Bool("save_response_msg_id").
 			Default(false).
 			Comment("是否保存 Claude/Anthropic 响应正文中的消息 ID（msg_...）到使用记录"),
+		field.Bool("redact_upstream_errors").
+			Default(false).
+			Comment("是否对本分组返回给客户端的上游错误执行脱敏打码（仅 OpenAI 分组默认开启）"),
 		field.Bool("allow_live").
 			Default(false).
 			Comment("是否允许此 OpenAI 分组访问 Live 接口"),
@@ -380,6 +383,16 @@ func (Group) Fields() []ent.Field {
 			Nillable().
 			SchemaType(map[string]string{dialect.Postgres: "numeric(12,6)"}).
 			Comment("分站分销底价倍率，NULL 表示回退 rate_multiplier"),
+		// 分站自营分组归属与出资模式（migration 388）。
+		field.Int64("subsite_id").
+			Optional().
+			Nillable().
+			Comment("分站自营分组归属 subsite_id，NULL 表示主站/公共分组"),
+		field.String("self_operated_funding_mode").
+			Optional().
+			Nillable().
+			MaxLen(20).
+			Comment("分站自营扣费模式：bonus_only / balance_only"),
 	}
 }
 

@@ -39,6 +39,22 @@ type NativePricer interface {
 	Quote(ctx context.Context, chain string) (nativeprice.Quote, error)
 }
 
+// CreditRateQuote is the resolved balance-units-per-USDT conversion rate used
+// to settle a deposit.
+type CreditRateQuote struct {
+	Rate         decimal.Decimal
+	BaseRate     decimal.Decimal
+	BonusPercent float64
+	At           time.Time
+	Source       string
+}
+
+// CreditRateProvider resolves the USDT/USD-to-balance conversion rate (either
+// a configured custom multiplier or a live cached OKX C2C lowest-10 average).
+type CreditRateProvider interface {
+	Quote(ctx context.Context) (CreditRateQuote, error)
+}
+
 // CreditRequest carries the resolved deposit for fulfillment.
 type CreditRequest struct {
 	UserID    int64
@@ -61,6 +77,15 @@ type CreditRequest struct {
 	NativePriceUSD    string
 	NativePriceAt     time.Time
 	NativePriceSource string
+	// CreditRate/Source/At freeze the USDT-to-balance conversion rate used at
+	// settlement time (custom fixed rate or cached OKX C2C lowest-10 average).
+	// CreditBaseRate and CreditBonusPercent record the pre-bonus base rate and
+	// bonus percentage whenever a positive deposit bonus is applied.
+	CreditRate         string
+	CreditBaseRate     string
+	CreditBonusPercent float64
+	CreditRateSource   string
+	CreditRateAt       time.Time
 }
 
 // AddressResolver maps a deposit address back to its owner.
@@ -84,6 +109,7 @@ type Ledger struct {
 	maxAmount  float64
 	multiplier float64
 	pricer     NativePricer
+	creditRate CreditRateProvider
 	// instantCreditEnabled credits a verified-but-unfinal observation at once
 	// (0-confirmation provisional credit). false restores the confirmation-
 	// gated behaviour exactly.
@@ -95,6 +121,10 @@ type Ledger struct {
 	// could not be credited (too small, or the address is unassigned).
 	// Operators need this: it is usually a mistyped deposit or a probe.
 	onUnmatched func(ctx context.Context, t scanner.Transfer, reason string)
+	// onCredited is invoked after a deposit transitions from pending to credited
+	// (once per deposit, whether provisional or final). Implementations must be
+	// non-blocking so deposit scanning never stalls.
+	onCredited func(ctx context.Context, t scanner.Transfer, decimals int, userID int64, creditUSDT float64, provisional bool)
 }
 
 // balanceScale is the internal balance precision (payment orders and the
@@ -140,11 +170,44 @@ func (l *Ledger) SetUnmatchedNotifier(fn func(ctx context.Context, t scanner.Tra
 	l.onUnmatched = fn
 }
 
+// SetCreditedNotifier registers an optional callback fired after a deposit is
+// credited. Callbacks must return quickly without blocking deposit scanning.
+func (l *Ledger) SetCreditedNotifier(fn func(ctx context.Context, t scanner.Transfer, decimals int, userID int64, creditUSDT float64, provisional bool)) {
+	l.onCredited = fn
+}
+
 // SetNativePricer wires the market feed native deposits are settled against.
 // Without one, native deposits stay pending rather than being credited at a
 // guessed price; stablecoin crediting is unaffected.
 func (l *Ledger) SetNativePricer(p NativePricer) {
 	l.pricer = p
+}
+
+// SetCreditRateProvider wires the USDT/USD-to-balance conversion rate source
+// (either custom fixed multiplier or OKX C2C lowest-10 average). When nil,
+// the ledger falls back to its static multiplier for backward compatibility.
+func (l *Ledger) SetCreditRateProvider(p CreditRateProvider) {
+	l.creditRate = p
+}
+
+func (l *Ledger) resolveCreditRate(ctx context.Context) (CreditRateQuote, error) {
+	if l.creditRate != nil {
+		quote, err := l.creditRate.Quote(ctx)
+		if err != nil {
+			return CreditRateQuote{}, err
+		}
+		if quote.Rate.Sign() <= 0 {
+			return CreditRateQuote{}, fmt.Errorf("credit rate must be positive")
+		}
+		return quote, nil
+	}
+	if l.multiplier <= 0 || math.IsNaN(l.multiplier) || math.IsInf(l.multiplier, 0) {
+		return CreditRateQuote{}, fmt.Errorf("credit multiplier must be positive")
+	}
+	return CreditRateQuote{
+		Rate:   decimal.NewFromFloat(l.multiplier),
+		Source: "custom",
+	}, nil
 }
 
 // SetInstantCredit configures the provisional-credit switch. minAmount is the
@@ -173,6 +236,13 @@ func (l *Ledger) notifyUnmatched(ctx context.Context, t scanner.Transfer, reason
 		return
 	}
 	l.onUnmatched(ctx, t, reason)
+}
+
+func (l *Ledger) notifyCredited(ctx context.Context, t scanner.Transfer, decimals int, userID int64, creditUSDT float64, provisional bool) {
+	if l.onCredited == nil {
+		return
+	}
+	l.onCredited(ctx, t, decimals, userID, creditUSDT, provisional)
 }
 
 // Process handles one observed transfer. Returns credited=true when a
@@ -229,7 +299,7 @@ func (l *Ledger) process(ctx context.Context, t scanner.Transfer, decimals int, 
 			}
 			// The order amount was frozen at the first settlement, so a retry
 			// after this point can never re-price the deposit.
-			return l.credit(ctx, t, decimals, state.userID.Int64, state.credit.Float64, nil, provisional)
+			return l.credit(ctx, t, decimals, state.userID.Int64, state.credit.Float64, nil, nil, provisional)
 		}
 	case "": // New observation.
 	default:
@@ -252,8 +322,7 @@ func (l *Ledger) process(ctx context.Context, t scanner.Transfer, decimals int, 
 		return l.processNative(ctx, t, decimals, state, provisional)
 	}
 
-	// Stablecoin path: unchanged. A token amount is already a USD amount, so
-	// the multiplier applies directly and no price feed is consulted.
+	// Stablecoin path: a token amount is already a USD/USDT amount.
 	amountDecimal := decimal.NewFromBigInt(t.Amount, -int32(decimals))
 	if amountDecimal.LessThan(decimal.NewFromFloat(l.minAmount)) {
 		reason := fmt.Sprintf("below the minimum credit amount (%g)", l.minAmount)
@@ -277,18 +346,9 @@ func (l *Ledger) process(ctx context.Context, t scanner.Transfer, decimals int, 
 		return false, l.ignore(ctx, t, decimals, ReasonUnassigned, "address is not assigned to a user")
 	}
 
-	creditAmount := amountDecimal.Mul(decimal.NewFromFloat(l.multiplier)).Round(3)
-	creditUSDT, _ := creditAmount.Float64()
-
-	// Below the instant-credit floor the deposit keeps the old behaviour: it is
-	// recorded now and credited when the scanner observes finality.
-	if provisional && !l.instantCreditEligible(creditUSDT) {
-		if _, err := l.insertPending(ctx, t, decimals); err != nil {
-			return false, err
-		}
-		return false, nil
-	}
-
+	// Record the pending row before resolving the dynamic credit rate so an
+	// upstream OKX C2C outage leaves the deposit retryable instead of losing it
+	// when the scan cursor advances.
 	status, err := l.insertPending(ctx, t, decimals)
 	if err != nil {
 		return false, err
@@ -304,7 +364,25 @@ func (l *Ledger) process(ctx context.Context, t scanner.Transfer, decimals int, 
 		return false, fmt.Errorf("unexpected deposit status %q", status)
 	}
 
-	credited, err = l.credit(ctx, t, decimals, userID, creditUSDT, nil, provisional)
+	rateQuote, err := l.resolveCreditRate(ctx)
+	if err != nil {
+		l.touchPending(ctx, t)
+		return false, err
+	}
+
+	creditAmount := amountDecimal.Mul(rateQuote.Rate).Round(3)
+	creditUSDT, _ := creditAmount.Float64()
+	if creditUSDT <= 0 || math.IsNaN(creditUSDT) || math.IsInf(creditUSDT, 0) {
+		return false, fmt.Errorf("stablecoin credit is below balance precision")
+	}
+
+	// Below the instant-credit floor the deposit keeps the old behaviour: the
+	// pending row is already recorded and gets credited when finality arrives.
+	if provisional && !l.instantCreditEligible(creditUSDT) {
+		return false, nil
+	}
+
+	credited, err = l.credit(ctx, t, decimals, userID, creditUSDT, nil, &rateQuote, provisional)
 	if errors.Is(err, ErrReorgedDuplicateTransfer) {
 		const reason = "reorg_duplicate_credit_manual_review"
 		if recordErr := l.record(ctx, t, "reverted", decimals, reason); recordErr != nil {
@@ -379,7 +457,18 @@ func (l *Ledger) processNative(ctx context.Context, t scanner.Transfer, decimals
 		return false, l.ignore(ctx, t, decimals, ReasonUnassigned, "address is not assigned to a user")
 	}
 
-	creditDecimal := notional.Mul(decimal.NewFromFloat(l.multiplier)).Truncate(balanceScale)
+	rateQuote, err := l.resolveCreditRate(ctx)
+	if err != nil {
+		l.touchPending(ctx, t)
+		return false, err
+	}
+	if recheckNow := time.Now(); !quote.Usable(recheckNow) {
+		l.touchPending(ctx, t)
+		return false, fmt.Errorf("%w: %s quote from %s is %s old",
+			nativeprice.ErrStale, t.Chain, quote.At.UTC().Format(time.RFC3339), quote.Age(recheckNow).Round(time.Second))
+	}
+
+	creditDecimal := notional.Mul(rateQuote.Rate).Truncate(balanceScale)
 	creditUSDT, _ := creditDecimal.Float64()
 	if creditUSDT <= 0 || math.IsNaN(creditUSDT) || math.IsInf(creditUSDT, 0) {
 		// Truncation must never mint a sub-precision credit, but it also must
@@ -400,9 +489,12 @@ func (l *Ledger) processNative(ctx context.Context, t scanner.Transfer, decimals
 		"price_usd", quote.USD.String(),
 		"priced_at", quote.At.UTC().Format(time.RFC3339),
 		"price_source", quote.Source,
+		"credit_rate", rateQuote.Rate.String(),
+		"credit_bonus_percent", rateQuote.BonusPercent,
+		"credit_rate_source", rateQuote.Source,
 		"credit_usdt", creditUSDT)
 
-	credited, err := l.credit(ctx, t, decimals, userID, creditUSDT, &quote, provisional)
+	credited, err := l.credit(ctx, t, decimals, userID, creditUSDT, &quote, &rateQuote, provisional)
 	if errors.Is(err, ErrReorgedDuplicateTransfer) {
 		const reason = "reorg_duplicate_credit_manual_review"
 		if recordErr := l.record(ctx, t, "reverted", decimals, reason); recordErr != nil {
@@ -537,7 +629,7 @@ func (l *Ledger) existingDeposit(ctx context.Context, t scanner.Transfer) (depos
 	return state, nil
 }
 
-func (l *Ledger) credit(ctx context.Context, t scanner.Transfer, decimals int, userID int64, creditUSDT float64, quote *nativeprice.Quote, provisional bool) (bool, error) {
+func (l *Ledger) credit(ctx context.Context, t scanner.Transfer, decimals int, userID int64, creditUSDT float64, quote *nativeprice.Quote, rateQuote *CreditRateQuote, provisional bool) (bool, error) {
 	req := CreditRequest{
 		UserID:     userID,
 		Chain:      t.Chain,
@@ -556,6 +648,19 @@ func (l *Ledger) credit(ctx context.Context, t scanner.Transfer, decimals int, u
 		req.NativePriceUSD = quote.USD.String()
 		req.NativePriceAt = quote.At.UTC()
 		req.NativePriceSource = quote.Source
+	}
+	if rateQuote != nil && rateQuote.Rate.Sign() > 0 {
+		req.CreditRate = rateQuote.Rate.String()
+		if !math.IsNaN(rateQuote.BonusPercent) && !math.IsInf(rateQuote.BonusPercent, 0) && rateQuote.BonusPercent > 0 {
+			req.CreditBonusPercent = rateQuote.BonusPercent
+			if rateQuote.BaseRate.Sign() > 0 {
+				req.CreditBaseRate = rateQuote.BaseRate.String()
+			}
+		}
+		req.CreditRateSource = rateQuote.Source
+		if !rateQuote.At.IsZero() {
+			req.CreditRateAt = rateQuote.At.UTC()
+		}
 	}
 	if err := l.creditor.CreditDeposit(ctx, req); err != nil {
 		// A credit failure leaves the row pending and retries on every pass, so
@@ -598,6 +703,7 @@ func (l *Ledger) credit(ctx context.Context, t scanner.Transfer, decimals int, u
 			"user_id", userID, "current_status", status)
 		return false, fmt.Errorf("fulfilled deposit is %q; manual reconciliation required", status)
 	}
+	l.notifyCredited(ctx, t, decimals, userID, creditUSDT, provisional)
 	return true, nil
 }
 

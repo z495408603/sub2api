@@ -141,6 +141,8 @@ type Group struct {
 	ReturnRequestedModel bool `json:"return_requested_model,omitempty"`
 	// 是否保存 Claude/Anthropic 响应正文中的消息 ID（msg_...）到使用记录
 	SaveResponseMsgID bool `json:"save_response_msg_id,omitempty"`
+	// 是否对本分组返回给客户端的上游错误执行脱敏打码（仅 OpenAI 分组默认开启）
+	RedactUpstreamErrors bool `json:"redact_upstream_errors,omitempty"`
 	// 是否允许此 OpenAI 分组访问 Live 接口
 	AllowLive bool `json:"allow_live,omitempty"`
 	// 是否强制此 OpenAI/Composite 分组请求使用 service_tier=priority
@@ -181,6 +183,10 @@ type Group struct {
 	SubsiteDistributable bool `json:"subsite_distributable,omitempty"`
 	// 分站分销底价倍率，NULL 表示回退 rate_multiplier
 	SubsiteMinRateMultiplier *float64 `json:"subsite_min_rate_multiplier,omitempty"`
+	// 分站自营分组归属 subsite_id，NULL 表示主站/公共分组
+	SubsiteID *int64 `json:"subsite_id,omitempty"`
+	// 分站自营扣费模式：bonus_only / balance_only
+	SelfOperatedFundingMode *string `json:"self_operated_funding_mode,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
 	// The values are being populated by the GroupQuery when eager-loading is set.
 	Edges        GroupEdges `json:"edges"`
@@ -289,13 +295,13 @@ func (*Group) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case group.FieldVideoModelPrices, group.FieldModelPricing, group.FieldModelRouting, group.FieldSupportedModelScopes, group.FieldMessagesDispatchModelConfig, group.FieldModelAllowlist, group.FieldCodexModelsManifestConfig, group.FieldReasoningEffortMappings:
 			values[i] = new([]byte)
-		case group.FieldPeakRateEnabled, group.FieldIsExclusive, group.FieldAllowImageGeneration, group.FieldAllowBatchImageGeneration, group.FieldImageRateIndependent, group.FieldVideoRateIndependent, group.FieldToolRateIndependent, group.FieldLongContextPricingEnabled, group.FieldClaudeCodeOnly, group.FieldModelRoutingEnabled, group.FieldMcpXMLInject, group.FieldAllowMessagesDispatch, group.FieldCrossProtocolConversionEnabled, group.FieldReturnRequestedModel, group.FieldSaveResponseMsgID, group.FieldAllowLive, group.FieldForceOpenaiFast, group.FieldFreeOpenaiFast, group.FieldRequireOauthOnly, group.FieldRequirePrivacySet, group.FieldProfitControlEnabled, group.FieldSubsiteDistributable:
+		case group.FieldPeakRateEnabled, group.FieldIsExclusive, group.FieldAllowImageGeneration, group.FieldAllowBatchImageGeneration, group.FieldImageRateIndependent, group.FieldVideoRateIndependent, group.FieldToolRateIndependent, group.FieldLongContextPricingEnabled, group.FieldClaudeCodeOnly, group.FieldModelRoutingEnabled, group.FieldMcpXMLInject, group.FieldAllowMessagesDispatch, group.FieldCrossProtocolConversionEnabled, group.FieldReturnRequestedModel, group.FieldSaveResponseMsgID, group.FieldRedactUpstreamErrors, group.FieldAllowLive, group.FieldForceOpenaiFast, group.FieldFreeOpenaiFast, group.FieldRequireOauthOnly, group.FieldRequirePrivacySet, group.FieldProfitControlEnabled, group.FieldSubsiteDistributable:
 			values[i] = new(sql.NullBool)
 		case group.FieldRateMultiplier, group.FieldPeakRateMultiplier, group.FieldDailyLimitUsd, group.FieldWeeklyLimitUsd, group.FieldMonthlyLimitUsd, group.FieldImageRateMultiplier, group.FieldImagePrice1k, group.FieldImagePrice2k, group.FieldImagePrice4k, group.FieldBatchImageDiscountMultiplier, group.FieldBatchImageHoldMultiplier, group.FieldVideoRateMultiplier, group.FieldVideoPrice480p, group.FieldVideoPrice720p, group.FieldVideoPrice1080p, group.FieldWebSearchPricePerCall, group.FieldToolRateMultiplier, group.FieldSearchPricePer1k, group.FieldFetchPricePer1k, group.FieldOcrPricePer1kPages, group.FieldGrokModerationRefusalPrice, group.FieldAudioRealtimePricePerMin, group.FieldAudioTtsPricePerMillionChars, group.FieldAudioSttPricePerHour, group.FieldOpenaiFastMultiplier, group.FieldOpenaiUltrafastMultiplier, group.FieldProfitMinMargin, group.FieldProfitSafetyBuffer, group.FieldSubsiteMinRateMultiplier:
 			values[i] = new(sql.NullFloat64)
-		case group.FieldID, group.FieldDefaultValidityDays, group.FieldFallbackGroupID, group.FieldFallbackGroupIDOnInvalidRequest, group.FieldSortOrder, group.FieldRpmLimit:
+		case group.FieldID, group.FieldDefaultValidityDays, group.FieldFallbackGroupID, group.FieldFallbackGroupIDOnInvalidRequest, group.FieldSortOrder, group.FieldRpmLimit, group.FieldSubsiteID:
 			values[i] = new(sql.NullInt64)
-		case group.FieldName, group.FieldDescription, group.FieldPeakStart, group.FieldPeakEnd, group.FieldStatus, group.FieldDuplicateOperationID, group.FieldPlatform, group.FieldSubscriptionType, group.FieldDailyResetMode, group.FieldSearchProviderBaseURL, group.FieldSearchProviderAPIKey, group.FieldDefaultMappedModel, group.FieldMaxReasoningEffort, group.FieldMaxReasoningEffortOverLimit:
+		case group.FieldName, group.FieldDescription, group.FieldPeakStart, group.FieldPeakEnd, group.FieldStatus, group.FieldDuplicateOperationID, group.FieldPlatform, group.FieldSubscriptionType, group.FieldDailyResetMode, group.FieldSearchProviderBaseURL, group.FieldSearchProviderAPIKey, group.FieldDefaultMappedModel, group.FieldMaxReasoningEffort, group.FieldMaxReasoningEffortOverLimit, group.FieldSelfOperatedFundingMode:
 			values[i] = new(sql.NullString)
 		case group.FieldCreatedAt, group.FieldUpdatedAt, group.FieldDeletedAt:
 			values[i] = new(sql.NullTime)
@@ -718,6 +724,12 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.SaveResponseMsgID = value.Bool
 			}
+		case group.FieldRedactUpstreamErrors:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field redact_upstream_errors", values[i])
+			} else if value.Valid {
+				_m.RedactUpstreamErrors = value.Bool
+			}
 		case group.FieldAllowLive:
 			if value, ok := values[i].(*sql.NullBool); !ok {
 				return fmt.Errorf("unexpected type %T for field allow_live", values[i])
@@ -848,6 +860,20 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.SubsiteMinRateMultiplier = new(float64)
 				*_m.SubsiteMinRateMultiplier = value.Float64
+			}
+		case group.FieldSubsiteID:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field subsite_id", values[i])
+			} else if value.Valid {
+				_m.SubsiteID = new(int64)
+				*_m.SubsiteID = value.Int64
+			}
+		case group.FieldSelfOperatedFundingMode:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field self_operated_funding_mode", values[i])
+			} else if value.Valid {
+				_m.SelfOperatedFundingMode = new(string)
+				*_m.SelfOperatedFundingMode = value.String
 			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
@@ -1153,6 +1179,9 @@ func (_m *Group) String() string {
 	builder.WriteString("save_response_msg_id=")
 	builder.WriteString(fmt.Sprintf("%v", _m.SaveResponseMsgID))
 	builder.WriteString(", ")
+	builder.WriteString("redact_upstream_errors=")
+	builder.WriteString(fmt.Sprintf("%v", _m.RedactUpstreamErrors))
+	builder.WriteString(", ")
 	builder.WriteString("allow_live=")
 	builder.WriteString(fmt.Sprintf("%v", _m.AllowLive))
 	builder.WriteString(", ")
@@ -1217,6 +1246,16 @@ func (_m *Group) String() string {
 	if v := _m.SubsiteMinRateMultiplier; v != nil {
 		builder.WriteString("subsite_min_rate_multiplier=")
 		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.SubsiteID; v != nil {
+		builder.WriteString("subsite_id=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.SelfOperatedFundingMode; v != nil {
+		builder.WriteString("self_operated_funding_mode=")
+		builder.WriteString(*v)
 	}
 	builder.WriteByte(')')
 	return builder.String()

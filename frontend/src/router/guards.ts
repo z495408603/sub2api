@@ -9,6 +9,7 @@ import { applyDocumentTitle } from './documentTitle'
 import { isRestrictedInSimpleMode } from './simpleMode'
 import { isChunkLoadError, recoverFromChunkLoadError } from '@/utils/chunkLoadError'
 import { sanitizeRedirectPath } from '@/utils/url'
+import { ensureLocaleScopes, resolveRouteLocaleScopes } from '@/i18n/scopes'
 
 export function installNavigationGuards(router: Router, restoreAuth = true) {
 let authInitialized = false
@@ -56,13 +57,25 @@ router.beforeEach(async (to, _from, next) => {
     authInitialized = true
   }
 
+  // Load route/role-scoped locale chunks on demand before resolving titles or mounting views.
+  const requiresAuth = to.meta.requiresAuth !== false // Default to true
+  const requiresAdmin = to.meta.requiresAdmin === true
+  const localeScopes = resolveRouteLocaleScopes(to.path, authStore.isAuthenticated, authStore.isAdmin)
+  if (localeScopes.length > 0) {
+    try {
+      await ensureLocaleScopes(localeScopes)
+    } catch (error) {
+      if (isChunkLoadError(error) && recoverFromChunkLoadError(to.fullPath)) {
+        next(false)
+        return
+      }
+      console.warn('Failed to load scoped locale messages in route guard', error)
+    }
+  }
+
   // Set page title
   const appStore = useAppStore()
   applyDocumentTitle(to)
-
-  // Check if route requires authentication
-  const requiresAuth = to.meta.requiresAuth !== false // Default to true
-  const requiresAdmin = to.meta.requiresAdmin === true
 
   if (to.path === '/setup') {
     try {
@@ -187,7 +200,7 @@ router.beforeEach(async (to, _from, next) => {
   // /api/v1/settings/public 校准后才能用于拦截判定——否则另一个实例已开启的
   // crypto_enabled 会被旧注入值永久拦在 /deposit 之外。
   if (
-    (to.meta.requiresPayment || to.meta.requiresRiskControl || to.meta.requiresCrypto) &&
+    (to.meta.requiresPayment || to.meta.requiresRiskControl || to.meta.requiresCrypto || to.meta.requiresTeams) &&
     (!appStore.publicSettingsLoaded || appStore.publicSettingsNeedsRevalidate)
   ) {
     try {
@@ -223,6 +236,15 @@ router.beforeEach(async (to, _from, next) => {
     to.meta.requiresCrypto &&
     appStore.publicSettingsLoaded &&
     appStore.cachedPublicSettings?.crypto_enabled !== true
+  ) {
+    next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
+    return
+  }
+
+  if (
+    to.meta.requiresTeams &&
+    appStore.publicSettingsLoaded &&
+    appStore.cachedPublicSettings?.teams_enabled === false
   ) {
     next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
     return

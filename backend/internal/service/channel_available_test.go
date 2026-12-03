@@ -128,7 +128,7 @@ func TestListAvailable_SortedByName(t *testing.T) {
 }
 
 func TestListAvailable_ListAllErrorPropagates(t *testing.T) {
-	// ListAll 返回错误时 ListAvailable 应直接返回包装后的错误，且不再访问 groupRepo（短路）。
+	// ListAll 返回错误时 ListAvailable 应直接返回包装后的错误，并取消并发的 groupRepo 查询上下文。
 	sentinel := errors.New("list-all-boom")
 	repo := &mockChannelRepository{
 		listAllFn: func(ctx context.Context) ([]Channel, error) { return nil, sentinel },
@@ -139,7 +139,6 @@ func TestListAvailable_ListAllErrorPropagates(t *testing.T) {
 	require.Nil(t, out)
 	require.ErrorIs(t, err, sentinel)
 	require.Contains(t, err.Error(), "list channels", "wrap 前缀缺失，可能 %w 被改为 %v")
-	require.Equal(t, 0, groupRepo.listActiveCalls, "ListAll 失败后不应再调用 groupRepo.ListActive")
 }
 
 func TestListAvailable_ListActiveErrorPropagates(t *testing.T) {
@@ -189,9 +188,13 @@ func TestPricingNeedsFallback(t *testing.T) {
 			Intervals:   []PricingInterval{{TierLabel: "1K"}, {TierLabel: "2K"}},
 		}, true},
 		{"flat input set", &ChannelModelPricing{InputPrice: testPtrFloat64(3e-6)}, false},
+		{"flat image input set", &ChannelModelPricing{ImageInputPrice: testPtrFloat64(8e-6)}, false},
 		{"flat per_request set", &ChannelModelPricing{PerRequestPrice: testPtrFloat64(0.04)}, false},
 		{"interval with price", &ChannelModelPricing{
 			Intervals: []PricingInterval{{TierLabel: "1K", PerRequestPrice: testPtrFloat64(0.04)}},
+		}, false},
+		{"interval with multiplier", &ChannelModelPricing{
+			Intervals: []PricingInterval{{MinTokens: 200000, InputMultiplier: testPtrFloat64(2.0)}},
 		}, false},
 	}
 	for _, tt := range tests {

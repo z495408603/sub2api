@@ -582,4 +582,102 @@ describe('RedeemView balance history and negative balance', () => {
     // The synthetic ledger row has no redeem code; never render a bare mask.
     expect(history.text()).not.toContain('****')
   })
+
+  it('localizes REDEEM_CODE_SUBSITE_MISMATCH from API interceptor error reason', async () => {
+    redeem.mockRejectedValueOnce({
+      status: 400,
+      code: 400,
+      reason: 'REDEEM_CODE_SUBSITE_MISMATCH',
+      message: 'Redeem code belongs to another subsite',
+    })
+    const wrapper = await submitCode()
+
+    expect(wrapper.text()).toContain('redeem.errors.REDEEM_CODE_SUBSITE_MISMATCH')
+    expect(wrapper.text()).not.toContain('Redeem code belongs to another subsite')
+    expect(showError).toHaveBeenCalledWith('redeem.errors.REDEEM_CODE_SUBSITE_MISMATCH')
+    wrapper.unmount()
+  })
+
+  it('displays authoritative new_balance from POST /redeem immediately even if /auth/me refresh fails', async () => {
+    authStoreState.instance.user = { balance: 0, concurrency: 2 }
+    redeem.mockResolvedValueOnce({
+      type: 'balance',
+      value: 10,
+      new_balance: 10,
+      id: 72128,
+      code: 'REDE****',
+      status: 'used',
+    })
+    refreshUser.mockRejectedValueOnce(new Error('temporary refresh timeout'))
+
+    const wrapper = await submitCode()
+    const modal = document.body.querySelector('[data-testid="redeem-result-modal-content"]')
+    expect(modal).not.toBeNull()
+    expect(modal?.textContent).toContain('+$10.00')
+    expect(modal?.textContent).toContain('$10.00')
+    expect(modal?.textContent).not.toContain('$0.00')
+    expect(refreshUser).toHaveBeenCalledWith({ force: true, bypassInflight: true })
+    wrapper.unmount()
+  })
+
+  it('displays authoritative new_concurrency from POST /redeem immediately', async () => {
+    authStoreState.instance.user = { balance: 0, concurrency: 2 }
+    redeem.mockResolvedValueOnce({
+      type: 'concurrency',
+      value: 5,
+      new_concurrency: 7,
+      id: 72129,
+      code: 'CONC****',
+      status: 'used',
+    })
+    refreshUser.mockResolvedValueOnce({ balance: 0, concurrency: 7 })
+
+    const wrapper = await submitCode()
+    const modal = document.body.querySelector('[data-testid="redeem-result-modal-content"]')
+    expect(modal).not.toBeNull()
+    expect(modal?.textContent).toContain('+5')
+    expect(modal?.textContent).toContain('7')
+    wrapper.unmount()
+  })
+
+  it('redeems subsite_bonus code, shows subsite bonus wallet & isolation banner, and refreshes user', async () => {
+    authStoreState.instance.user = { balance: 10, concurrency: 2, is_subsite_user: true, subsite_bonus_balance: 5 }
+    redeem.mockResolvedValueOnce({
+      type: 'subsite_bonus',
+      value: 15,
+      new_subsite_bonus_balance: 20,
+      subsite_id: 101,
+      id: 72130,
+      code: 'BONUS-15',
+      status: 'used',
+    })
+    getHistory.mockResolvedValue({
+      items: [{ id: 88, code: 'BONUS-15', type: 'subsite_bonus', value: 15, used_at: '2026-03-08T00:00:00Z' }],
+      total: 1,
+    })
+    refreshUser.mockResolvedValueOnce({ balance: 10, concurrency: 2, is_subsite_user: true, subsite_bonus_balance: 20 })
+
+    const wrapper = await submitCode()
+    expect(wrapper.find('[data-testid="redeem-subsite-bonus-balance"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="redeem-subsite-bonus-banner"]').exists()).toBe(true)
+    const modal = document.body.querySelector('[data-testid="redeem-result-modal-content"]')
+    expect(modal?.textContent).toContain('redeem.subsiteBonusAdded')
+    expect(modal?.textContent).toContain('+$15.00')
+    expect(modal?.textContent).toContain('$20.00')
+    expect(wrapper.get('[data-testid="redeem-history"]').text()).toContain('redeem.subsiteBonusAdded')
+    wrapper.unmount()
+  })
+
+  it('hides bonus wallet card and isolation banner for zero-bonus subsite users without bonus history', async () => {
+    authStoreState.instance.user = { balance: 10, concurrency: 2, is_subsite_user: true, subsite_bonus_balance: 0 }
+    getHistory.mockResolvedValue({ items: [], total: 0 })
+
+    const wrapper = mountRedeemView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="redeem-subsite-bonus-balance"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="redeem-subsite-bonus-banner"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('redeem.codeRuleSubsiteBonus')
+    wrapper.unmount()
+  })
 })

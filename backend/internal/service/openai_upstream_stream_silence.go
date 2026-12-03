@@ -140,24 +140,27 @@ func (b *openAIStreamSilenceBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Observe tokens from the consumer's scanner, using its exact split function
-// and size limits. Framing, multi-data joining and concatenated-document repair
-// reuse the gateway's compatibility parsers; Read never parses another protocol.
-func observeOpenAIStreamSilence(scanner *bufio.Scanner, source io.Reader, split bufio.SplitFunc) {
-	var body *openAIStreamSilenceBody
+func findOpenAIStreamSilenceBody(source io.Reader) *openAIStreamSilenceBody {
 	for source != nil {
 		switch r := source.(type) {
 		case *openAIStreamSilenceBody:
-			body = r
-			source = nil
+			return r
 		case *openAIRequestContextReadCloser:
 			source = r.ReadCloser
 		case *compatWatchedBody:
 			source = r.ReadCloser
 		default:
-			source = nil
+			return nil
 		}
 	}
+	return nil
+}
+
+// Observe tokens from the consumer's scanner, using its exact split function
+// and size limits. Framing, multi-data joining and concatenated-document repair
+// reuse the gateway's compatibility parsers; Read never parses another protocol.
+func observeOpenAIStreamSilence(scanner *bufio.Scanner, source io.Reader, split bufio.SplitFunc) {
+	body := findOpenAIStreamSilenceBody(source)
 	if body == nil || !body.sse {
 		return
 	}
@@ -335,7 +338,11 @@ func openAIStreamSilenceHasSuccessfulTerminal(body []byte) bool {
 
 func (s *OpenAIGatewayService) openAIStreamSilenceHTTPError(c *gin.Context, resp *http.Response, body []byte, err error, model, billingModel, upstreamModel string, stream bool, start time.Time) (*OpenAIForwardResult, error) {
 	writeOpenAIStreamSilenceError(c, stream)
-	return openAIStreamSilenceResult(resp, s.openAIStreamSilenceUsage(body), model, billingModel, upstreamModel, stream, start), openAIStreamSilenceError(err)
+	result := openAIStreamSilenceResult(resp, s.openAIStreamSilenceUsage(body), model, billingModel, upstreamModel, stream, start)
+	if result != nil {
+		result.UpstreamEndpoint = GetActualOpenAIUpstreamEndpoint(c)
+	}
+	return result, openAIStreamSilenceError(err)
 }
 
 func (s *OpenAIGatewayService) openAIStreamSilenceUsage(body []byte) OpenAIUsage {

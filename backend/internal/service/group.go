@@ -16,8 +16,11 @@ type GroupCodexModelsManifestConfig = domain.GroupCodexModelsManifestConfig
 type ReasoningEffortMapping = domain.ReasoningEffortMapping
 
 type Group struct {
-	ID             int64
-	Name           string
+	ID   int64
+	Name string
+	// OriginalName preserves the canonical platform group name when Name has been
+	// overlaid with a subsite's custom DisplayName (never serialized to JSON).
+	OriginalName   string `json:"-"`
 	Description    string
 	Platform       string
 	RateMultiplier float64
@@ -126,9 +129,13 @@ type Group struct {
 	// SaveResponseMsgID records Claude/Anthropic response message id (e.g. msg_...)
 	// onto usage_logs when enabled for an Anthropic group.
 	SaveResponseMsgID bool `json:"save_response_msg_id"`
-	AllowLive         bool
-	ForceOpenAIFast   bool // 强制 OpenAI 网关请求使用 service_tier=priority
-	FreeOpenAIFast    bool // OpenAI Fast 请求按 Standard 价格向用户计费
+	// RedactUpstreamErrors controls whether upstream error payloads and messages
+	// are scrubbed with clientprivacy before being returned to clients.
+	// Defaults to true only for OpenAI groups.
+	RedactUpstreamErrors bool `json:"redact_upstream_errors"`
+	AllowLive            bool
+	ForceOpenAIFast      bool // 强制 OpenAI 网关请求使用 service_tier=priority
+	FreeOpenAIFast       bool // OpenAI Fast 请求按 Standard 价格向用户计费
 	// OpenAIFastMultiplier / OpenAIUltrafastMultiplier 是叠加在分组倍率上的服务档位倍率：
 	// nil 沿用官方档位价（Fast 通常 2x，GPT-5.5 为 2.5x，UltraFast 6x）；1 表示不加价。
 	OpenAIFastMultiplier        *float64
@@ -166,6 +173,9 @@ type Group struct {
 	// 分站分销白名单与 L0 平台分销底价倍率（migration 359）。
 	SubsiteDistributable     bool
 	SubsiteMinRateMultiplier *float64
+	// 分站自营分组归属与出资模式（migration 388）。
+	SubsiteID               *int64
+	SelfOperatedFundingMode *string
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -176,6 +186,12 @@ type Group struct {
 	RateLimitedAccountCount int64
 }
 
+// DefaultRedactUpstreamErrorsForPlatform returns the default upstream error
+// redaction policy for a group platform: enabled by default only for OpenAI.
+func DefaultRedactUpstreamErrorsForPlatform(platform string) bool {
+	return strings.EqualFold(strings.TrimSpace(platform), PlatformOpenAI)
+}
+
 // IsGroupBindableInSimpleMode is the shared policy for groups that may be
 // surfaced and bound to accounts while running in simple mode.
 func IsGroupBindableInSimpleMode(group *Group) bool {
@@ -184,6 +200,26 @@ func IsGroupBindableInSimpleMode(group *Group) bool {
 
 func (g *Group) IsActive() bool {
 	return g.Status == StatusActive
+}
+
+// IsSelfOperated reports whether this group is owned by a subsite for self-operated routing.
+func (g *Group) IsSelfOperated() bool {
+	return g != nil && g.SubsiteID != nil && *g.SubsiteID > 0
+}
+
+// NormalizedSelfOperatedFundingMode returns the trimmed self-operated funding mode ("bonus_only" or "balance_only"),
+// defaulting to SubsiteFundingModeBalanceOnly when a self-operated group has no explicit mode set.
+func (g *Group) NormalizedSelfOperatedFundingMode() string {
+	if g == nil || !g.IsSelfOperated() {
+		return ""
+	}
+	if g.SelfOperatedFundingMode != nil {
+		mode := strings.TrimSpace(*g.SelfOperatedFundingMode)
+		if mode == SubsiteFundingModeBonusOnly || mode == SubsiteFundingModeBalanceOnly {
+			return mode
+		}
+	}
+	return SubsiteFundingModeBalanceOnly
 }
 
 func (g *Group) IsSubscriptionType() bool {

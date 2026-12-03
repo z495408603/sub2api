@@ -316,9 +316,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	// Anthropic cache_control TTL：密钥级覆盖优先于管理员全局开关（见
-	// anthropic_cache_ttl_override.go）。inherit 时行为与改动前一字不变。
-	if ttlMode, applyTTL := s.resolveAnthropicCacheTTLMode(ctx, c, account); applyTTL {
-		if err := replaceBody(forceEphemeralCacheControlTTL(body, ttlMode)); err != nil {
+	// anthropic_cache_ttl_override.go）。inherit 时走 injectAnthropicCacheControlTTL1h
+	// （Claude Code 压缩请求自动降为 5m，避免一次性摘要按 1h 写入溢价计费）。
+	if updatedBody, applyTTL := s.applyAnthropicCacheTTLForRequest(ctx, c, account, body); applyTTL {
+		if err := replaceBody(updatedBody); err != nil {
 			return nil, err
 		}
 	}
@@ -425,6 +426,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		lastWireBody = wireBody
 
 		// 发送请求
+		upstreamReq = applySelfOperatedAccountOutboundGuard(upstreamReq, account)
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 		releaseUpstreamRequestPayload(upstreamReq, resp)
 		if err != nil {
@@ -503,6 +505,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
 					retryReq, retryWireBody, buildErr := s.buildUpstreamRequest(upstream.attempt(), c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 					if buildErr == nil {
+						retryReq = applySelfOperatedAccountOutboundGuard(retryReq, account)
 						retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 						releaseUpstreamRequestPayload(retryReq, retryResp)
 						if retryErr == nil {
@@ -545,6 +548,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 									filteredBody2 := FilterSignatureSensitiveBlocksForRetry(body, reqModel)
 									retryReq2, retryWireBody2, buildErr2 := s.buildUpstreamRequest(upstream.attempt(), c, account, filteredBody2, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 									if buildErr2 == nil {
+										retryReq2 = applySelfOperatedAccountOutboundGuard(retryReq2, account)
 										retryResp2, retryErr2 := s.httpUpstream.DoWithTLS(retryReq2, proxyURL, account.ID, account.Concurrency, tlsProfile)
 										releaseUpstreamRequestPayload(retryReq2, retryResp2)
 										if retryErr2 == nil {
@@ -632,6 +636,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 						logger.LegacyPrintf("service.gateway", "Account %d: detected budget_tokens constraint error, retrying with rectified budget (budget_tokens=%d, max_tokens=%d)", account.ID, BudgetRectifyBudgetTokens, BudgetRectifyMaxTokens)
 						budgetRetryReq, budgetWireBody, buildErr := s.buildUpstreamRequest(upstream.attempt(), c, account, rectifiedBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 						if buildErr == nil {
+							budgetRetryReq = applySelfOperatedAccountOutboundGuard(budgetRetryReq, account)
 							budgetRetryResp, retryErr := s.httpUpstream.DoWithTLS(budgetRetryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 							releaseUpstreamRequestPayload(budgetRetryReq, budgetRetryResp)
 							if retryErr == nil {

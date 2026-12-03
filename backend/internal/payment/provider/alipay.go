@@ -36,6 +36,9 @@ var (
 	alipayTradePagePay = func(client *alipay.Client, param alipay.TradePagePay) (*url.URL, error) {
 		return client.TradePagePay(param)
 	}
+	alipayTradeRefund = func(ctx context.Context, client *alipay.Client, param alipay.TradeRefund) (*alipay.TradeRefundRsp, error) {
+		return client.TradeRefund(ctx, param)
+	}
 )
 
 // Alipay implements payment.Provider and payment.CancelableProvider using the smartwalle/alipay SDK.
@@ -337,14 +340,18 @@ func (a *Alipay) Refund(ctx context.Context, req payment.RefundRequest) (*paymen
 		return nil, err
 	}
 
-	result, err := client.TradeRefund(ctx, alipay.TradeRefund{
+	outRequestNo := strings.TrimSpace(req.IdempotencyKey)
+	if outRequestNo == "" {
+		outRequestNo = alipayRefundRequestNo(req.OrderID)
+	}
+	result, err := alipayTradeRefund(ctx, client, alipay.TradeRefund{
 		OutTradeNo:   req.OrderID,
 		RefundAmount: req.Amount,
 		RefundReason: req.Reason,
-		// Alipay deduplicates refunds by OutRequestNo. Keep it stable across
-		// retries so a gateway timeout after accepting the request cannot issue
-		// a second refund when the admin retries.
-		OutRequestNo: alipayRefundRequestNo(req.OrderID),
+		// Alipay deduplicates refunds by OutRequestNo. Prefer the persisted
+		// per-installment key when supplied so equal-amount partial refunds get
+		// distinct keys while retries of the same installment stay idempotent.
+		OutRequestNo: outRequestNo,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("alipay TradeRefund: %w", err)
@@ -355,9 +362,11 @@ func (a *Alipay) Refund(ctx context.Context, req payment.RefundRequest) (*paymen
 		refundStatus = payment.ProviderStatusSuccess
 	}
 
-	refundID := result.TradeNo
+	// Prefer the per-installment outRequestNo as RefundID because result.TradeNo
+	// is the original payment's trade_no and is identical across partial refunds.
+	refundID := strings.TrimSpace(outRequestNo)
 	if refundID == "" {
-		refundID = req.OrderID + alipayRefundSuffix
+		refundID = strings.TrimSpace(result.TradeNo)
 	}
 
 	return &payment.RefundResponse{
@@ -367,7 +376,11 @@ func (a *Alipay) Refund(ctx context.Context, req payment.RefundRequest) (*paymen
 }
 
 func alipayRefundRequestNo(orderID string) string {
-	return strings.TrimSpace(orderID) + alipayRefundSuffix
+	trimmed := strings.TrimSpace(orderID)
+	if trimmed == "" {
+		return ""
+	}
+	return trimmed + alipayRefundSuffix
 }
 
 // CancelPayment closes a pending trade on Alipay.

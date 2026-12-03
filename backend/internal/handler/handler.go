@@ -56,6 +56,7 @@ type AdminHandlers struct {
 	AuditLog               *admin.AuditLogHandler
 	GroupQualityCheck      *admin.GroupQualityCheckHandler
 	Subsite                *admin.SubsiteHandler
+	Team                   *admin.TeamHandler
 }
 
 // Handlers contains all HTTP handlers
@@ -70,6 +71,7 @@ type Handlers struct {
 	Ticket            *TicketHandler
 	ChannelMonitor    *ChannelMonitorUserHandler
 	ChannelMonitorV2  *ChannelMonitorV2Handler
+	VendorStatus      *VendorStatusHandler
 	GroupWatch        *GroupWatchHandler
 	Admin             *AdminHandlers
 	Gateway           *GatewayHandler
@@ -90,6 +92,8 @@ type Handlers struct {
 	IPWhitelistAssist *IPWhitelistAssistHandler
 	Subsite           *SubsiteHandler
 	SubsiteAdmin      *SubsiteAdminHandler
+	Team              *TeamHandler
+	TeamAPIKey        *TeamAPIKeyHandler
 }
 
 // BuildInfo contains build-time information

@@ -189,7 +189,7 @@ export const routes: RouteRecordRaw[] = [
     component: () => import('@/views/auth/SubsiteCallbackView.vue'),
     meta: {
       requiresAuth: false,
-      title: 'Subsite Sign-In Callback',
+      title: 'Sign-In Callback',
       titleKey: 'auth.subsiteCallback.pageTitle'
     }
   },
@@ -345,6 +345,54 @@ export const routes: RouteRecordRaw[] = [
       title: 'Subsite Console',
       titleKey: 'subsiteAdmin.title',
       descriptionKey: 'subsiteAdmin.description'
+    }
+  },
+  {
+    path: '/subsite-apply',
+    name: 'SubsiteApply',
+    component: () => import('@/views/user/SubsiteApplyView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'Open Subsite',
+      titleKey: 'subsiteApply.title',
+      descriptionKey: 'subsiteApply.description'
+    }
+  },
+  {
+    path: '/teams',
+    name: 'Teams',
+    component: () => import('@/views/user/TeamsView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'Teams',
+      titleKey: 'teams.title',
+      descriptionKey: 'teams.description',
+      requiresTeams: true
+    }
+  },
+  {
+    path: '/teams/invite/:token',
+    name: 'TeamInviteAccept',
+    component: () => import('@/views/user/TeamInviteAcceptView.vue'),
+    meta: {
+      requiresAuth: false,
+      title: 'Team Invitation',
+      titleKey: 'teams.invitePage.title'
+    }
+  },
+  {
+    path: '/teams/:id',
+    name: 'TeamWorkspace',
+    component: () => import('@/views/user/TeamWorkspaceView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'Team Workspace',
+      titleKey: 'teams.workspace.title',
+      descriptionKey: 'teams.workspace.description',
+      requiresTeams: true
     }
   },
   {
@@ -940,6 +988,18 @@ export const routes: RouteRecordRaw[] = [
       title: 'Subsite Management',
       titleKey: 'admin.subsites.title',
       descriptionKey: 'admin.subsites.description'
+    }
+  },
+  {
+    path: '/admin/teams',
+    name: 'AdminTeams',
+    component: () => import('@/views/admin/TeamsView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Team Management',
+      titleKey: 'admin.teams.title',
+      descriptionKey: 'admin.teams.description'
     }
   },
 

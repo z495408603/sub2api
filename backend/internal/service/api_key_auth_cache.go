@@ -8,18 +8,24 @@ const APIKeyAuthCacheSchemaVersion = 28
 
 // APIKeyAuthSnapshot API Key 认证缓存快照（仅包含认证所需字段）
 type APIKeyAuthSnapshot struct {
-	ConcurrencyLimit int                      `json:"concurrency_limit"`
-	Version          int                      `json:"version"`
-	APIKeyID         int64                    `json:"api_key_id"`
-	UserID           int64                    `json:"user_id"`
-	GroupID          *int64                   `json:"group_id,omitempty"`
-	RouteGroupIDs    []int64                  `json:"route_group_ids,omitempty"`
-	Name             string                   `json:"name"`
-	Status           string                   `json:"status"`
-	IPWhitelist      []string                 `json:"ip_whitelist,omitempty"`
-	IPBlacklist      []string                 `json:"ip_blacklist,omitempty"`
-	User             APIKeyAuthUserSnapshot   `json:"user"`
-	Group            *APIKeyAuthGroupSnapshot `json:"group,omitempty"`
+	ConcurrencyLimit   int                           `json:"concurrency_limit"`
+	Version            int                           `json:"version"`
+	APIKeyID           int64                         `json:"api_key_id"`
+	UserID             int64                         `json:"user_id"`
+	GroupID            *int64                        `json:"group_id,omitempty"`
+	TeamID             *int64                        `json:"team_id,omitempty"`
+	TeamIdentityLoaded bool                          `json:"team_identity_loaded"`
+	TeamAuthEpoch      int64                         `json:"team_auth_epoch,omitempty"`
+	teamLocalAuthGen   int64                         `json:"-"`
+	RouteGroupIDs      []int64                       `json:"route_group_ids,omitempty"`
+	Name               string                        `json:"name"`
+	Status             string                        `json:"status"`
+	IPWhitelist        []string                      `json:"ip_whitelist,omitempty"`
+	IPBlacklist        []string                      `json:"ip_blacklist,omitempty"`
+	User               APIKeyAuthUserSnapshot        `json:"user"`
+	Group              *APIKeyAuthGroupSnapshot      `json:"group,omitempty"`
+	Team               *APIKeyAuthTeamSnapshot       `json:"team,omitempty"`
+	TeamMember         *APIKeyAuthTeamMemberSnapshot `json:"team_member,omitempty"`
 
 	// Quota fields for API Key independent quota feature
 	Quota     float64 `json:"quota"`      // Quota limit in USD (0 = unlimited)
@@ -111,15 +117,20 @@ type APIKeyAuthGroupSnapshot struct {
 	// ToolPricingConfigLoaded distinguishes snapshots written by binaries that
 	// include ToolRateIndependent / ToolRateMultiplier / FetchPricePer1k from
 	// older shared-Redis snapshots written during blue-green rollout.
-	ToolPricingConfigLoaded         bool                  `json:"tool_pricing_config_loaded,omitempty"`
-	AudioRealtimePricePerMin        *float64              `json:"audio_realtime_price_per_min,omitempty"`
-	AudioTTSPricePerMillionChars    *float64              `json:"audio_tts_price_per_million_chars,omitempty"`
-	AudioSTTPricePerHour            *float64              `json:"audio_stt_price_per_hour,omitempty"`
-	LongContextPricingEnabled       bool                  `json:"long_context_pricing_enabled"`
-	ModelPricing                    []ChannelModelPricing `json:"model_pricing,omitempty"`
-	ClaudeCodeOnly                  bool                  `json:"claude_code_only"`
-	FallbackGroupID                 *int64                `json:"fallback_group_id,omitempty"`
-	FallbackGroupIDOnInvalidRequest *int64                `json:"fallback_group_id_on_invalid_request,omitempty"`
+	ToolPricingConfigLoaded    bool     `json:"tool_pricing_config_loaded,omitempty"`
+	GrokModerationRefusalPrice *float64 `json:"grok_moderation_refusal_price,omitempty"`
+	// GrokModerationRefusalConfigLoaded distinguishes snapshots written by binaries
+	// that select and serialize GrokModerationRefusalPrice from legacy shared-Redis
+	// snapshots written before the fix (where nil would silently fall back to $0.10).
+	GrokModerationRefusalConfigLoaded bool                  `json:"grok_moderation_refusal_config_loaded,omitempty"`
+	AudioRealtimePricePerMin          *float64              `json:"audio_realtime_price_per_min,omitempty"`
+	AudioTTSPricePerMillionChars      *float64              `json:"audio_tts_price_per_million_chars,omitempty"`
+	AudioSTTPricePerHour              *float64              `json:"audio_stt_price_per_hour,omitempty"`
+	LongContextPricingEnabled         bool                  `json:"long_context_pricing_enabled"`
+	ModelPricing                      []ChannelModelPricing `json:"model_pricing,omitempty"`
+	ClaudeCodeOnly                    bool                  `json:"claude_code_only"`
+	FallbackGroupID                   *int64                `json:"fallback_group_id,omitempty"`
+	FallbackGroupIDOnInvalidRequest   *int64                `json:"fallback_group_id_on_invalid_request,omitempty"`
 
 	// Model routing is used by gateway account selection, so it must be part of auth cache snapshot.
 	// Only anthropic groups use these fields; others may leave them empty.
@@ -137,17 +148,20 @@ type APIKeyAuthGroupSnapshot struct {
 	// 快照没有这个字段——必须能和"显式 false"区分开，见 snapshotCrossProtocolEnabled。
 	// 不靠升 apiKeyAuthSnapshotVersion 来区分：缓存键不含版本，升版会让新旧进程在
 	// 灰度期互相把对方的条目判失效，每次 L1 未命中都打到数据库认证查询上。
-	CrossProtocolConversionEnabled *bool                             `json:"cross_protocol_conversion_enabled,omitempty"`
-	ReturnRequestedModel           bool                              `json:"return_requested_model"`
-	SaveResponseMsgID              bool                              `json:"save_response_msg_id"`
-	AllowLive                      bool                              `json:"allow_live"`
-	ForceOpenAIFast                bool                              `json:"force_openai_fast"`
-	FreeOpenAIFast                 bool                              `json:"free_openai_fast"`
-	OpenAIFastMultiplier           *float64                          `json:"openai_fast_multiplier,omitempty"`
-	OpenAIUltrafastMultiplier      *float64                          `json:"openai_ultrafast_multiplier,omitempty"`
-	DefaultMappedModel             string                            `json:"default_mapped_model,omitempty"`
-	MessagesDispatchModelConfig    OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config,omitempty"`
-	ModelAllowlist                 GroupModelAllowlist               `json:"model_allowlist,omitempty"`
+	CrossProtocolConversionEnabled *bool `json:"cross_protocol_conversion_enabled,omitempty"`
+	ReturnRequestedModel           bool  `json:"return_requested_model"`
+	SaveResponseMsgID              bool  `json:"save_response_msg_id"`
+	// RedactUpstreamErrors 分组级上游报错脱敏开关。用指针兼容灰度期旧版进程写入的
+	// 共享 Redis 快照：nil 时按平台默认值解析（仅 OpenAI 默认开启），不升快照版本号。
+	RedactUpstreamErrors        *bool                             `json:"redact_upstream_errors,omitempty"`
+	AllowLive                   bool                              `json:"allow_live"`
+	ForceOpenAIFast             bool                              `json:"force_openai_fast"`
+	FreeOpenAIFast              bool                              `json:"free_openai_fast"`
+	OpenAIFastMultiplier        *float64                          `json:"openai_fast_multiplier,omitempty"`
+	OpenAIUltrafastMultiplier   *float64                          `json:"openai_ultrafast_multiplier,omitempty"`
+	DefaultMappedModel          string                            `json:"default_mapped_model,omitempty"`
+	MessagesDispatchModelConfig OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config,omitempty"`
+	ModelAllowlist              GroupModelAllowlist               `json:"model_allowlist,omitempty"`
 	// CodexModelsManifestConfig 与 ModelAllowlist 一样在认证快照分组里透传，
 	// Codex /models handler 直接读认证分组对象。
 	CodexModelsManifestConfig GroupCodexModelsManifestConfig `json:"codex_models_manifest_config,omitempty"`
@@ -189,9 +203,37 @@ type APIKeyAuthGroupSnapshot struct {
 	SearchProviderAPIKey       *string `json:"search_provider_api_key,omitempty"`
 	SearchProviderConfigLoaded bool    `json:"search_provider_config_loaded,omitempty"`
 
-	// Subsite distribution metadata for zero-PG-query rate clamping.
+	// Subsite distribution & self-operated metadata for zero-PG-query rate clamping and R4 isolation.
 	SubsiteDistributable     bool     `json:"subsite_distributable,omitempty"`
 	SubsiteMinRateMultiplier *float64 `json:"subsite_min_rate_multiplier,omitempty"`
+	SubsiteID                *int64   `json:"subsite_id,omitempty"`
+	SelfOperatedFundingMode  *string  `json:"self_operated_funding_mode,omitempty"`
+	SelfOperatedConfigLoaded bool     `json:"self_operated_config_loaded,omitempty"`
+}
+
+// APIKeyAuthTeamSnapshot 团队上下文快照
+type APIKeyAuthTeamSnapshot struct {
+	ID                 int64      `json:"id"`
+	Name               string     `json:"name"`
+	Status             string     `json:"status"`
+	OwnerUserID        int64      `json:"owner_user_id"`
+	SubsiteID          *int64     `json:"subsite_id,omitempty"`
+	Balance            float64    `json:"balance"`
+	DailyLimitUSD      *float64   `json:"daily_limit_usd,omitempty"`
+	DailyUsageUSD      float64    `json:"daily_usage_usd"`
+	DailyWindowStart   *time.Time `json:"daily_window_start,omitempty"`
+	MonthlyLimitUSD    *float64   `json:"monthly_limit_usd,omitempty"`
+	MonthlyUsageUSD    float64    `json:"monthly_usage_usd"`
+	MonthlyWindowStart *time.Time `json:"monthly_window_start,omitempty"`
+}
+
+// APIKeyAuthTeamMemberSnapshot 团队成员上下文快照
+type APIKeyAuthTeamMemberSnapshot struct {
+	ID         int64   `json:"id"`
+	Role       string  `json:"role"`
+	Status     string  `json:"status"`
+	QuotaLimit float64 `json:"quota_limit"`
+	QuotaUsed  float64 `json:"quota_used"`
 }
 
 // APIKeyAuthCacheEntry 缓存条目，支持负缓存

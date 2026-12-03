@@ -64,6 +64,7 @@ type APIKey struct {
 	ConcurrencyLimit int     `json:"concurrency_limit"`
 	ID               int64   `json:"id"`
 	UserID           int64   `json:"user_id"`
+	TeamID           *int64  `json:"team_id,omitempty"`
 	KeyPrefix        string  `json:"key_prefix"`
 	KeyMasked        string  `json:"key_masked"`
 	Name             string  `json:"name"`
@@ -233,6 +234,9 @@ type Group struct {
 	LaunchedAt       *time.Time             `json:"launched_at,omitempty"`
 	LaunchRate       *float64               `json:"launch_rate,omitempty"`
 
+	IsSelfOperated          bool    `json:"is_self_operated,omitempty"`
+	SelfOperatedFundingMode *string `json:"self_operated_funding_mode,omitempty"`
+
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -260,6 +264,8 @@ type AdminGroup struct {
 	ReturnRequestedModel bool `json:"return_requested_model"`
 	// SaveResponseMsgID controls persisting Claude/Anthropic response message IDs on usage logs.
 	SaveResponseMsgID bool `json:"save_response_msg_id"`
+	// RedactUpstreamErrors controls whether upstream error bodies/messages are redacted for clients.
+	RedactUpstreamErrors bool `json:"redact_upstream_errors"`
 	// 搜索上游配置仅供主管理员读取，普通分组及其嵌套 DTO 不携带。
 	// 密钥本身永不返回，只暴露是否已配置。
 	SearchProviderBaseURL   *string `json:"search_provider_base_url"`
@@ -553,20 +559,21 @@ type Proxy struct {
 
 type ProxyWithAccountCount struct {
 	Proxy
-	AccountCount   int64  `json:"account_count"`
-	LatencyMs      *int64 `json:"latency_ms,omitempty"`
-	LatencyStatus  string `json:"latency_status,omitempty"`
-	LatencyMessage string `json:"latency_message,omitempty"`
-	IPAddress      string `json:"ip_address,omitempty"`
-	Country        string `json:"country,omitempty"`
-	CountryCode    string `json:"country_code,omitempty"`
-	Region         string `json:"region,omitempty"`
-	City           string `json:"city,omitempty"`
-	QualityStatus  string `json:"quality_status,omitempty"`
-	QualityScore   *int   `json:"quality_score,omitempty"`
-	QualityGrade   string `json:"quality_grade,omitempty"`
-	QualitySummary string `json:"quality_summary,omitempty"`
-	QualityChecked *int64 `json:"quality_checked,omitempty"`
+	AccountCount   int64      `json:"account_count"`
+	LatencyMs      *int64     `json:"latency_ms,omitempty"`
+	LatencyStatus  string     `json:"latency_status,omitempty"`
+	LatencyMessage string     `json:"latency_message,omitempty"`
+	IPAddress      string     `json:"ip_address,omitempty"`
+	Country        string     `json:"country,omitempty"`
+	CountryCode    string     `json:"country_code,omitempty"`
+	Region         string     `json:"region,omitempty"`
+	City           string     `json:"city,omitempty"`
+	QualityStatus  string     `json:"quality_status,omitempty"`
+	QualityScore   *int       `json:"quality_score,omitempty"`
+	QualityGrade   string     `json:"quality_grade,omitempty"`
+	QualitySummary string     `json:"quality_summary,omitempty"`
+	QualityChecked *int64     `json:"quality_checked,omitempty"`
+	LatencyChecked *time.Time `json:"latency_checked_at,omitempty"`
 }
 
 // AdminProxy 是管理员接口使用的 proxy DTO（包含密码等敏感字段）。
@@ -579,20 +586,21 @@ type AdminProxy struct {
 // AdminProxyWithAccountCount 是管理员接口使用的带账号统计的 proxy DTO。
 type AdminProxyWithAccountCount struct {
 	AdminProxy
-	AccountCount   int64  `json:"account_count"`
-	LatencyMs      *int64 `json:"latency_ms,omitempty"`
-	LatencyStatus  string `json:"latency_status,omitempty"`
-	LatencyMessage string `json:"latency_message,omitempty"`
-	IPAddress      string `json:"ip_address,omitempty"`
-	Country        string `json:"country,omitempty"`
-	CountryCode    string `json:"country_code,omitempty"`
-	Region         string `json:"region,omitempty"`
-	City           string `json:"city,omitempty"`
-	QualityStatus  string `json:"quality_status,omitempty"`
-	QualityScore   *int   `json:"quality_score,omitempty"`
-	QualityGrade   string `json:"quality_grade,omitempty"`
-	QualitySummary string `json:"quality_summary,omitempty"`
-	QualityChecked *int64 `json:"quality_checked,omitempty"`
+	AccountCount   int64      `json:"account_count"`
+	LatencyMs      *int64     `json:"latency_ms,omitempty"`
+	LatencyStatus  string     `json:"latency_status,omitempty"`
+	LatencyMessage string     `json:"latency_message,omitempty"`
+	IPAddress      string     `json:"ip_address,omitempty"`
+	Country        string     `json:"country,omitempty"`
+	CountryCode    string     `json:"country_code,omitempty"`
+	Region         string     `json:"region,omitempty"`
+	City           string     `json:"city,omitempty"`
+	QualityStatus  string     `json:"quality_status,omitempty"`
+	QualityScore   *int       `json:"quality_score,omitempty"`
+	QualityGrade   string     `json:"quality_grade,omitempty"`
+	QualitySummary string     `json:"quality_summary,omitempty"`
+	QualityChecked *int64     `json:"quality_checked,omitempty"`
+	LatencyChecked *time.Time `json:"latency_checked_at,omitempty"`
 }
 
 type ProxyAccountSummary struct {
@@ -628,6 +636,13 @@ type RedeemCode struct {
 
 	User  *User  `json:"user,omitempty"`
 	Group *Group `json:"group,omitempty"`
+
+	// Authoritative post-redemption balance/concurrency returned by POST /api/v1/redeem.
+	Message                string   `json:"message,omitempty"`
+	SubsiteID              *int64   `json:"subsite_id,omitempty"`
+	NewBalance             *float64 `json:"new_balance,omitempty"`
+	NewSubsiteBonusBalance *float64 `json:"new_subsite_bonus_balance,omitempty"`
+	NewConcurrency         *int     `json:"new_concurrency,omitempty"`
 }
 
 // GeneratedRedeemCode 是「生成卡密」接口的一次性响应元素。
@@ -725,6 +740,11 @@ type UsageLog struct {
 	// ResponseMsgID is the Claude/Anthropic message id (e.g. msg_...) when enabled on the group.
 	ResponseMsgID *string `json:"response_msg_id,omitempty"`
 	Model         string  `json:"model"`
+	// ResponseModel is the final model that actually answered the request. It is
+	// only populated for regular users when the record's channel enables
+	// features_config.expose_response_model and it differs from Model. The
+	// intermediate mapping chain is never exposed.
+	ResponseModel *string `json:"response_model,omitempty"`
 	// Associated semantic error code, not wire HTTP status or proof of delivery.
 	// Only status is exposed; raw provider errors remain in Ops.
 	FailureStatusCode *int `json:"failure_status_code,omitempty"`
@@ -744,6 +764,7 @@ type UsageLog struct {
 
 	GroupID        *int64 `json:"group_id"`
 	SubscriptionID *int64 `json:"subscription_id"`
+	TeamID         *int64 `json:"team_id,omitempty"`
 
 	InputTokens         int `json:"input_tokens"`
 	OutputTokens        int `json:"output_tokens"`

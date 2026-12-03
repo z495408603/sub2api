@@ -126,6 +126,23 @@ type GroupPriceChangeNotifier interface {
 	NotifyGroupPriceChanged(ctx context.Context, before, after GroupPricingSnapshot)
 }
 
+// SubsiteGroupPriceChangeInput describes one committed subsite-level group retail rate change.
+type SubsiteGroupPriceChangeInput struct {
+	SubsiteID int64
+	GroupID   int64
+	GroupName string
+	Platform  string
+	OldRate   float64
+	NewRate   float64
+	UpdatedAt time.Time
+}
+
+// SubsiteGroupPriceChangeNotifier notifies active subscribed users belonging to a
+// specific subsite after a subsite group retail rate change commits.
+type SubsiteGroupPriceChangeNotifier interface {
+	NotifySubsiteGroupPriceChanged(ctx context.Context, change SubsiteGroupPriceChangeInput)
+}
+
 // GroupMonitorWatchEvaluator evaluates channel-monitor status transitions after aggregation.
 type GroupMonitorWatchEvaluator interface {
 	EvaluateMonitorTransitions(ctx context.Context, now time.Time)
@@ -461,12 +478,33 @@ type GroupWatchService struct {
 	settingRepo              SettingRepository
 	notificationEmailService *NotificationEmailService
 
-	pushMu       sync.RWMutex
-	pushNotifier PushNotifier
+	pushMu         sync.RWMutex
+	pushNotifier   PushNotifier
+	subsiteService *SubsiteService
 
 	// asyncDispatch allows tests to toggle synchronous delivery deterministically.
 	syncDispatch bool
 	now          func() time.Time
+}
+
+func (s *GroupWatchService) SetSubsiteService(subsiteService *SubsiteService) {
+	if s == nil {
+		return
+	}
+	s.subsiteService = subsiteService
+}
+
+func (s *GroupWatchService) resolveSubsiteService() *SubsiteService {
+	if s == nil {
+		return nil
+	}
+	if s.subsiteService != nil {
+		return s.subsiteService
+	}
+	if provider, ok := s.groupAuthorizer.(interface{ SubsiteService() *SubsiteService }); ok {
+		return provider.SubsiteService()
+	}
+	return nil
 }
 
 func NewGroupWatchService(
@@ -800,19 +838,23 @@ func groupFreshMonitorBuckets(items []ChannelMonitorV2MatrixRow, now time.Time) 
 }
 
 type groupWatchDispatchEvent struct {
-	GroupID        int64
-	GroupName      string
-	Platform       string
-	EventType      string
-	EmailEvent     string
-	DedupeKey      string
-	Title          string
-	Content        string
-	BarkBody       string
-	Metadata       map[string]string
-	EmailVariables map[string]string
-	ReminderKey    string
-	OccurredAt     time.Time
+	TargetSubsiteID int64
+	GroupID         int64
+	GroupName       string
+	Platform        string
+	PlatformLabel   string
+	ChangedAtStr    string
+	Changes         []GroupPriceChangeItem
+	EventType       string
+	EmailEvent      string
+	DedupeKey       string
+	Title           string
+	Content         string
+	BarkBody        string
+	Metadata        map[string]string
+	EmailVariables  map[string]string
+	ReminderKey     string
+	OccurredAt      time.Time
 }
 
 func priceEditDedupeHash(before, after GroupPricingSnapshot) string {
@@ -821,6 +863,13 @@ func priceEditDedupeHash(before, after GroupPricingSnapshot) string {
 	if raw, err := json.Marshal([2]GroupPricingSnapshot{before, after}); err == nil {
 		_, _ = h.Write(raw)
 	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func subsitePriceEditDedupeHash(change SubsiteGroupPriceChangeInput) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "subsite=%d|group=%d|updated=%d|old=%.6f|new=%.6f",
+		change.SubsiteID, change.GroupID, change.UpdatedAt.UTC().UnixNano(), change.OldRate, change.NewRate)
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
@@ -851,15 +900,18 @@ func (s *GroupWatchService) NotifyGroupPriceChanged(ctx context.Context, before,
 	shortHash := priceEditDedupeHash(before, after)
 
 	event := groupWatchDispatchEvent{
-		GroupID:    after.ID,
-		GroupName:  groupName,
-		Platform:   after.Platform,
-		EventType:  GroupWatchEventPriceChanged,
-		EmailEvent: NotificationEmailEventGroupWatchPriceChanged,
-		DedupeKey:  fmt.Sprintf("group:%d:price:%s", after.ID, shortHash),
-		Title:      fmt.Sprintf("分组改价：%s", groupName),
-		Content:    fmt.Sprintf("您订阅的分组「%s」（%s）发生价格调整：%s。", groupName, platformLabel, summaryText),
-		BarkBody:   fmt.Sprintf("%s：%s", groupName, summaryText),
+		GroupID:       after.ID,
+		GroupName:     groupName,
+		Platform:      after.Platform,
+		PlatformLabel: platformLabel,
+		ChangedAtStr:  changedAtStr,
+		Changes:       changes,
+		EventType:     GroupWatchEventPriceChanged,
+		EmailEvent:    NotificationEmailEventGroupWatchPriceChanged,
+		DedupeKey:     fmt.Sprintf("group:%d:price:%s", after.ID, shortHash),
+		Title:         fmt.Sprintf("分组改价：%s", groupName),
+		Content:       fmt.Sprintf("您订阅的分组「%s」（%s）发生价格调整：%s。", groupName, platformLabel, summaryText),
+		BarkBody:      fmt.Sprintf("%s：%s", groupName, summaryText),
 		Metadata: map[string]string{
 			"group_id":       strconv.FormatInt(after.ID, 10),
 			"group_name":     groupName,
@@ -887,6 +939,138 @@ func (s *GroupWatchService) NotifyGroupPriceChanged(ctx context.Context, before,
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("panic dispatching group price change notification", "group_id", after.ID, "recover", r)
+			}
+		}()
+		dispatchCtx, cancel := context.WithTimeout(context.Background(), groupWatchDeliveryTimeout)
+		defer cancel()
+		_ = s.deliverEventToSubscribers(dispatchCtx, event)
+	}()
+}
+
+func formatGroupWatchRateWithPrecision(v float64, decimals int) string {
+	scale := math.Pow10(decimals)
+	rounded := math.Round(v*scale) / scale
+	if math.Abs(rounded) < 1e-12 {
+		rounded = 0
+	}
+	if math.Abs(rounded*100-math.Round(rounded*100)) < 1e-6 {
+		return fmt.Sprintf("%.2f", rounded)
+	}
+	return strings.TrimRight(strconv.FormatFloat(rounded, 'f', decimals, 64), "0")
+}
+
+func formatGroupWatchRateChange(oldRate, newRate float64) (oldStr, newStr, dir, sign, deltaStr string) {
+	decimals := 4
+	scale := 1e4
+	oldRounded := math.Round(oldRate*scale) / scale
+	newRounded := math.Round(newRate*scale) / scale
+	if math.Abs(newRounded-oldRounded) < 1e-9 {
+		decimals = 6
+		scale = 1e6
+		oldRounded = math.Round(oldRate*scale) / scale
+		newRounded = math.Round(newRate*scale) / scale
+	}
+	delta := math.Round((newRounded-oldRounded)*scale) / scale
+	dir = "上涨"
+	sign = "+"
+	if delta < 0 {
+		dir = "下调"
+		sign = ""
+	}
+	return formatGroupWatchRateWithPrecision(oldRounded, decimals),
+		formatGroupWatchRateWithPrecision(newRounded, decimals),
+		dir,
+		sign,
+		formatGroupWatchRateWithPrecision(delta, decimals)
+}
+
+// NotifySubsiteGroupPriceChanged notifies active authorized subscribers belonging
+// strictly to change.SubsiteID after a subsite group retail rate change commits.
+// Main-site users and users of other subsites are never notified, and platform
+// wholesale floor rates are never included.
+func (s *GroupWatchService) NotifySubsiteGroupPriceChanged(ctx context.Context, change SubsiteGroupPriceChangeInput) {
+	if s == nil || s.repo == nil || change.SubsiteID <= 0 || change.GroupID <= 0 {
+		return
+	}
+	if math.IsNaN(change.OldRate) || math.IsInf(change.OldRate, 0) ||
+		math.IsNaN(change.NewRate) || math.IsInf(change.NewRate, 0) ||
+		change.OldRate <= 0 || change.NewRate <= 0 {
+		return
+	}
+	if !floatDiffers(change.OldRate, change.NewRate) {
+		return
+	}
+	if s.resolveSubsiteService() == nil {
+		logger.LegacyPrintf("service.group_watch", "[GroupWatch] subsite service unavailable; skipping subsite price notification subsite=%d group=%d", change.SubsiteID, change.GroupID)
+		return
+	}
+
+	now := s.now().UTC()
+	if change.UpdatedAt.IsZero() {
+		change.UpdatedAt = now
+	}
+	oldStr, newStr, dir, sign, deltaStr := formatGroupWatchRateChange(change.OldRate, change.NewRate)
+	summaryText := fmt.Sprintf("基础倍率 %sx → %sx（%s %s%sx）",
+		oldStr,
+		newStr,
+		dir,
+		sign,
+		deltaStr,
+	)
+	groupName := strings.TrimSpace(change.GroupName)
+	if groupName == "" {
+		groupName = fmt.Sprintf("分组 #%d", change.GroupID)
+	}
+	platformLabel := groupWatchPlatformLabel(change.Platform)
+	changedAtStr := now.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05")
+	shortHash := subsitePriceEditDedupeHash(change)
+
+	event := groupWatchDispatchEvent{
+		TargetSubsiteID: change.SubsiteID,
+		GroupID:         change.GroupID,
+		GroupName:       groupName,
+		Platform:        change.Platform,
+		PlatformLabel:   platformLabel,
+		ChangedAtStr:    changedAtStr,
+		Changes: []GroupPriceChangeItem{{
+			Field:   "rate_multiplier",
+			Summary: summaryText,
+		}},
+		EventType:  GroupWatchEventPriceChanged,
+		EmailEvent: NotificationEmailEventGroupWatchPriceChanged,
+		DedupeKey:  fmt.Sprintf("subsite:%d:group:%d:price:%s", change.SubsiteID, change.GroupID, shortHash),
+		Title:      fmt.Sprintf("分组改价：%s", groupName),
+		Content:    fmt.Sprintf("您订阅的分组「%s」（%s）发生价格调整：%s。", groupName, platformLabel, summaryText),
+		BarkBody:   fmt.Sprintf("%s：%s", groupName, summaryText),
+		Metadata: map[string]string{
+			"group_id":       strconv.FormatInt(change.GroupID, 10),
+			"group_name":     groupName,
+			"platform":       change.Platform,
+			"changed_fields": "rate_multiplier",
+			"summary":        summaryText,
+			"old_rate":       fmt.Sprintf("%.6g", change.OldRate),
+			"new_rate":       fmt.Sprintf("%.6g", change.NewRate),
+			"scope":          "subsite",
+		},
+		EmailVariables: map[string]string{
+			"group_name":           groupName,
+			"platform":             platformLabel,
+			"price_change_summary": summaryText,
+			"changed_at":           changedAtStr,
+		},
+		ReminderKey: fmt.Sprintf("subsite-%d-price-%s", change.SubsiteID, shortHash),
+		OccurredAt:  now,
+	}
+
+	if s.syncDispatch {
+		_ = s.deliverEventToSubscribers(ctx, event)
+		return
+	}
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("panic dispatching subsite group price change notification",
+					"subsite_id", change.SubsiteID, "group_id", change.GroupID, "recover", r)
 			}
 		}()
 		dispatchCtx, cancel := context.WithTimeout(context.Background(), groupWatchDeliveryTimeout)
@@ -1162,28 +1346,67 @@ func (s *GroupWatchService) deliverEventToSubscribers(ctx context.Context, event
 
 	for _, sub := range subs {
 		sub := sub
-		allowed, accessErr := s.canUserAccessGroup(ctx, sub.UserID, sub.Role, event.GroupID)
-		if accessErr != nil {
-			logger.LegacyPrintf("service.group_watch", "[GroupWatch] access check failed user=%d group=%d: %v", sub.UserID, event.GroupID, accessErr)
-			hadRetryableErr.Store(true)
-			continue
-		}
-		if !allowed {
-			continue
+		var (
+			subEvent      groupWatchDispatchEvent
+			subStatusURL  string
+			shouldDeliver bool
+			customizeErr  error
+		)
+		if event.TargetSubsiteID > 0 {
+			// Subsite-scoped events filter strictly by subscriber subsite_id first so
+			// main-site and other-subsite subscribers are skipped without extra lookups.
+			subEvent, subStatusURL, shouldDeliver, customizeErr = s.customizeEventForSubsiteSubscriber(ctx, sub.UserID, event, statusURL)
+			if customizeErr != nil {
+				logger.LegacyPrintf("service.group_watch", "[GroupWatch] subsite lookup failed user=%d group=%d: %v", sub.UserID, event.GroupID, customizeErr)
+				hadRetryableErr.Store(true)
+				continue
+			}
+			if !shouldDeliver {
+				continue
+			}
+			allowed, accessErr := s.canUserAccessGroup(ctx, sub.UserID, sub.Role, event.GroupID)
+			if accessErr != nil {
+				logger.LegacyPrintf("service.group_watch", "[GroupWatch] access check failed user=%d group=%d: %v", sub.UserID, event.GroupID, accessErr)
+				hadRetryableErr.Store(true)
+				continue
+			}
+			if !allowed {
+				continue
+			}
+		} else {
+			allowed, accessErr := s.canUserAccessGroup(ctx, sub.UserID, sub.Role, event.GroupID)
+			if accessErr != nil {
+				logger.LegacyPrintf("service.group_watch", "[GroupWatch] access check failed user=%d group=%d: %v", sub.UserID, event.GroupID, accessErr)
+				hadRetryableErr.Store(true)
+				continue
+			}
+			if !allowed {
+				continue
+			}
+
+			subEvent, subStatusURL, shouldDeliver, customizeErr = s.customizeEventForSubsiteSubscriber(ctx, sub.UserID, event, statusURL)
+			if customizeErr != nil {
+				logger.LegacyPrintf("service.group_watch", "[GroupWatch] subsite lookup failed user=%d group=%d: %v", sub.UserID, event.GroupID, customizeErr)
+				hadRetryableErr.Store(true)
+				continue
+			}
+			if !shouldDeliver {
+				continue
+			}
 		}
 
 		rec, upsertErr := s.repo.UpsertNotificationForDelivery(ctx, UserGroupWatchNotification{
 			UserID:    sub.UserID,
-			GroupID:   event.GroupID,
-			EventType: event.EventType,
-			DedupeKey: event.DedupeKey,
-			Title:     event.Title,
-			Content:   event.Content,
-			Metadata:  event.Metadata,
-			CreatedAt: event.OccurredAt,
+			GroupID:   subEvent.GroupID,
+			EventType: subEvent.EventType,
+			DedupeKey: subEvent.DedupeKey,
+			Title:     subEvent.Title,
+			Content:   subEvent.Content,
+			Metadata:  subEvent.Metadata,
+			CreatedAt: subEvent.OccurredAt,
 		})
 		if upsertErr != nil {
-			logger.LegacyPrintf("service.group_watch", "[GroupWatch] upsert notification user=%d group=%d failed: %v", sub.UserID, event.GroupID, upsertErr)
+			logger.LegacyPrintf("service.group_watch", "[GroupWatch] upsert notification user=%d group=%d failed: %v", sub.UserID, subEvent.GroupID, upsertErr)
 			hadRetryableErr.Store(true)
 			continue
 		}
@@ -1191,16 +1414,16 @@ func (s *GroupWatchService) deliverEventToSubscribers(ctx context.Context, event
 		deliverChannels := func() {
 			defer func() {
 				if r := recover(); r != nil {
-					slog.Error("panic in group watch channel delivery", "user_id", sub.UserID, "group_id", event.GroupID, "recover", r)
+					slog.Error("panic in group watch channel delivery", "user_id", sub.UserID, "group_id", subEvent.GroupID, "recover", r)
 				}
 			}()
 			canRetry := rec.Attempts < groupWatchMaxDeliveryAttempts
 			if pushNotifier != nil && !rec.DeliveredChannels["bark"] {
 				pushCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				err := pushNotifier.PushToUser(pushCtx, sub.UserID, event.Title, event.BarkBody, groupWatchBarkGroup)
+				err := pushNotifier.PushToUser(pushCtx, sub.UserID, subEvent.Title, subEvent.BarkBody, groupWatchBarkGroup)
 				cancel()
 				if err != nil {
-					slog.Warn("group watch bark push failed", "user_id", sub.UserID, "group_id", event.GroupID, "error", err)
+					slog.Warn("group watch bark push failed", "user_id", sub.UserID, "group_id", subEvent.GroupID, "error", err)
 					if canRetry {
 						hadRetryableErr.Store(true)
 					}
@@ -1208,8 +1431,8 @@ func (s *GroupWatchService) deliverEventToSubscribers(ctx context.Context, event
 					_ = s.repo.MarkNotificationChannelDelivered(ctx, rec.ID, "bark")
 				}
 			}
-			if s.notificationEmailService != nil && event.EmailEvent != "" {
-				if !s.sendSubscriberEmails(ctx, sub, event, statusURL, rec) && canRetry {
+			if s.notificationEmailService != nil && subEvent.EmailEvent != "" {
+				if !s.sendSubscriberEmails(ctx, sub, subEvent, subStatusURL, rec) && canRetry {
 					hadRetryableErr.Store(true)
 				}
 			}
@@ -1229,6 +1452,172 @@ func (s *GroupWatchService) deliverEventToSubscribers(ctx context.Context, event
 	}
 	wg.Wait()
 	return !hadRetryableErr.Load()
+}
+
+func (s *GroupWatchService) customizeEventForSubsiteSubscriber(
+	ctx context.Context,
+	userID int64,
+	event groupWatchDispatchEvent,
+	statusURL string,
+) (groupWatchDispatchEvent, string, bool, error) {
+	subsiteSvc := s.resolveSubsiteService()
+	if event.TargetSubsiteID > 0 {
+		// Subsite-scoped events fail closed if tenant membership cannot be verified
+		// and NEVER leak to main-site users or users belonging to another subsite.
+		if subsiteSvc == nil || userID <= 0 {
+			return event, statusURL, false, nil
+		}
+		subsiteID, err := subsiteSvc.GetUserSubsiteIDCached(ctx, userID)
+		if err != nil {
+			return event, statusURL, false, err
+		}
+		if subsiteID == nil || *subsiteID != event.TargetSubsiteID {
+			return event, statusURL, false, nil
+		}
+
+		userStatusURL := ""
+		if _, origin, ok := subsiteSvc.ResolveActiveBrandByUserID(ctx, userID); ok {
+			if trimmed := strings.TrimRight(strings.TrimSpace(origin), "/"); trimmed != "" {
+				userStatusURL = trimmed + "/monitor"
+			}
+		}
+
+		displayName := subsiteSvc.GroupDisplayNameForUser(ctx, userID, subsiteID, event.GroupID, event.GroupName)
+		if strings.TrimSpace(displayName) == "" {
+			displayName = event.GroupName
+		}
+
+		cloned := event
+		cloned.GroupName = displayName
+		if len(event.Metadata) > 0 {
+			meta := make(map[string]string, len(event.Metadata))
+			for k, v := range event.Metadata {
+				meta[k] = v
+			}
+			meta["group_name"] = displayName
+			cloned.Metadata = meta
+		}
+		if len(event.EmailVariables) > 0 {
+			vars := make(map[string]string, len(event.EmailVariables))
+			for k, v := range event.EmailVariables {
+				vars[k] = v
+			}
+			vars["group_name"] = displayName
+			cloned.EmailVariables = vars
+		}
+		if displayName != event.GroupName && event.GroupName != "" {
+			if event.EventType == GroupWatchEventPriceChanged && len(event.Changes) > 0 {
+				summaries := make([]string, 0, len(event.Changes))
+				for _, ch := range event.Changes {
+					summaries = append(summaries, ch.Summary)
+				}
+				summaryText := strings.Join(summaries, "；")
+				platformLabel := event.PlatformLabel
+				if platformLabel == "" {
+					platformLabel = groupWatchPlatformLabel(event.Platform)
+				}
+				cloned.Title = fmt.Sprintf("分组改价：%s", displayName)
+				cloned.Content = fmt.Sprintf("您订阅的分组「%s」（%s）发生价格调整：%s。", displayName, platformLabel, summaryText)
+				cloned.BarkBody = fmt.Sprintf("%s：%s", displayName, summaryText)
+			} else {
+				cloned.Title = strings.ReplaceAll(event.Title, event.GroupName, displayName)
+				cloned.Content = strings.ReplaceAll(event.Content, event.GroupName, displayName)
+				cloned.BarkBody = strings.ReplaceAll(event.BarkBody, event.GroupName, displayName)
+			}
+		}
+		return cloned, userStatusURL, true, nil
+	}
+
+	if subsiteSvc == nil || userID <= 0 {
+		return event, statusURL, true, nil
+	}
+	subsiteID, err := subsiteSvc.GetUserSubsiteIDCached(ctx, userID)
+	if err != nil {
+		// Fail closed so transient lookup errors never persist or deliver unfiltered
+		// platform wholesale pricing to subsite subscribers; caller defers for retry.
+		return event, statusURL, false, err
+	}
+	if subsiteID == nil || *subsiteID <= 0 {
+		return event, statusURL, true, nil
+	}
+
+	userStatusURL := ""
+	if _, origin, ok := subsiteSvc.ResolveActiveBrandByUserID(ctx, userID); ok {
+		if trimmed := strings.TrimRight(strings.TrimSpace(origin), "/"); trimmed != "" {
+			userStatusURL = trimmed + "/monitor"
+		}
+	}
+
+	displayName := subsiteSvc.GroupDisplayNameForUser(ctx, userID, subsiteID, event.GroupID, event.GroupName)
+	if strings.TrimSpace(displayName) == "" {
+		displayName = event.GroupName
+	}
+
+	cloned := event
+	cloned.GroupName = displayName
+	if len(event.Metadata) > 0 {
+		meta := make(map[string]string, len(event.Metadata))
+		for k, v := range event.Metadata {
+			meta[k] = v
+		}
+		meta["group_name"] = displayName
+		cloned.Metadata = meta
+	}
+	if len(event.EmailVariables) > 0 {
+		vars := make(map[string]string, len(event.EmailVariables))
+		for k, v := range event.EmailVariables {
+			vars[k] = v
+		}
+		vars["group_name"] = displayName
+		cloned.EmailVariables = vars
+	}
+
+	if event.EventType == GroupWatchEventPriceChanged {
+		// H-4/M-4: Never push raw platform wholesale base-rate changes to subsite
+		// users; their retail rate is governed by the subsite owner.
+		filtered := make([]GroupPriceChangeItem, 0, len(event.Changes))
+		for _, ch := range event.Changes {
+			if ch.Field == "rate_multiplier" {
+				continue
+			}
+			filtered = append(filtered, ch)
+		}
+		if len(filtered) == 0 {
+			return cloned, userStatusURL, false, nil
+		}
+		summaries := make([]string, 0, len(filtered))
+		fields := make([]string, 0, len(filtered))
+		for _, ch := range filtered {
+			summaries = append(summaries, ch.Summary)
+			fields = append(fields, ch.Field)
+		}
+		summaryText := strings.Join(summaries, "；")
+		platformLabel := event.PlatformLabel
+		if platformLabel == "" {
+			platformLabel = groupWatchPlatformLabel(event.Platform)
+		}
+		cloned.Title = fmt.Sprintf("分组改价：%s", displayName)
+		cloned.Content = fmt.Sprintf("您订阅的分组「%s」（%s）发生价格调整：%s。", displayName, platformLabel, summaryText)
+		cloned.BarkBody = fmt.Sprintf("%s：%s", displayName, summaryText)
+		if cloned.Metadata != nil {
+			cloned.Metadata["changed_fields"] = strings.Join(fields, ",")
+			cloned.Metadata["summary"] = summaryText
+			delete(cloned.Metadata, "old_rate")
+			delete(cloned.Metadata, "new_rate")
+		}
+		if cloned.EmailVariables != nil {
+			cloned.EmailVariables["price_change_summary"] = summaryText
+		}
+		return cloned, userStatusURL, true, nil
+	}
+
+	// Overlay subsite display name in status transition alerts.
+	if displayName != event.GroupName && event.GroupName != "" {
+		cloned.Title = strings.ReplaceAll(event.Title, event.GroupName, displayName)
+		cloned.Content = strings.ReplaceAll(event.Content, event.GroupName, displayName)
+		cloned.BarkBody = strings.ReplaceAll(event.BarkBody, event.GroupName, displayName)
+	}
+	return cloned, userStatusURL, true, nil
 }
 
 // collectGroupWatchEmailRecipients returns the deduplicated list of email

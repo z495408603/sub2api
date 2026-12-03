@@ -2,11 +2,17 @@ import type {
   SubsiteCertStatus,
   SubsiteCommissionStatus,
   SubsiteDomain,
+  SubsiteDomainErrorCode,
   SubsiteDomainStatus,
   SubsiteStatus,
 } from '@/api/subsiteAdmin'
 import type { GroupPlatform } from '@/types'
-import { hasUnsafeControlOrBackslash, sanitizeHttpsUrl } from './url'
+import { extractApiErrorMessage, extractI18nErrorMessage } from './apiError'
+import { hasUnsafeControlOrBackslash, isForbiddenSvgUrl, sanitizeHttpsUrl } from './url'
+
+export { isForbiddenSvgUrl }
+
+export type SubsiteTranslateFn = (key: string, params?: Record<string, unknown>) => string
 
 export type UiBadgeColor = 'primary' | 'secondary' | 'success' | 'info' | 'warning' | 'error' | 'neutral'
 export type SubsiteDnsProvider = 'cloudflare' | 'aliyun' | 'dnspod' | 'other'
@@ -88,15 +94,53 @@ export function formatSubsiteDnsHost(fqdn: string, mode: SubsiteDnsHostMode): st
   return mode === 'prefix' ? extractSubsiteDnsHostPrefix(clean) : clean
 }
 
+export function isSubsiteApexDomain(fqdn: string): boolean {
+  const normalized = normalizeAndValidateSubsiteDomain(fqdn)
+  if (!normalized) return false
+  return extractSubsiteDnsHostPrefix(normalized) === '@'
+}
+
+export function suggestSubsiteSubdomain(fqdn: string, prefix = 'api'): string {
+  const normalized = normalizeAndValidateSubsiteDomain(fqdn)
+  if (!normalized) return ''
+  if (!isSubsiteApexDomain(normalized)) return normalized
+  const safePrefix = (prefix || 'api').trim().toLowerCase().replace(/[^a-z0-9-]/g, '') || 'api'
+  return `${safePrefix}.${normalized}`
+}
+
+/**
+ * Extracts a clean valid domain candidate when a user accidentally pastes a full URL
+ * (e.g. `https://api.example.com/dashboard` or `example.com/login`) or types full-width
+ * punctuation / stray spaces on mobile keyboards (e.g. `api。example。com`). Returns `null`
+ * if the input is already a valid bare domain or cannot be safely cleaned to a valid FQDN.
+ */
+export function cleanSubsiteDomainCandidate(raw: string): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || normalizeAndValidateSubsiteDomain(trimmed)) return null
+  let candidate = trimmed
+    .replace(/[\u3002\uFF0E\uFF61]/g, '.')
+    .replace(/\s+/g, '')
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+    .replace(/^\/\//, '')
+  const cutIdx = candidate.search(/[/?#]/)
+  if (cutIdx !== -1) {
+    candidate = candidate.slice(0, cutIdx)
+  }
+  // Strip optional :port suffix if user pasted host:443
+  candidate = candidate.replace(/:\d+$/, '').trim()
+  if (!candidate || candidate.toLowerCase() === trimmed.toLowerCase()) return null
+  return normalizeAndValidateSubsiteDomain(candidate)
+}
+
 export function defaultDnsHostModeForProvider(provider: SubsiteDnsProvider): SubsiteDnsHostMode {
   return provider === 'cloudflare' ? 'full' : 'prefix'
 }
 
-export function domainWizardStepForState(dom: SubsiteDomain, cnameConfirmed = false): 2 | 3 | 4 {
-  if (dom.status === 'pending') return 2
-  if (dom.status === 'dns_verified') return 3
-  if (dom.status === 'active' && dom.cert_status === 'active') return 4
-  return cnameConfirmed ? 4 : 3
+export function domainWizardStepForState(dom: SubsiteDomain, _cnameConfirmed = false): 1 | 2 | 3 {
+  if (dom.status === 'disabled') return 1
+  if (dom.status === 'pending' || dom.status === 'dns_verified') return 2
+  return 3
 }
 
 export function domainNeedsOnboardingWizard(dom: SubsiteDomain): boolean {
@@ -135,6 +179,21 @@ export function formatSubsiteDateTime(value: string | null | undefined): string 
   const parsed = new Date(value)
   if (Number.isNaN(parsed.getTime())) return '—'
   return parsed.toLocaleString()
+}
+
+export function subsiteApplicationStatusColor(status: string): UiBadgeColor {
+  switch (status) {
+    case 'approved':
+      return 'success'
+    case 'pending':
+      return 'warning'
+    case 'rejected':
+      return 'error'
+    case 'closed':
+      return 'neutral'
+    default:
+      return 'neutral'
+  }
 }
 
 export function subsiteStatusColor(status: SubsiteStatus | string): UiBadgeColor {
@@ -234,29 +293,9 @@ export function normalizeAndValidateSubsiteDomain(raw: string): string | null {
 }
 
 /**
- * Validates a subsite logo URL: allows relative `/...` or https:// bitmap URLs and strictly blocks SVG.
+ * Validates a subsite logo URL: requires strict https:// bitmap URLs and blocks SVG,
+ * control characters, backslashes, and malformed percent-encodings (mirrors backend subsite_context.go).
  */
-export function isForbiddenSvgUrl(raw: string): boolean {
-  if (typeof raw !== 'string') return false
-  const lower = raw.trim().toLowerCase()
-  if (!lower) return false
-  if (lower.startsWith('data:image/svg') || lower.includes('image/svg+xml')) return true
-  try {
-    const parsed = new URL(lower, 'https://placeholder.invalid')
-    let decodedPath = parsed.pathname
-    try {
-      decodedPath = decodeURIComponent(parsed.pathname).toLowerCase()
-    } catch {
-      decodedPath = parsed.pathname.toLowerCase()
-    }
-    const cleanPath = decodedPath.split('\0')[0]
-    if (cleanPath.endsWith('.svg') || cleanPath.endsWith('.svgz')) return true
-    return /\.svgz?(?:$|[/?#\0])/i.test(decodedPath)
-  } catch {
-    return /\.svgz?(?:[?#\0]|$)/i.test(lower)
-  }
-}
-
 export function sanitizeSubsiteLogoUrl(raw: string): string {
   if (typeof raw !== 'string' || hasUnsafeControlOrBackslash(raw)) return ''
   const trimmed = raw.trim()
@@ -267,9 +306,6 @@ export function sanitizeSubsiteLogoUrl(raw: string): string {
     return ''
   }
   if (isForbiddenSvgUrl(trimmed)) return ''
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-    return trimmed
-  }
   return sanitizeHttpsUrl(trimmed)
 }
 
@@ -277,12 +313,128 @@ export function sanitizeSubsiteContactUrl(raw: string): string {
   return sanitizeHttpsUrl(raw)
 }
 
-export function extractSubsiteErrorMessage(error: unknown, fallback: string): string {
-  const err = error as {
-    message?: string
-    response?: { data?: { message?: string; detail?: string } }
-  } | null
-  return err?.response?.data?.message || err?.response?.data?.detail || err?.message || fallback
+const KNOWN_DOMAIN_ERROR_CODES = new Set<SubsiteDomainErrorCode>([
+  'dns_not_resolved',
+  'disallowed_address',
+  'unsafe_redirect',
+  'timeout',
+  'tls_cert_not_ready',
+  'no_tls_cert',
+  'http_status_error',
+  'connection_failed',
+  'probe_failed',
+])
+
+const LEGACY_HTTP_STATUS_RE = /^HTTPS endpoint returned status (\d{3})\b/i
+
+function resolveDomainErrorCodeAndStatus(
+  codeOrRaw: string | null | undefined,
+  explicitStatusCode?: number | null,
+): { code: SubsiteDomainErrorCode | null; statusCode: number | null } {
+  const normalizedStatus =
+    typeof explicitStatusCode === 'number' && Number.isFinite(explicitStatusCode) && explicitStatusCode > 0
+      ? Math.trunc(explicitStatusCode)
+      : null
+  const raw = (codeOrRaw || '').trim()
+  if (!raw) {
+    return { code: null, statusCode: normalizedStatus }
+  }
+  const lower = raw.toLowerCase()
+  if (KNOWN_DOMAIN_ERROR_CODES.has(lower as SubsiteDomainErrorCode)) {
+    return { code: lower as SubsiteDomainErrorCode, statusCode: normalizedStatus }
+  }
+  const statusMatch = LEGACY_HTTP_STATUS_RE.exec(raw)
+  if (statusMatch) {
+    const parsedStatus = Number.parseInt(statusMatch[1], 10)
+    return {
+      code: 'http_status_error',
+      statusCode: Number.isFinite(parsedStatus) ? parsedStatus : normalizedStatus,
+    }
+  }
+  if (/dns.*(?:not resolved|unresolved|not resolvable|lookup failed|nxdomain)|does not resolve to any ip|no such host|failed to resolve/i.test(raw)) {
+    return { code: 'dns_not_resolved', statusCode: normalizedStatus }
+  }
+  if (/disallowed address|unsafe network|private.*address|loopback/i.test(raw)) {
+    return { code: 'disallowed_address', statusCode: normalizedStatus }
+  }
+  if (/unsafe redirect|disallowed redirect|redirect.*disallowed/i.test(raw)) {
+    return { code: 'unsafe_redirect', statusCode: normalizedStatus }
+  }
+  if (/timed out|timeout|deadline exceeded/i.test(raw)) {
+    return { code: 'timeout', statusCode: normalizedStatus }
+  }
+  if (/no tls cert|did not present a (?:valid )?tls certificate|missing tls/i.test(raw)) {
+    return { code: 'no_tls_cert', statusCode: normalizedStatus }
+  }
+  // Check connection failures BEFORE generic certificate keywords because backend's
+  // "HTTPS connection failed; verify CNAME propagation and wait briefly for certificate issuance"
+  // mentions "certificate" in its remediation hint.
+  if (/connection failed|connection refused|connection reset|failed to connect|dial tcp|\beof\b/i.test(raw)) {
+    return { code: 'connection_failed', statusCode: normalizedStatus }
+  }
+  if (/certificate is not ready|tls certificate|x509:|certificate|tls handshake/i.test(raw)) {
+    return { code: 'tls_cert_not_ready', statusCode: normalizedStatus }
+  }
+  if (/https probe failed|probe failed/i.test(raw)) {
+    return { code: 'probe_failed', statusCode: normalizedStatus }
+  }
+  return { code: null, statusCode: normalizedStatus }
+}
+
+/**
+ * Localizes subsite domain HTTPS/TLS probe error codes AND all legacy persisted English
+ * `cert_error` strings from DB into user-facing i18n copy.
+ */
+export function localizeSubsiteDomainError(
+  codeOrRaw: string | null | undefined,
+  statusCode: number | null | undefined,
+  t: SubsiteTranslateFn,
+): string {
+  const raw = (codeOrRaw || '').trim()
+  if (!raw) return ''
+  const resolved = resolveDomainErrorCodeAndStatus(raw, statusCode)
+  if (resolved.code === 'http_status_error') {
+    if (resolved.statusCode && resolved.statusCode >= 100) {
+      return t('subsiteAdmin.domains.errors.http_status_error_with_code', {
+        status: resolved.statusCode,
+      })
+    }
+    return t('subsiteAdmin.domains.errors.http_status_error')
+  }
+  if (resolved.code) {
+    return t(`subsiteAdmin.domains.errors.${resolved.code}`)
+  }
+  return t('subsiteAdmin.domains.errors.probe_failed')
+}
+
+export function resolveSubsiteDomainErrorCode(
+  dom: Pick<SubsiteDomain, 'cert_error' | 'cert_error_code' | 'cert_error_status'> | null | undefined,
+): SubsiteDomainErrorCode | null {
+  if (!dom) return null
+  const candidate = dom.cert_error_code?.trim() || dom.cert_error?.trim() || ''
+  if (!candidate) return null
+  return resolveDomainErrorCodeAndStatus(candidate, dom.cert_error_status).code || 'probe_failed'
+}
+
+export function formatSubsiteDomainCertError(
+  dom: Pick<SubsiteDomain, 'cert_error' | 'cert_error_code' | 'cert_error_status'> | null | undefined,
+  t: SubsiteTranslateFn,
+): string {
+  if (!dom) return ''
+  const candidate = dom.cert_error_code?.trim() || dom.cert_error?.trim() || ''
+  if (!candidate) return ''
+  return localizeSubsiteDomainError(candidate, dom.cert_error_status, t)
+}
+
+export function extractSubsiteErrorMessage(
+  error: unknown,
+  fallback: string,
+  t?: SubsiteTranslateFn,
+): string {
+  if (t) {
+    return extractI18nErrorMessage(error, t, 'subsiteAdmin.errors', fallback)
+  }
+  return extractApiErrorMessage(error, fallback)
 }
 
 export function summarizeAuditDetail(detail: Record<string, unknown> | string | null | undefined): string {

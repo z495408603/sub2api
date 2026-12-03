@@ -412,10 +412,23 @@
     <!-- Footer (same pattern as HomeView) -->
     <footer class="relative z-10 border-t border-default px-6 py-8">
       <div class="mx-auto flex max-w-6xl flex-col items-center justify-center gap-4 text-center sm:flex-row sm:text-left">
-        <p class="text-sm text-muted">
-          &copy; {{ currentYear }} {{ siteName }}. {{ t('home.footer.allRightsReserved') }}
-        </p>
-        <div class="flex items-center gap-4">
+        <div class="space-y-1">
+          <p v-if="subsiteFooterText" data-testid="key-usage-subsite-footer" class="text-xs text-muted wrap-anywhere">
+            {{ subsiteFooterText }}
+          </p>
+          <p class="text-sm text-muted">
+            &copy; {{ currentYear }} {{ siteName }}. {{ t('home.footer.allRightsReserved') }}
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center justify-center gap-4">
+          <a
+            v-if="subsiteContactUrl"
+            :href="subsiteContactUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="key-usage-subsite-contact"
+            class="inline-flex min-h-11 items-center rounded-md px-1 text-sm text-muted transition-colors hover:text-highlighted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary sm:min-h-0"
+          >{{ t('common.contactSupport') }}</a>
           <a
             v-if="docUrl && docUrlExternal"
             :href="docUrl"
@@ -429,6 +442,7 @@
             class="inline-flex min-h-11 items-center rounded-md px-1 text-sm text-muted transition-colors hover:text-highlighted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary sm:min-h-0"
           >{{ t('home.docs') }}</router-link>
           <a
+            v-if="!isSubsite"
             :href="githubUrl"
             target="_blank"
             rel="noopener noreferrer"
@@ -449,8 +463,9 @@ import LocaleSwitcher from '@/components/common/LocaleSwitcher.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { buildGatewayUrl } from '@/api/client'
 import { formatDateLocalInput } from '@/utils/format'
-import { sanitizeUrl } from '@/utils/url'
-import { isExternalDocsUrl, resolveDocsUrl } from '@/utils/docsUrl'
+import { sanitizeHttpsUrl, sanitizeUrl } from '@/utils/url'
+import { INTERNAL_DOCS_URL, isExternalDocsUrl, resolveDocsUrl } from '@/utils/docsUrl'
+import { resolveSiteDisplayName } from '@/utils/siteBrand'
 import { PROJECT_GITHUB_URL } from '@/constants/project'
 
 const { t, locale } = useI18n()
@@ -458,10 +473,22 @@ const appStore = useAppStore()
 
 // ==================== Site Settings (same as HomeView) ====================
 
-const siteName = computed(() => appStore.cachedPublicSettings?.site_name || appStore.siteName || 'Sub2API')
+const isSubsite = computed(() => appStore.subsiteId > 0)
+const siteName = computed(() =>
+  resolveSiteDisplayName(appStore.cachedPublicSettings?.site_name || appStore.siteName, {
+    isSubsite: isSubsite.value,
+    subsiteDomain: appStore.subsiteDomain,
+  }),
+)
 const siteLogo = computed(() => sanitizeUrl(appStore.cachedPublicSettings?.site_logo || appStore.siteLogo || '', { allowRelative: true, allowDataUrl: true }))
-const docUrl = computed(() => resolveDocsUrl(appStore.cachedPublicSettings?.doc_url || appStore.docUrl))
+const docUrl = computed(() =>
+  isSubsite.value
+    ? INTERNAL_DOCS_URL
+    : resolveDocsUrl(appStore.cachedPublicSettings?.doc_url || appStore.docUrl),
+)
 const docUrlExternal = computed(() => isExternalDocsUrl(docUrl.value))
+const subsiteFooterText = computed(() => (appStore.subsiteFooterText || '').trim())
+const subsiteContactUrl = computed(() => sanitizeHttpsUrl(appStore.subsiteContactUrl))
 const githubUrl = PROJECT_GITHUB_URL
 
 // ==================== Theme (same as HomeView) ====================

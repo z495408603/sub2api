@@ -15,6 +15,7 @@ const {
   updateKey,
   deleteKey,
   deleteMany,
+  toggleStatus,
   rotateKey,
   batchRotateKeys,
   getOverview,
@@ -27,6 +28,7 @@ const {
   finishKeyPasskeyVerification,
   getKeyRotationGateStatus,
   getPublicSettings,
+  getCustomEndpoints,
   getDashboardApiKeysUsage,
   getAvailableGroups,
   getUserGroupRates,
@@ -42,6 +44,7 @@ const {
   updateKey: vi.fn(),
   deleteKey: vi.fn(),
   deleteMany: vi.fn(),
+  toggleStatus: vi.fn(),
   rotateKey: vi.fn(),
   batchRotateKeys: vi.fn(),
   getOverview: vi.fn(),
@@ -54,6 +57,7 @@ const {
   finishKeyPasskeyVerification: vi.fn(),
   getKeyRotationGateStatus: vi.fn(),
   getPublicSettings: vi.fn(),
+  getCustomEndpoints: vi.fn().mockResolvedValue([]),
   getDashboardApiKeysUsage: vi.fn(),
   getAvailableGroups: vi.fn(),
   getUserGroupRates: vi.fn(),
@@ -204,7 +208,7 @@ vi.mock('@/api', () => ({
     update: updateKey,
     delete: deleteKey,
     deleteMany,
-    toggleStatus: vi.fn(),
+    toggleStatus,
     rotateKey,
     batchRotateKeys,
     getOverview,
@@ -226,7 +230,7 @@ vi.mock('@/api', () => ({
     getUserGroupRates,
   },
   endpointsAPI: {
-    getCustomEndpoints: vi.fn().mockResolvedValue([]),
+    getCustomEndpoints,
   },
   keyRotationGateAPI: {
     getStatus: getKeyRotationGateStatus,
@@ -2468,6 +2472,20 @@ describe('user KeysView ephemeral and sealed keys', () => {
     wrapper.unmount()
   })
 
+  it('does not toast rotationAllClear when personal keys are compliant but team keys remain pending', async () => {
+    listKeys.mockResolvedValue(pageOf([createApiKey()]))
+    getKeyRotationGateStatus.mockResolvedValue({ pending_key_count: 1 })
+    const wrapper = await mountView()
+
+    expect(wrapper.get('[data-test="keys-rotation-count"]').text()).toContain('1 keys need rotation')
+    await wrapper.get('[data-test="keys-rotation-process"]').trigger('click')
+    await flushPromises()
+
+    expect(showSuccess).not.toHaveBeenCalledWith('All keys are remediated')
+    expect(wrapper.get('[data-test="keys-rotation-count"]').text()).toContain('1 keys need rotation')
+    wrapper.unmount()
+  })
+
   it('always renders a uniform mask instead of the full plaintext, including after a refresh', async () => {
     listKeys.mockResolvedValue(pageOf([createApiKey()]))
     const first = await mountView()
@@ -3921,6 +3939,129 @@ describe('floating dropdown clamping, scroll tracking, and reduced-motion polish
     } finally {
       wrapper.unmount()
       vi.unstubAllGlobals()
+    }
+  })
+
+  it('renders admin-disabled API keys as non-re-enableable and localizes API_KEY_DISABLED_BY_ADMIN', async () => {
+    listKeys.mockResolvedValue({
+      items: [
+        { ...createApiKey(), id: 71, name: 'Locked Key', status: 'disabled' },
+        { ...createApiKey(), id: 72, name: 'Inactive Key', status: 'inactive' },
+      ],
+      total: 2,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    toggleStatus.mockRejectedValueOnce({
+      status: 403,
+      reason: 'API_KEY_DISABLED_BY_ADMIN',
+      message: 'API key was disabled by an administrator',
+    })
+
+    const wrapper = await mountView()
+    try {
+      expect(wrapper.text()).toContain('keys.status.disabled')
+
+      const enableButtons = wrapper.findAll('button.key-row-action').filter((btn) => btn.text().includes('keys.enable'))
+      expect(enableButtons).toHaveLength(2)
+      expect(enableButtons[0].attributes('disabled')).toBeDefined()
+      expect(enableButtons[0].attributes('title')).toBe('keys.disabledByAdminHint')
+      expect(enableButtons[1].attributes('disabled')).toBeUndefined()
+
+      await enableButtons[1].trigger('click')
+      await flushPromises()
+      expect(toggleStatus).toHaveBeenCalledWith(72, 'active')
+      expect(showError).toHaveBeenCalledWith('keys.errors.API_KEY_DISABLED_BY_ADMIN')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('blocks rotation of admin-disabled keys and localizes API_KEY_DISABLED_BY_ADMIN on rotation errors', async () => {
+    listKeys.mockResolvedValue({
+      items: [
+        { ...createApiKey(), id: 81, name: 'Admin Locked Rotate', status: 'disabled', needs_rotation: true, rotation_reason: 'shared_ip' },
+        { ...createApiKey(), id: 82, name: 'Active Rotate', status: 'active', needs_rotation: true, rotation_reason: 'shared_ip' },
+      ],
+      total: 2,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    rotateKey.mockRejectedValueOnce({
+      status: 403,
+      reason: 'API_KEY_DISABLED_BY_ADMIN',
+      message: 'API key was disabled by an administrator',
+    })
+
+    const wrapper = await mountView()
+    try {
+      const rotateButtons = wrapper.findAll('[data-test="key-needs-rotation-rotate"]')
+      expect(rotateButtons).toHaveLength(2)
+      expect(rotateButtons[0].attributes('disabled')).toBeDefined()
+      expect(rotateButtons[0].attributes('title')).toBe('keys.disabledByAdminHint')
+      expect(rotateButtons[1].attributes('disabled')).toBeUndefined()
+
+      await rotateButtons[1].trigger('click')
+      await flushPromises()
+      expect(rotateKey).toHaveBeenCalledWith(82, undefined)
+      expect(showError).toHaveBeenCalledWith('keys.errors.API_KEY_DISABLED_BY_ADMIN')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('never displays main-site custom endpoints on subsite context and hides selfOperated/balance_only badges', async () => {
+    getPublicSettings.mockResolvedValue({
+      api_base_url: 'https://partner.example.net',
+      subsite_id: 42,
+    })
+    getCustomEndpoints.mockResolvedValue([
+      { name: 'LA Node', endpoint: 'https://edge.main.example.com', description: 'Main accelerated node' },
+    ])
+    getAvailableGroups.mockResolvedValue([
+      {
+        id: 21,
+        name: 'Bonus Group',
+        platform: 'anthropic',
+        subscription_type: 'standard',
+        rate_multiplier: 1,
+        is_self_operated: true,
+        self_operated_funding_mode: 'bonus_only',
+      },
+      {
+        id: 22,
+        name: 'Standard Self Group',
+        platform: 'anthropic',
+        subscription_type: 'standard',
+        rate_multiplier: 1,
+        is_self_operated: true,
+        self_operated_funding_mode: 'balance_only',
+      },
+    ])
+    listKeys.mockResolvedValue({
+      items: [
+        { ...createApiKey(), id: 91, name: 'Bonus Key', group_id: 21, group_ids: [21] },
+        { ...createApiKey(), id: 92, name: 'Balance Key', group_id: 22, group_ids: [22] },
+      ],
+      total: 2,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+
+    const wrapper = await mountView()
+    try {
+      expect(wrapper.text()).not.toContain('edge.main.example.com')
+      expect(wrapper.text()).not.toContain('LA Node')
+      expect(wrapper.findAll('[data-test="key-self-operated-badge"]')).toHaveLength(0)
+      expect(wrapper.text()).not.toContain('keys.selfOperatedBadge')
+      expect(wrapper.text()).not.toContain('keys.fundingModeBalanceOnly')
+      expect(wrapper.findAll('[data-test="key-funding-mode-badge"]')).toHaveLength(1)
+      expect(wrapper.text()).toContain('keys.fundingModeBonusOnly')
+    } finally {
+      wrapper.unmount()
     }
   })
 })

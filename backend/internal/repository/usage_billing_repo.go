@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -13,13 +14,15 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
+	"github.com/shopspring/decimal"
 )
 
 // usageBillingMergeFallbackLogInterval 限制「要求合并结算但没有消费者」日志的频率。
 const usageBillingMergeFallbackLogInterval = time.Minute
 
 type usageBillingRepository struct {
-	db *sql.DB
+	db               *sql.DB
+	subsiteBonusRepo service.SubsiteBonusRepository
 
 	// mergeBalanceSettlement 把普通余额扣费改走持久化队列 billing_balance_settlements，
 	// 由 UsageBalanceSettlementWorker 按用户合并成一次 users.balance 更新。
@@ -27,6 +30,13 @@ type usageBillingRepository struct {
 	mergeBalanceSettlement bool
 
 	lastMergeFallbackLog atomic.Int64
+}
+
+// SetSubsiteBonusRepository overrides the bonus wallet repository used inside atomic usage billing transactions.
+func (r *usageBillingRepository) SetSubsiteBonusRepository(repo service.SubsiteBonusRepository) {
+	if r != nil {
+		r.subsiteBonusRepo = repo
+	}
 }
 
 // NewUsageBillingRepository builds the billing repository with the legacy
@@ -48,8 +58,13 @@ func newUsageBillingRepository(sqlDB *sql.DB, cfg *config.Config) service.UsageB
 	if cfg != nil {
 		mergeBalanceSettlement = cfg.Billing.BalanceMergeSettlementEnabled
 	}
+	var bonusRepo service.SubsiteBonusRepository
+	if sqlDB != nil {
+		bonusRepo = NewSubsiteBonusRepository(sqlDB)
+	}
 	return &usageBillingRepository{
 		db:                     sqlDB,
+		subsiteBonusRepo:       bonusRepo,
 		mergeBalanceSettlement: mergeBalanceSettlement,
 	}
 }
@@ -252,34 +267,83 @@ func (r *usageBillingRepository) applyBatchImageBalanceHold(
 }
 
 func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand, result *service.UsageBillingApplyResult) error {
-	if cmd.SubscriptionCost > 0 && cmd.SubscriptionID != nil {
+	if cmd.SubsiteSelfOperated && cmd.SubsiteFundingMode == service.SubsiteFundingModeBonusOnly {
+		if cmd.SubsiteBonusCost > 0 && cmd.SubsiteID != nil && *cmd.SubsiteID > 0 {
+			if r.subsiteBonusRepo == nil {
+				return errors.New("subsite bonus repository is unavailable")
+			}
+			debitRes, err := r.subsiteBonusRepo.DebitForConsumptionAtomic(withBonusSQLTx(ctx, tx), service.SubsiteBonusDebitInput{
+				SubsiteID:         *cmd.SubsiteID,
+				UserID:            cmd.UserID,
+				Amount:            decimal.NewFromFloat(cmd.SubsiteBonusCost).Truncate(8),
+				RequestID:         cmd.RequestID,
+				Action:            service.SubsiteBonusActionConsume,
+				Remark:            "gateway usage",
+				AllowPartialClamp: true,
+			})
+			if err != nil {
+				return err
+			}
+			if debitRes != nil {
+				deducted, _ := debitRes.Deducted.Float64()
+				after, _ := debitRes.BalanceAfter.Float64()
+				result.SubsiteBonusDeducted = deducted
+				result.SubsiteBonusAfter = &after
+			}
+		}
+	} else if cmd.SubscriptionCost > 0 && cmd.SubscriptionID != nil {
 		if err := incrementUsageBillingSubscription(ctx, tx, *cmd.SubscriptionID, cmd.SubscriptionCost); err != nil {
 			return err
 		}
 	}
 
-	if cmd.BalancePreauthorized {
-		if err := beginUsageBillingBalanceFinalization(ctx, tx, cmd); err != nil {
-			return err
-		}
-		result.BalanceFinalizationPending = true
-	} else if cmd.BalanceCost > 0 {
-		if r.balanceMergeSettlementActive() {
-			// 合并结算：只把扣费作为不可变事件持久化到队列（与 dedup 认领同一事务，
-			// 因此和直接扣费一样精确一次）。真正的 users.balance 更新由
-			// UsageBalanceSettlementWorker 按用户合并执行，同一用户的并发扣费不再
-			// 争抢同一行锁。金额、最终余额和失败语义与直接扣费一致。
-			if err := enqueueUsageBillingBalance(ctx, tx, cmd); err != nil {
+	if !cmd.SubsiteSelfOperated || cmd.SubsiteFundingMode != service.SubsiteFundingModeBonusOnly {
+		if cmd.BalancePreauthorized {
+			if err := beginUsageBillingBalanceFinalization(ctx, tx, cmd); err != nil {
 				return err
 			}
-			result.BalanceSettlementDeferred = true
-		} else {
-			newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
-			if err != nil {
-				return err
+			result.BalanceFinalizationPending = true
+			if cmd.TeamID != nil && *cmd.TeamID > 0 && cmd.BalanceCost > 0 {
+				teamRes, err := deductTeamUsageBillingBalance(ctx, tx, *cmd.TeamID, cmd.UserID, cmd.BalanceCost, false)
+				if err != nil {
+					return err
+				}
+				result.TeamBudgetExhausted = teamRes.BudgetExhausted
+				result.TeamMemberQuotaExhausted = teamRes.MemberQuotaExhausted
 			}
-			result.NewBalance = &newBalance
-			result.BalanceOverdrafted = !sufficient
+		} else if cmd.BalanceCost > 0 {
+			if cmd.TeamID != nil && *cmd.TeamID > 0 {
+				teamRes, err := deductTeamUsageBillingBalance(ctx, tx, *cmd.TeamID, cmd.UserID, cmd.BalanceCost, true)
+				if err != nil {
+					return err
+				}
+				newBalance := teamRes.NewBalance
+				collected := teamRes.CollectedAmount
+				result.NewBalance = &newBalance
+				result.BalanceOverdrafted = !teamRes.Sufficient
+				result.CollectedAmount = &collected
+				result.FallbackChargedUserID = teamRes.FallbackOwnerUserID
+				result.TeamBudgetExhausted = teamRes.BudgetExhausted
+				result.TeamMemberQuotaExhausted = teamRes.MemberQuotaExhausted
+			} else if !cmd.SyncBalanceForSubsiteSpread && r.balanceMergeSettlementActive() {
+				// 合并结算：只把扣费作为不可变事件持久化到队列（与 dedup 认领同一事务，
+				// 因此和直接扣费一样精确一次）。真正的 users.balance 更新由
+				// UsageBalanceSettlementWorker 按用户合并执行，同一用户的并发扣费不再
+				// 争抢同一行锁。金额、最终余额和失败语义与直接扣费一致。
+				if err := enqueueUsageBillingBalance(ctx, tx, cmd); err != nil {
+					return err
+				}
+				result.BalanceSettlementDeferred = true
+			} else {
+				newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
+				if err != nil {
+					return err
+				}
+				collected := computeUsageBillingCollectedAmount(cmd.BalanceCost, newBalance, sufficient)
+				result.NewBalance = &newBalance
+				result.BalanceOverdrafted = !sufficient
+				result.CollectedAmount = &collected
+			}
 		}
 	}
 
@@ -314,6 +378,16 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 		result.QuotaState = quotaState
 	}
 
+	// Persist team_usage_daily inside the same dedup-guarded transaction so daily
+	// rollups are crash-recoverable and exact-once (retries observing Applied=false
+	// never drop or double-count daily usage).
+	if cmd.TeamID != nil && *cmd.TeamID > 0 && cmd.UserID > 0 && strings.TrimSpace(cmd.TeamUsageBucketDate) != "" {
+		if err := upsertTeamUsageDailyTx(ctx, tx, cmd); err != nil {
+			return err
+		}
+		result.TeamUsageDailyRecorded = true
+	}
+
 	return nil
 }
 
@@ -322,6 +396,11 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 // after FinalizeLiveBalance succeeds; otherwise a crash could make both the
 // reserved amount and the later database deduction visible at the same time.
 func beginUsageBillingBalanceFinalization(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand) error {
+	if cmd != nil && cmd.TeamID != nil && *cmd.TeamID > 0 {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1::bigint)`, teamBalanceWithdrawLockKey(*cmd.TeamID)); err != nil {
+			return err
+		}
+	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE billing_balance_settlements
 		SET status = $5,
@@ -410,6 +489,20 @@ func (r *usageBillingRepository) balanceMergeSettlementActive() bool {
 // 持久化（进程崩溃也不会丢），事务失败则两者一起回滚。队列按 (request_id, api_key_id)
 // 唯一，配合 dedup 保证一笔请求只扣一次。
 func enqueueUsageBillingBalance(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand) error {
+	var teamID sql.NullInt64
+	if cmd.TeamID != nil && *cmd.TeamID > 0 {
+		teamID = sql.NullInt64{Int64: *cmd.TeamID, Valid: true}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1::bigint)`, teamBalanceWithdrawLockKey(*cmd.TeamID)); err != nil {
+			return err
+		}
+		exists, existsErr := teamExistsForBilling(ctx, tx, *cmd.TeamID)
+		if existsErr != nil {
+			return existsErr
+		}
+		if !exists {
+			return service.ErrTeamNotFound
+		}
+	}
 	var status int16
 	err := tx.QueryRowContext(ctx, `
 		INSERT INTO billing_balance_settlements (
@@ -417,13 +510,14 @@ func enqueueUsageBillingBalance(ctx context.Context, tx *sql.Tx, cmd *service.Us
 			api_key_id,
 			request_fingerprint,
 			user_id,
+			team_id,
 			amount_usd,
 			status
 		)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 		RETURNING status
-	`, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, cmd.UserID, cmd.BalanceCost,
+	`, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, cmd.UserID, teamID, cmd.BalanceCost,
 		service.BalanceSettlementPending,
 	).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -472,6 +566,31 @@ func incrementUsageBillingSubscription(ctx context.Context, tx *sql.Tx, subscrip
 	return service.ErrSubscriptionNotFound
 }
 
+// computeUsageBillingCollectedAmount returns max(0, min(amount, max(0, balanceBefore)))
+// where balanceBefore = newBalance + amount.
+func computeUsageBillingCollectedAmount(amount, newBalance float64, sufficient bool) float64 {
+	if amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return 0
+	}
+	amtDec := decimal.NewFromFloat(amount).Round(service.UsageBillingMonetaryScale)
+	if sufficient {
+		v, _ := amtDec.Float64()
+		return v
+	}
+	if math.IsNaN(newBalance) || math.IsInf(newBalance, 0) {
+		return 0
+	}
+	balBefore := decimal.NewFromFloat(newBalance).Add(amtDec)
+	if !balBefore.IsPositive() {
+		return 0
+	}
+	if balBefore.GreaterThan(amtDec) {
+		balBefore = amtDec
+	}
+	v, _ := balBefore.Round(service.UsageBillingMonetaryScale).Float64()
+	return v
+}
+
 func deductUsageBillingBalance(ctx context.Context, tx *sql.Tx, userID int64, amount float64) (float64, bool, error) {
 	var newBalance float64
 	err := tx.QueryRowContext(ctx, `
@@ -505,6 +624,9 @@ func deductUsageBillingBalance(ctx context.Context, tx *sql.Tx, userID int64, am
 }
 
 func reserveUsageBillingBatchImageBalance(ctx context.Context, tx *sql.Tx, cmd *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error) {
+	if cmd.TeamID != nil && *cmd.TeamID > 0 {
+		return reserveTeamBatchImageBalance(ctx, tx, cmd)
+	}
 	if cmd.HoldAmount <= 0 {
 		return &service.BatchImageBalanceHoldResult{}, nil
 	}
@@ -537,6 +659,9 @@ func reserveUsageBillingBatchImageBalance(ctx context.Context, tx *sql.Tx, cmd *
 }
 
 func captureUsageBillingBatchImageBalance(ctx context.Context, tx *sql.Tx, cmd *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error) {
+	if cmd.TeamID != nil && *cmd.TeamID > 0 {
+		return captureTeamBatchImageBalance(ctx, tx, cmd)
+	}
 	if cmd.HoldAmount <= 0 && cmd.ActualAmount <= 0 {
 		return &service.BatchImageBalanceHoldResult{}, nil
 	}
@@ -569,6 +694,9 @@ func captureUsageBillingBatchImageBalance(ctx context.Context, tx *sql.Tx, cmd *
 }
 
 func releaseUsageBillingBatchImageBalance(ctx context.Context, tx *sql.Tx, cmd *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error) {
+	if cmd.TeamID != nil && *cmd.TeamID > 0 {
+		return releaseTeamBatchImageBalance(ctx, tx, cmd)
+	}
 	if cmd.HoldAmount <= 0 {
 		return &service.BatchImageBalanceHoldResult{}, nil
 	}

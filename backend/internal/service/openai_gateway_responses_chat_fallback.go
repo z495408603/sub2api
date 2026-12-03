@@ -27,6 +27,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	body []byte,
 ) (*OpenAIForwardResult, error) {
 	startTime := time.Now()
+	SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	body = normalizeDeepSeekResponsesRequestBody(account, body)
 
 	var responsesReq apicompat.ResponsesRequest
@@ -242,6 +243,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
+		UpstreamEndpoint:            "/v1/chat/completions",
 		ReasoningEffort:             reasoningEffort,
 		UpstreamResponseServiceTier: observedUpstreamResponseServiceTier(c),
 		ServiceTier:                 resolvedOpenAIUpstreamServiceTier(c, serviceTier),
@@ -343,6 +345,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			Model:                       originalModel,
 			BillingModel:                billingModel,
 			UpstreamModel:               upstreamModel,
+			UpstreamEndpoint:            "/v1/chat/completions",
 			ReasoningEffort:             reasoningEffort,
 			UpstreamResponseServiceTier: observedUpstreamResponseServiceTier(c),
 			ServiceTier:                 resolvedOpenAIUpstreamServiceTier(c, serviceTier),
@@ -388,6 +391,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			Model:                       originalModel,
 			BillingModel:                billingModel,
 			UpstreamModel:               upstreamModel,
+			UpstreamEndpoint:            "/v1/chat/completions",
 			ReasoningEffort:             reasoningEffort,
 			UpstreamResponseServiceTier: observedUpstreamResponseServiceTier(c),
 			ServiceTier:                 resolvedOpenAIUpstreamServiceTier(c, serviceTier),
@@ -421,6 +425,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
+		UpstreamEndpoint:            "/v1/chat/completions",
 		ReasoningEffort:             reasoningEffort,
 		UpstreamResponseServiceTier: observedUpstreamResponseServiceTier(c),
 		ServiceTier:                 resolvedOpenAIUpstreamServiceTier(c, serviceTier),
@@ -443,8 +448,10 @@ func chatChunkStartsResponsesOutput(chunk *apicompat.ChatCompletionsChunk) bool 
 }
 
 // responsesReasoningCacheTTL 是 reasoning 缓存（按 reasoning item id）的过期时间。
-// 与 repository 层 reasoningContentDefaultTTL 对齐为 48 小时，避免 reasoning_content:* 长期堆积占满 Redis 内存/Swap。
-const responsesReasoningCacheTTL = 48 * time.Hour
+// 收敛为 12 小时，大幅降低 reasoning_content:* 对 Redis 内存/Swap 的占用；
+// 仅当客户端输入回放包含明文 reasoning summary 时由 recacheReasoningItemsFromInput 刷新 TTL，
+// 纯密文回放沿用该 12 小时窗口（不额外增加 Redis 写 RTT）。
+const responsesReasoningCacheTTL = 12 * time.Hour
 
 // reasoningContentByID 按 reasoning item id 回查缓存的 reasoning 全文，供
 // Responses→CC 桥接在客户端不回传明文 summary（encrypted-only reasoning

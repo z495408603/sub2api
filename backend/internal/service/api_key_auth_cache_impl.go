@@ -8,13 +8,53 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = APIKeyAuthCacheSchemaVersion
+const (
+	apiKeyAuthSnapshotVersion = APIKeyAuthCacheSchemaVersion
+	// AuthCacheTeamInvalidationPrefix namespaces team-wide pubsub invalidation
+	// messages ("team:<teamID>:<epoch>") so every gateway instance can evict all
+	// L1 snapshots for a disabled/changed team without needing DB key-hash listings.
+	AuthCacheTeamInvalidationPrefix = "team:"
+)
+
+// TeamAuthEpochCache is an optional extension on APIKeyCache providing a shared
+// monotonic per-team auth invalidation epoch in Redis so stale L2 snapshots are
+// rejected even if per-key hash enumeration fails during team disablement.
+type TeamAuthEpochCache interface {
+	GetTeamAuthEpoch(ctx context.Context, teamID int64) (int64, error)
+	BumpTeamAuthEpoch(ctx context.Context, teamID int64) (int64, error)
+}
+
+func formatTeamAuthCacheInvalidation(teamID, epoch int64) string {
+	return AuthCacheTeamInvalidationPrefix + strconv.FormatInt(teamID, 10) + ":" + strconv.FormatInt(epoch, 10)
+}
+
+func parseTeamAuthCacheInvalidation(payload string) (teamID int64, epoch int64, ok bool) {
+	if !strings.HasPrefix(payload, AuthCacheTeamInvalidationPrefix) {
+		return 0, 0, false
+	}
+	rest := strings.TrimPrefix(payload, AuthCacheTeamInvalidationPrefix)
+	parts := strings.SplitN(rest, ":", 2)
+	tid, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || tid <= 0 {
+		return 0, 0, false
+	}
+	var ep int64
+	if len(parts) == 2 && parts[1] != "" {
+		if parsed, err := strconv.ParseInt(parts[1], 10, 64); err == nil && parsed > 0 {
+			ep = parsed
+		}
+	}
+	return tid, ep, true
+}
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -157,12 +197,96 @@ func (s *APIKeyService) invalidateLocalAuthCache(cacheKey string) {
 	if s == nil {
 		return
 	}
+	if teamID, epoch, ok := parseTeamAuthCacheInvalidation(cacheKey); ok {
+		s.bumpLocalTeamAuthGen(teamID)
+		if epoch > 0 {
+			s.advanceLocalTeamAuthEpoch(teamID, epoch)
+		}
+		return
+	}
 	if s.authCacheL1 != nil {
 		s.authCacheL1.Del(cacheKey)
 	}
 	if s.authNegativeCacheL1 != nil {
 		s.authNegativeCacheL1.Del(cacheKey)
 	}
+}
+
+func (s *APIKeyService) getLocalTeamAuthGen(teamID int64) int64 {
+	if s == nil || teamID <= 0 {
+		return 0
+	}
+	v, ok := s.teamAuthLocalGen.Load(teamID)
+	if !ok {
+		return 0
+	}
+	counter, ok := v.(*atomic.Int64)
+	if !ok || counter == nil {
+		return 0
+	}
+	return counter.Load()
+}
+
+func (s *APIKeyService) bumpLocalTeamAuthGen(teamID int64) int64 {
+	if s == nil || teamID <= 0 {
+		return 0
+	}
+	s.teamInvalidationSeq.Add(1)
+	v, _ := s.teamAuthLocalGen.LoadOrStore(teamID, &atomic.Int64{})
+	if counter, ok := v.(*atomic.Int64); ok && counter != nil {
+		return counter.Add(1)
+	}
+	return 0
+}
+
+func (s *APIKeyService) getLocalTeamAuthEpoch(teamID int64) int64 {
+	if s == nil || teamID <= 0 {
+		return 0
+	}
+	v, ok := s.teamAuthMinEpoch.Load(teamID)
+	if !ok {
+		return 0
+	}
+	counter, ok := v.(*atomic.Int64)
+	if !ok || counter == nil {
+		return 0
+	}
+	return counter.Load()
+}
+
+func (s *APIKeyService) advanceLocalTeamAuthEpoch(teamID, epoch int64) {
+	if s == nil || teamID <= 0 || epoch <= 0 {
+		return
+	}
+	v, _ := s.teamAuthMinEpoch.LoadOrStore(teamID, &atomic.Int64{})
+	counter, ok := v.(*atomic.Int64)
+	if !ok || counter == nil {
+		return
+	}
+	for {
+		cur := counter.Load()
+		if cur >= epoch {
+			return
+		}
+		if counter.CompareAndSwap(cur, epoch) {
+			s.teamInvalidationSeq.Add(1)
+			return
+		}
+	}
+}
+
+func (s *APIKeyService) isTeamAuthSnapshotFreshLocal(snapshot *APIKeyAuthSnapshot) bool {
+	if snapshot == nil || snapshot.TeamID == nil || *snapshot.TeamID <= 0 {
+		return true
+	}
+	tid := *snapshot.TeamID
+	if snapshot.teamLocalAuthGen < s.getLocalTeamAuthGen(tid) {
+		return false
+	}
+	if snapshot.TeamAuthEpoch < s.getLocalTeamAuthEpoch(tid) {
+		return false
+	}
+	return true
 }
 
 type AuthCacheInvalidationSubscriberHealth struct {
@@ -200,16 +324,29 @@ func (s *APIKeyService) authCacheKey(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *APIKeyService) getAuthCacheEntry(ctx context.Context, cacheKey string) (*APIKeyAuthCacheEntry, bool) {
+func (s *APIKeyService) authTeamCacheKey(key string) string {
+	return HashTeamAPIKey(key)
+}
+
+func (s *APIKeyService) getAuthCacheEntryForPlaintext(ctx context.Context, key, personalCacheKey string) (*APIKeyAuthCacheEntry, bool) {
+	teamCacheKey := s.authTeamCacheKey(key)
 	if s.authCacheL1 != nil {
-		if val, ok := s.authCacheL1.Get(cacheKey); ok {
+		if val, ok := s.authCacheL1.Get(personalCacheKey); ok {
 			if entry, ok := val.(*APIKeyAuthCacheEntry); ok {
 				return entry, true
 			}
 		}
+		if val, ok := s.authCacheL1.Get(teamCacheKey); ok {
+			if entry, ok := val.(*APIKeyAuthCacheEntry); ok {
+				if s.isTeamAuthSnapshotFreshLocal(entry.Snapshot) {
+					return entry, true
+				}
+				s.authCacheL1.Del(teamCacheKey)
+			}
+		}
 	}
 	if s.authNegativeCacheL1 != nil {
-		if val, ok := s.authNegativeCacheL1.Get(cacheKey); ok {
+		if val, ok := s.authNegativeCacheL1.Get(personalCacheKey); ok {
 			if entry, ok := val.(*APIKeyAuthCacheEntry); ok && entry.NotFound {
 				return entry, true
 			}
@@ -218,12 +355,34 @@ func (s *APIKeyService) getAuthCacheEntry(ctx context.Context, cacheKey string) 
 	if s.cache == nil || !s.authCfg.l2Enabled() {
 		return nil, false
 	}
-	entry, err := s.cache.GetAuthCache(ctx, cacheKey)
-	if err != nil {
-		return nil, false
+	if entry, err := s.cache.GetAuthCache(ctx, personalCacheKey); err == nil {
+		s.setAuthCacheL1(personalCacheKey, entry)
+		return entry, true
 	}
-	s.setAuthCacheL1(cacheKey, entry)
-	return entry, true
+	if entry, err := s.cache.GetAuthCache(ctx, teamCacheKey); err == nil {
+		if entry != nil && entry.Snapshot != nil && entry.Snapshot.TeamID != nil && *entry.Snapshot.TeamID > 0 {
+			tid := *entry.Snapshot.TeamID
+			if entry.Snapshot.TeamAuthEpoch < s.getLocalTeamAuthEpoch(tid) {
+				return nil, false
+			}
+			if epochCache, ok := s.cache.(TeamAuthEpochCache); ok {
+				redisEpoch, epochErr := epochCache.GetTeamAuthEpoch(ctx, tid)
+				if epochErr != nil {
+					return nil, false
+				}
+				if redisEpoch > s.getLocalTeamAuthEpoch(tid) {
+					s.advanceLocalTeamAuthEpoch(tid, redisEpoch)
+				}
+				if entry.Snapshot.TeamAuthEpoch < redisEpoch {
+					return nil, false
+				}
+			}
+			entry.Snapshot.teamLocalAuthGen = s.getLocalTeamAuthGen(tid)
+		}
+		s.setAuthCacheL1(teamCacheKey, entry)
+		return entry, true
+	}
+	return nil, false
 }
 
 func (s *APIKeyService) setAuthCacheL1(cacheKey string, entry *APIKeyAuthCacheEntry) {
@@ -271,6 +430,7 @@ func (s *APIKeyService) deleteAuthCache(ctx context.Context, cacheKey string) {
 }
 
 func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey string) (*APIKeyAuthCacheEntry, error) {
+	preLocalSeq := s.teamInvalidationSeq.Load()
 	apiKey, err := s.lookupAPIKeyForAuth(ctx, key)
 	if err != nil {
 		if errors.Is(err, ErrAPIKeyNotFound) {
@@ -285,13 +445,65 @@ func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey st
 		}
 		return nil, fmt.Errorf("get api key: %w", err)
 	}
+	var teamAuthEpoch int64
+	var teamLocalGen int64
+	canCache := true
+	if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
+		tid := *apiKey.TeamID
+		teamLocalGen = s.getLocalTeamAuthGen(tid)
+		if epochCache, ok := s.cache.(TeamAuthEpochCache); ok {
+			ep, epErr := epochCache.GetTeamAuthEpoch(ctx, tid)
+			if epErr != nil {
+				canCache = false
+			} else {
+				teamAuthEpoch = ep
+				if ep > s.getLocalTeamAuthEpoch(tid) {
+					s.advanceLocalTeamAuthEpoch(tid, ep)
+					preLocalSeq = s.teamInvalidationSeq.Load()
+					teamLocalGen = s.getLocalTeamAuthGen(tid)
+					// A remote team invalidation advanced the Redis epoch before this
+					// lookup completed; reload once from DB so the newer epoch is never
+					// stamped onto a pre-disablement snapshot.
+					refreshed, refreshErr := s.lookupAPIKeyForAuth(ctx, key)
+					if refreshErr != nil {
+						if errors.Is(refreshErr, ErrAPIKeyNotFound) {
+							return &APIKeyAuthCacheEntry{NotFound: true}, nil
+						}
+						return nil, fmt.Errorf("get api key: %w", refreshErr)
+					}
+					apiKey = refreshed
+					ep2, ep2Err := epochCache.GetTeamAuthEpoch(ctx, tid)
+					if ep2Err != nil || ep2 != teamAuthEpoch {
+						canCache = false
+					}
+				}
+			}
+		}
+		if s.teamInvalidationSeq.Load() != preLocalSeq {
+			canCache = false
+		}
+	}
 	apiKey.Key = key
+	apiKey.EnsureKeyHash()
 	snapshot := s.snapshotFromAPIKey(ctx, apiKey)
 	if snapshot == nil {
 		return nil, fmt.Errorf("get api key: %w", ErrAPIKeyNotFound)
 	}
+	if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
+		snapshot.TeamAuthEpoch = teamAuthEpoch
+		snapshot.teamLocalAuthGen = teamLocalGen
+	}
 	entry := &APIKeyAuthCacheEntry{Snapshot: snapshot}
-	s.setAuthCacheEntry(ctx, cacheKey, entry, s.authCfg.l2TTL)
+	// Team API keys are cached under their domain-separated key_hash (HashTeamAPIKey)
+	// so pre-team gateways querying sha256(plaintext) in shared Redis L2 never hit them,
+	// and DB invalidation triggers emitting api_keys.key_hash evict them directly.
+	targetCacheKey := cacheKey
+	if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
+		targetCacheKey = s.authTeamCacheKey(key)
+	}
+	if canCache && (apiKey.TeamID == nil || *apiKey.TeamID <= 0 || s.teamInvalidationSeq.Load() == preLocalSeq) {
+		s.setAuthCacheEntry(ctx, targetCacheKey, entry, s.authCfg.l2TTL)
+	}
 	return entry, nil
 }
 
@@ -340,6 +552,23 @@ func (s *APIKeyService) applyAuthCacheEntry(key string, entry *APIKeyAuthCacheEn
 		(!group.SearchProviderConfigLoaded || !group.ToolPricingConfigLoaded) {
 		return nil, false, nil
 	}
+	// Rolling upgrade guard: Grok snapshots written before GrokModerationRefusalPrice
+	// was selected and serialized always decode with nil price, silently falling back
+	// to the $0.10 default even when the group explicitly configured 0.
+	if group := entry.Snapshot.Group; group != nil && group.Platform == PlatformGrok &&
+		!group.GrokModerationRefusalConfigLoaded {
+		return nil, false, nil
+	}
+	if group := entry.Snapshot.Group; group != nil && !group.SelfOperatedConfigLoaded &&
+		entry.Snapshot.User.SubsiteID != nil && *entry.Snapshot.User.SubsiteID > 0 {
+		return nil, false, nil
+	}
+	if !entry.Snapshot.TeamIdentityLoaded {
+		return nil, false, nil
+	}
+	if entry.Snapshot.TeamID != nil && *entry.Snapshot.TeamID > 0 && entry.Snapshot.Team == nil {
+		return nil, false, nil
+	}
 	return s.snapshotToAPIKey(key, entry.Snapshot), true, nil
 }
 
@@ -348,21 +577,23 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 		return nil
 	}
 	snapshot := &APIKeyAuthSnapshot{
-		Version:       apiKeyAuthSnapshotVersion,
-		APIKeyID:      apiKey.ID,
-		UserID:        apiKey.UserID,
-		GroupID:       apiKey.GroupID,
-		RouteGroupIDs: apiKey.RouteGroupIDs,
-		Name:          apiKey.Name,
-		Status:        apiKey.Status,
-		IPWhitelist:   apiKey.IPWhitelist,
-		IPBlacklist:   apiKey.IPBlacklist,
-		Quota:         apiKey.Quota,
-		QuotaUsed:     apiKey.QuotaUsed,
-		ExpiresAt:     apiKey.ExpiresAt,
-		RateLimit5h:   apiKey.RateLimit5h,
-		RateLimit1d:   apiKey.RateLimit1d,
-		RateLimit7d:   apiKey.RateLimit7d,
+		Version:            apiKeyAuthSnapshotVersion,
+		APIKeyID:           apiKey.ID,
+		UserID:             apiKey.UserID,
+		GroupID:            apiKey.GroupID,
+		TeamID:             cloneInt64Pointer(apiKey.TeamID),
+		TeamIdentityLoaded: true,
+		RouteGroupIDs:      apiKey.RouteGroupIDs,
+		Name:               apiKey.Name,
+		Status:             apiKey.Status,
+		IPWhitelist:        apiKey.IPWhitelist,
+		IPBlacklist:        apiKey.IPBlacklist,
+		Quota:              apiKey.Quota,
+		QuotaUsed:          apiKey.QuotaUsed,
+		ExpiresAt:          apiKey.ExpiresAt,
+		RateLimit5h:        apiKey.RateLimit5h,
+		RateLimit1d:        apiKey.RateLimit1d,
+		RateLimit7d:        apiKey.RateLimit7d,
 
 		AnthropicCacheTTLMode:        NormalizeAnthropicCacheTTLMode(apiKey.AnthropicCacheTTLMode),
 		DeepSeekToolInjectionEnabled: apiKey.DeepSeekToolInjectionEnabled,
@@ -408,78 +639,109 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 	}
 	if apiKey.Group != nil {
 		snapshot.Group = &APIKeyAuthGroupSnapshot{
-			ID:                              apiKey.Group.ID,
-			Name:                            apiKey.Group.Name,
-			Platform:                        apiKey.Group.Platform,
-			IsExclusive:                     apiKey.Group.IsExclusive,
-			Status:                          apiKey.Group.Status,
-			SubscriptionType:                apiKey.Group.SubscriptionType,
-			DailyResetMode:                  apiKey.Group.EffectiveDailyResetMode(),
-			RateMultiplier:                  apiKey.Group.RateMultiplier,
-			DailyLimitUSD:                   apiKey.Group.DailyLimitUSD,
-			WeeklyLimitUSD:                  apiKey.Group.WeeklyLimitUSD,
-			MonthlyLimitUSD:                 apiKey.Group.MonthlyLimitUSD,
-			AllowImageGeneration:            apiKey.Group.AllowImageGeneration,
-			AllowBatchImageGeneration:       apiKey.Group.AllowBatchImageGeneration,
-			ImageRateIndependent:            apiKey.Group.ImageRateIndependent,
-			ImageRateMultiplier:             apiKey.Group.ImageRateMultiplier,
-			ImagePrice1K:                    apiKey.Group.ImagePrice1K,
-			ImagePrice2K:                    apiKey.Group.ImagePrice2K,
-			ImagePrice4K:                    apiKey.Group.ImagePrice4K,
-			VideoRateIndependent:            apiKey.Group.VideoRateIndependent,
-			VideoRateMultiplier:             apiKey.Group.VideoRateMultiplier,
-			VideoPrice480P:                  apiKey.Group.VideoPrice480P,
-			VideoPrice720P:                  apiKey.Group.VideoPrice720P,
-			VideoPrice1080P:                 apiKey.Group.VideoPrice1080P,
-			VideoModelPrices:                NormalizeVideoModelPrices(apiKey.Group.VideoModelPrices),
-			WebSearchPricePerCall:           apiKey.Group.WebSearchPricePerCall,
-			ToolRateIndependent:             apiKey.Group.ToolRateIndependent,
-			ToolRateMultiplier:              apiKey.Group.ToolRateMultiplier,
-			SearchPricePer1k:                cloneGroupValuePointer(apiKey.Group.SearchPricePer1k),
-			FetchPricePer1k:                 cloneGroupValuePointer(apiKey.Group.FetchPricePer1k),
-			OCRPricePer1kPages:              cloneGroupValuePointer(apiKey.Group.OCRPricePer1kPages),
-			ToolPricingConfigLoaded:         true,
-			SearchProviderBaseURL:           apiKey.Group.SearchProviderBaseURL,
-			SearchProviderAPIKey:            apiKey.Group.SearchProviderAPIKey,
-			SearchProviderConfigLoaded:      true,
-			AudioRealtimePricePerMin:        apiKey.Group.AudioRealtimePricePerMin,
-			AudioTTSPricePerMillionChars:    apiKey.Group.AudioTTSPricePerMillionChars,
-			AudioSTTPricePerHour:            apiKey.Group.AudioSTTPricePerHour,
-			LongContextPricingEnabled:       apiKey.Group.LongContextPricingEnabled,
-			ModelPricing:                    apiKey.Group.ModelPricing,
-			ClaudeCodeOnly:                  apiKey.Group.ClaudeCodeOnly,
-			FallbackGroupID:                 apiKey.Group.FallbackGroupID,
-			FallbackGroupIDOnInvalidRequest: apiKey.Group.FallbackGroupIDOnInvalidRequest,
-			ModelRouting:                    apiKey.Group.ModelRouting,
-			ModelRoutingEnabled:             apiKey.Group.ModelRoutingEnabled,
-			MCPXMLInject:                    apiKey.Group.MCPXMLInject,
-			SupportedModelScopes:            apiKey.Group.SupportedModelScopes,
-			AllowMessagesDispatch:           apiKey.Group.AllowMessagesDispatch,
-			CrossProtocolConversionEnabled:  boolPtr(apiKey.Group.CrossProtocolConversionEnabled),
-			ReturnRequestedModel:            apiKey.Group.ReturnRequestedModel,
-			SaveResponseMsgID:               apiKey.Group.SaveResponseMsgID,
-			AllowLive:                       apiKey.Group.AllowLive,
-			ForceOpenAIFast:                 apiKey.Group.ForceOpenAIFast,
-			FreeOpenAIFast:                  apiKey.Group.FreeOpenAIFast,
-			OpenAIFastMultiplier:            cloneGroupValuePointer(apiKey.Group.OpenAIFastMultiplier),
-			OpenAIUltrafastMultiplier:       cloneGroupValuePointer(apiKey.Group.OpenAIUltrafastMultiplier),
-			DefaultMappedModel:              apiKey.Group.DefaultMappedModel,
-			MessagesDispatchModelConfig:     apiKey.Group.MessagesDispatchModelConfig,
-			ModelAllowlist:                  apiKey.Group.ModelAllowlist,
-			CodexModelsManifestConfig:       apiKey.Group.CodexModelsManifestConfig,
-			RPMLimit:                        apiKey.Group.RPMLimit,
-			MaxReasoningEffort:              apiKey.Group.MaxReasoningEffort,
-			MaxReasoningEffortOverLimit:     apiKey.Group.MaxReasoningEffortOverLimit,
-			ReasoningEffortMappings:         apiKey.Group.ReasoningEffortMappings,
-			PeakRateEnabled:                 apiKey.Group.PeakRateEnabled,
-			PeakStart:                       apiKey.Group.PeakStart,
-			PeakEnd:                         apiKey.Group.PeakEnd,
-			PeakRateMultiplier:              apiKey.Group.PeakRateMultiplier,
-			ProfitControlEnabled:            apiKey.Group.ProfitControlEnabled,
-			ProfitMinMargin:                 apiKey.Group.ProfitMinMargin,
-			ProfitSafetyBuffer:              apiKey.Group.ProfitSafetyBuffer,
-			SubsiteDistributable:            apiKey.Group.SubsiteDistributable,
-			SubsiteMinRateMultiplier:        cloneGroupValuePointer(apiKey.Group.SubsiteMinRateMultiplier),
+			ID:                                apiKey.Group.ID,
+			Name:                              apiKey.Group.Name,
+			Platform:                          apiKey.Group.Platform,
+			IsExclusive:                       apiKey.Group.IsExclusive,
+			Status:                            apiKey.Group.Status,
+			SubscriptionType:                  apiKey.Group.SubscriptionType,
+			DailyResetMode:                    apiKey.Group.EffectiveDailyResetMode(),
+			RateMultiplier:                    apiKey.Group.RateMultiplier,
+			DailyLimitUSD:                     apiKey.Group.DailyLimitUSD,
+			WeeklyLimitUSD:                    apiKey.Group.WeeklyLimitUSD,
+			MonthlyLimitUSD:                   apiKey.Group.MonthlyLimitUSD,
+			AllowImageGeneration:              apiKey.Group.AllowImageGeneration,
+			AllowBatchImageGeneration:         apiKey.Group.AllowBatchImageGeneration,
+			ImageRateIndependent:              apiKey.Group.ImageRateIndependent,
+			ImageRateMultiplier:               apiKey.Group.ImageRateMultiplier,
+			ImagePrice1K:                      apiKey.Group.ImagePrice1K,
+			ImagePrice2K:                      apiKey.Group.ImagePrice2K,
+			ImagePrice4K:                      apiKey.Group.ImagePrice4K,
+			VideoRateIndependent:              apiKey.Group.VideoRateIndependent,
+			VideoRateMultiplier:               apiKey.Group.VideoRateMultiplier,
+			VideoPrice480P:                    apiKey.Group.VideoPrice480P,
+			VideoPrice720P:                    apiKey.Group.VideoPrice720P,
+			VideoPrice1080P:                   apiKey.Group.VideoPrice1080P,
+			VideoModelPrices:                  NormalizeVideoModelPrices(apiKey.Group.VideoModelPrices),
+			WebSearchPricePerCall:             apiKey.Group.WebSearchPricePerCall,
+			ToolRateIndependent:               apiKey.Group.ToolRateIndependent,
+			ToolRateMultiplier:                apiKey.Group.ToolRateMultiplier,
+			SearchPricePer1k:                  cloneGroupValuePointer(apiKey.Group.SearchPricePer1k),
+			FetchPricePer1k:                   cloneGroupValuePointer(apiKey.Group.FetchPricePer1k),
+			OCRPricePer1kPages:                cloneGroupValuePointer(apiKey.Group.OCRPricePer1kPages),
+			ToolPricingConfigLoaded:           true,
+			GrokModerationRefusalPrice:        cloneGroupValuePointer(apiKey.Group.GrokModerationRefusalPrice),
+			GrokModerationRefusalConfigLoaded: true,
+			SearchProviderBaseURL:             apiKey.Group.SearchProviderBaseURL,
+			SearchProviderAPIKey:              apiKey.Group.SearchProviderAPIKey,
+			SearchProviderConfigLoaded:        true,
+			AudioRealtimePricePerMin:          apiKey.Group.AudioRealtimePricePerMin,
+			AudioTTSPricePerMillionChars:      apiKey.Group.AudioTTSPricePerMillionChars,
+			AudioSTTPricePerHour:              apiKey.Group.AudioSTTPricePerHour,
+			LongContextPricingEnabled:         apiKey.Group.LongContextPricingEnabled,
+			ModelPricing:                      apiKey.Group.ModelPricing,
+			ClaudeCodeOnly:                    apiKey.Group.ClaudeCodeOnly,
+			FallbackGroupID:                   apiKey.Group.FallbackGroupID,
+			FallbackGroupIDOnInvalidRequest:   apiKey.Group.FallbackGroupIDOnInvalidRequest,
+			ModelRouting:                      apiKey.Group.ModelRouting,
+			ModelRoutingEnabled:               apiKey.Group.ModelRoutingEnabled,
+			MCPXMLInject:                      apiKey.Group.MCPXMLInject,
+			SupportedModelScopes:              apiKey.Group.SupportedModelScopes,
+			AllowMessagesDispatch:             apiKey.Group.AllowMessagesDispatch,
+			CrossProtocolConversionEnabled:    boolPtr(apiKey.Group.CrossProtocolConversionEnabled),
+			ReturnRequestedModel:              apiKey.Group.ReturnRequestedModel,
+			SaveResponseMsgID:                 apiKey.Group.SaveResponseMsgID,
+			RedactUpstreamErrors:              boolPtr(apiKey.Group.RedactUpstreamErrors),
+			AllowLive:                         apiKey.Group.AllowLive,
+			ForceOpenAIFast:                   apiKey.Group.ForceOpenAIFast,
+			FreeOpenAIFast:                    apiKey.Group.FreeOpenAIFast,
+			OpenAIFastMultiplier:              cloneGroupValuePointer(apiKey.Group.OpenAIFastMultiplier),
+			OpenAIUltrafastMultiplier:         cloneGroupValuePointer(apiKey.Group.OpenAIUltrafastMultiplier),
+			DefaultMappedModel:                apiKey.Group.DefaultMappedModel,
+			MessagesDispatchModelConfig:       apiKey.Group.MessagesDispatchModelConfig,
+			ModelAllowlist:                    apiKey.Group.ModelAllowlist,
+			CodexModelsManifestConfig:         apiKey.Group.CodexModelsManifestConfig,
+			RPMLimit:                          apiKey.Group.RPMLimit,
+			MaxReasoningEffort:                apiKey.Group.MaxReasoningEffort,
+			MaxReasoningEffortOverLimit:       apiKey.Group.MaxReasoningEffortOverLimit,
+			ReasoningEffortMappings:           apiKey.Group.ReasoningEffortMappings,
+			PeakRateEnabled:                   apiKey.Group.PeakRateEnabled,
+			PeakStart:                         apiKey.Group.PeakStart,
+			PeakEnd:                           apiKey.Group.PeakEnd,
+			PeakRateMultiplier:                apiKey.Group.PeakRateMultiplier,
+			ProfitControlEnabled:              apiKey.Group.ProfitControlEnabled,
+			ProfitMinMargin:                   apiKey.Group.ProfitMinMargin,
+			ProfitSafetyBuffer:                apiKey.Group.ProfitSafetyBuffer,
+			SubsiteDistributable:              apiKey.Group.SubsiteDistributable,
+			SubsiteMinRateMultiplier:          cloneGroupValuePointer(apiKey.Group.SubsiteMinRateMultiplier),
+			SubsiteID:                         cloneInt64Pointer(apiKey.Group.SubsiteID),
+			SelfOperatedFundingMode:           cloneStringPtr(apiKey.Group.SelfOperatedFundingMode),
+			SelfOperatedConfigLoaded:          true,
+		}
+	}
+	if apiKey.Team != nil {
+		snapshot.Team = &APIKeyAuthTeamSnapshot{
+			ID:                 apiKey.Team.ID,
+			Name:               apiKey.Team.Name,
+			Status:             apiKey.Team.Status,
+			OwnerUserID:        apiKey.Team.OwnerUserID,
+			SubsiteID:          cloneInt64Pointer(apiKey.Team.SubsiteID),
+			Balance:            apiKey.Team.Balance,
+			DailyLimitUSD:      cloneGroupValuePointer(apiKey.Team.DailyLimitUSD),
+			DailyUsageUSD:      apiKey.Team.DailyUsageUSD,
+			DailyWindowStart:   cloneTimePointer(apiKey.Team.DailyWindowStart),
+			MonthlyLimitUSD:    cloneGroupValuePointer(apiKey.Team.MonthlyLimitUSD),
+			MonthlyUsageUSD:    apiKey.Team.MonthlyUsageUSD,
+			MonthlyWindowStart: cloneTimePointer(apiKey.Team.MonthlyWindowStart),
+		}
+	}
+	if apiKey.TeamMember != nil {
+		snapshot.TeamMember = &APIKeyAuthTeamMemberSnapshot{
+			ID:         apiKey.TeamMember.ID,
+			Role:       apiKey.TeamMember.Role,
+			Status:     apiKey.TeamMember.Status,
+			QuotaLimit: apiKey.TeamMember.QuotaLimit,
+			QuotaUsed:  apiKey.TeamMember.QuotaUsed,
 		}
 	}
 	return snapshot
@@ -493,11 +755,11 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 		ID:            snapshot.APIKeyID,
 		UserID:        snapshot.UserID,
 		GroupID:       snapshot.GroupID,
+		TeamID:        cloneInt64Pointer(snapshot.TeamID),
 		RouteGroupIDs: snapshot.RouteGroupIDs,
 		Key:           key,
-		// 缓存键就是 sha256(明文)，即落库的 key_hash：命中快照后仍然保留
-		// 哈希/前缀，后续按哈希失效缓存或展示前缀都不需要回表。
-		KeyHash:     HashAPIKey(key),
+		// 缓存键与落库 key_hash 一致：个人 key 为 sha256(明文)，团队 key 为域分离摘要。
+		KeyHash:     HashAPIKeyForScope(key, snapshot.TeamID),
 		KeyPrefix:   APIKeyPrefixFromPlaintext(key),
 		Name:        snapshot.Name,
 		Status:      snapshot.Status,
@@ -568,6 +830,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			SearchPricePer1k:                cloneGroupValuePointer(snapshot.Group.SearchPricePer1k),
 			FetchPricePer1k:                 cloneGroupValuePointer(snapshot.Group.FetchPricePer1k),
 			OCRPricePer1kPages:              cloneGroupValuePointer(snapshot.Group.OCRPricePer1kPages),
+			GrokModerationRefusalPrice:      cloneGroupValuePointer(snapshot.Group.GrokModerationRefusalPrice),
 			SearchProviderBaseURL:           snapshot.Group.SearchProviderBaseURL,
 			SearchProviderAPIKey:            snapshot.Group.SearchProviderAPIKey,
 			AudioRealtimePricePerMin:        snapshot.Group.AudioRealtimePricePerMin,
@@ -586,6 +849,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			CrossProtocolConversionEnabled:  snapshotCrossProtocolEnabled(snapshot.Group.CrossProtocolConversionEnabled),
 			ReturnRequestedModel:            snapshot.Group.ReturnRequestedModel,
 			SaveResponseMsgID:               snapshot.Group.SaveResponseMsgID,
+			RedactUpstreamErrors:            snapshotRedactUpstreamErrors(snapshot.Group.Platform, snapshot.Group.RedactUpstreamErrors),
 			AllowLive:                       snapshot.Group.AllowLive,
 			ForceOpenAIFast:                 snapshot.Group.ForceOpenAIFast,
 			FreeOpenAIFast:                  snapshot.Group.FreeOpenAIFast,
@@ -608,6 +872,33 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			ProfitSafetyBuffer:              snapshot.Group.ProfitSafetyBuffer,
 			SubsiteDistributable:            snapshot.Group.SubsiteDistributable,
 			SubsiteMinRateMultiplier:        cloneGroupValuePointer(snapshot.Group.SubsiteMinRateMultiplier),
+			SubsiteID:                       cloneInt64Pointer(snapshot.Group.SubsiteID),
+			SelfOperatedFundingMode:         cloneStringPtr(snapshot.Group.SelfOperatedFundingMode),
+		}
+	}
+	if snapshot.Team != nil {
+		apiKey.Team = &APIKeyTeamContext{
+			ID:                 snapshot.Team.ID,
+			Name:               snapshot.Team.Name,
+			Status:             snapshot.Team.Status,
+			OwnerUserID:        snapshot.Team.OwnerUserID,
+			SubsiteID:          cloneInt64Pointer(snapshot.Team.SubsiteID),
+			Balance:            snapshot.Team.Balance,
+			DailyLimitUSD:      cloneGroupValuePointer(snapshot.Team.DailyLimitUSD),
+			DailyUsageUSD:      snapshot.Team.DailyUsageUSD,
+			DailyWindowStart:   cloneTimePointer(snapshot.Team.DailyWindowStart),
+			MonthlyLimitUSD:    cloneGroupValuePointer(snapshot.Team.MonthlyLimitUSD),
+			MonthlyUsageUSD:    snapshot.Team.MonthlyUsageUSD,
+			MonthlyWindowStart: cloneTimePointer(snapshot.Team.MonthlyWindowStart),
+		}
+	}
+	if snapshot.TeamMember != nil {
+		apiKey.TeamMember = &APIKeyTeamMemberContext{
+			ID:         snapshot.TeamMember.ID,
+			Role:       snapshot.TeamMember.Role,
+			Status:     snapshot.TeamMember.Status,
+			QuotaLimit: snapshot.TeamMember.QuotaLimit,
+			QuotaUsed:  snapshot.TeamMember.QuotaUsed,
 		}
 	}
 	s.compileAPIKeyIPRules(apiKey)
@@ -621,6 +912,32 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 func snapshotCrossProtocolEnabled(v *bool) bool {
 	if v == nil {
 		return true
+	}
+	return *v
+}
+
+func cloneTimePointer(v *time.Time) *time.Time {
+	if v == nil {
+		return nil
+	}
+	t := *v
+	return &t
+}
+
+func cloneStringPtr(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+// snapshotRedactUpstreamErrors 解析认证快照里的上游报错脱敏开关。
+// nil = 快照由不认识该字段的旧版进程写入：按平台默认策略（仅 OpenAI 开启）回退，
+// 与迁移 372 的回填口径一致；新版写入的快照总是带显式值。
+func snapshotRedactUpstreamErrors(platform string, v *bool) bool {
+	if v == nil {
+		return DefaultRedactUpstreamErrorsForPlatform(platform)
 	}
 	return *v
 }

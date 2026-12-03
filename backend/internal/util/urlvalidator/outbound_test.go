@@ -194,3 +194,59 @@ func isConnRefused(err error) bool {
 	var opErr *net.OpError
 	return errors.As(err, &opErr)
 }
+
+func TestOutboundDNSLookupFailedDistinctFromPrivateAddress(t *testing.T) {
+	t.Parallel()
+
+	// DNS resolution failure wraps BOTH ErrOutboundDNSLookupFailed and ErrOutboundTargetNotAllowed
+	// so callers can distinguish NXDOMAIN/timeout from private IP while SSRF guards remain fail-closed.
+	_, dnsErr := ValidateOutboundURL(failingResolverContext(t), "https://nxdomain.example.com/", OutboundPolicy{})
+	require.Error(t, dnsErr)
+	require.ErrorIs(t, dnsErr, ErrOutboundDNSLookupFailed)
+	require.ErrorIs(t, dnsErr, ErrOutboundTargetNotAllowed)
+	require.True(t, IsOutboundTargetRejected(dnsErr))
+
+	// SafeDialContext also preserves ErrOutboundDNSLookupFailed when DNS lookup fails.
+	dial := NewSafeDialContext(OutboundPolicy{})
+	_, dialErr := dial(failingResolverContext(t), "tcp", "nxdomain.example.com:443")
+	require.Error(t, dialErr)
+	require.ErrorIs(t, dialErr, ErrOutboundDNSLookupFailed)
+	require.ErrorIs(t, dialErr, ErrOutboundTargetNotAllowed)
+	require.True(t, IsOutboundTargetRejected(dialErr))
+
+	// Private IP rejection MUST NOT be misclassified as DNS failure.
+	_, privErr := ValidateOutboundURL(fakeResolverContext(t, "10.0.0.5"), "https://internal.example.com/", OutboundPolicy{})
+	require.Error(t, privErr)
+	require.ErrorIs(t, privErr, ErrOutboundTargetNotAllowed)
+	require.NotErrorIs(t, privErr, ErrOutboundDNSLookupFailed)
+	require.True(t, IsOutboundTargetRejected(privErr))
+}
+
+func TestRedirectGuardBlocksNonHTTPSchemesAndHTTPSDowngrade(t *testing.T) {
+	t.Parallel()
+
+	publicCtx := fakeResolverContext(t, "93.184.216.34")
+	httpsStart := httptest.NewRequest(http.MethodGet, "https://api.example.com/start", nil).WithContext(publicCtx)
+	httpStart := httptest.NewRequest(http.MethodGet, "http://api.example.com/start", nil).WithContext(publicCtx)
+	httpNext := httptest.NewRequest(http.MethodGet, "http://api.example.com/next", nil).WithContext(publicCtx)
+	httpsNext := httptest.NewRequest(http.MethodGet, "https://api.example.com/next", nil).WithContext(publicCtx)
+
+	// Non-http/https schemes and empty hosts are always blocked, even when AllowPrivate and AllowInsecureHTTP are enabled.
+	permissive := NewRedirectGuard(OutboundPolicy{AllowPrivate: true, AllowInsecureHTTP: true})
+	for _, raw := range []string{"file:///etc/passwd", "ftp://files.example.com/a", "gopher://127.0.0.1:6379/_INFO", "https:///missing-host"} {
+		badReq := httptest.NewRequest(http.MethodGet, raw, nil).WithContext(publicCtx)
+		require.ErrorIs(t, permissive(badReq, []*http.Request{httpsStart}), ErrOutboundTargetNotAllowed, raw)
+	}
+
+	// Default policy (!AllowInsecureHTTP) rejects http redirects even from http origin.
+	strict := NewRedirectGuard(OutboundPolicy{})
+	require.ErrorIs(t, strict(httpNext, []*http.Request{httpStart}), ErrOutboundTargetNotAllowed)
+	require.NoError(t, strict(httpsNext, []*http.Request{httpsStart}))
+
+	// AllowInsecureHTTP permits http -> http, but still blocks https -> http downgrade (single & multi-hop).
+	allowHTTP := NewRedirectGuard(OutboundPolicy{AllowInsecureHTTP: true})
+	require.NoError(t, allowHTTP(httpNext, []*http.Request{httpStart}))
+	require.ErrorIs(t, allowHTTP(httpNext, []*http.Request{httpsStart}), ErrOutboundTargetNotAllowed)
+	require.ErrorIs(t, allowHTTP(httpNext, []*http.Request{httpsStart, httpsNext}), ErrOutboundTargetNotAllowed)
+	require.ErrorIs(t, permissive(httpNext, []*http.Request{httpsStart}), ErrOutboundTargetNotAllowed)
+}

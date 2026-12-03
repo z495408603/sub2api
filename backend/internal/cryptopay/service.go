@@ -8,6 +8,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/mode"
 	"log/slog"
 	"maps"
+	"math"
 	"math/big"
 	"slices"
 	"sort"
@@ -24,10 +25,12 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/rpc"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/scanner"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/sweeper"
+	"github.com/Wei-Shaw/sub2api/internal/cryptopay/usdtrate"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/wallet"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/shopspring/decimal"
 )
 
 // TokenConfig is one watched asset on a chain. Symbol is display-only:
@@ -319,6 +322,9 @@ type Service struct {
 	// configured endpoint changes, so its 60s cache survives scan passes and
 	// manual confirmations share the same observations.
 	nativePrice *nativeprice.Provider
+	// usdtRate caches the OKX C2C lowest-10 USDT/CNY average for 10 minutes.
+	// Reused across config reloads unless okx_c2c_price_url changes.
+	usdtRate *usdtrate.Provider
 
 	// configCancel/configDone own the independent config watcher across reloads.
 	configCancel context.CancelFunc
@@ -355,7 +361,10 @@ type Service struct {
 	// chainMon backs the admin node-status page (probe cache, sample window,
 	// on-demand ticker). Read-only; the zero value is ready to use.
 	chainMon             chainMonitor
+	idleGuardPools       idleGuardPoolCache
 	depositNetworkStatus *depositNetworkMonitor
+	gasSequencer         *sweeper.GasSequencer
+	autoGas              *autoGasDispatcher
 }
 
 // NewService builds the facade and starts the scan worker when enabled.
@@ -372,12 +381,13 @@ func NewService(
 		masterKey = appConfig.Totp.EncryptionKey
 	}
 	s := &Service{
-		db:        db,
-		settings:  settings,
-		creditor:  creditor,
-		pools:     map[string]*rpc.Pool{},
-		wallet:    wallet.New(db, masterKey),
-		addresses: addressSvc,
+		db:           db,
+		settings:     settings,
+		creditor:     creditor,
+		pools:        map[string]*rpc.Pool{},
+		wallet:       wallet.New(db, masterKey),
+		addresses:    addressSvc,
+		gasSequencer: sweeper.NewGasSequencer(4),
 	}
 	if len(statusRedis) > 0 && statusRedis[0] != nil {
 		s.depositNetworkStatus = newDepositNetworkMonitor(redisNetworkStatusStore{rdb: statusRedis[0].WithTimeout(depositNetworkIOTimeout)}, time.Now)
@@ -483,6 +493,13 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	// A queued run must not retain an executor built from obsolete config.
 	// The feed is cheap to build; its quote cache lives inside the provider.
 	priceProvider := nativeprice.New(cfg.NativePriceURL)
+	s.mu.RLock()
+	existingUSDTRate := s.usdtRate
+	s.mu.RUnlock()
+	usdtRateProvider := existingUSDTRate
+	if usdtRateProvider == nil || usdtRateProvider.Endpoint() != cfg.OKXC2CPriceURL {
+		usdtRateProvider = usdtrate.New(cfg.OKXC2CPriceURL)
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -497,6 +514,8 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	// wait with mu held. sweepMu continues to serialize reloads and sweeps.
 	oldWorker := s.worker
 	s.worker = nil
+	oldAutoGas := s.autoGas
+	s.autoGas = nil
 	discoveryCancel, nativeCancel, maintCancel := s.discoveryCancel, s.nativeCancel, s.maintCancel
 	s.discoveryCancel, s.nativeCancel, s.maintCancel = nil, nil, nil
 	s.reloadFailed = true // An interrupted replacement must retry the same config.
@@ -508,6 +527,9 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	}
 	if oldWorker != nil {
 		oldWorker.Stop()
+	}
+	if oldAutoGas != nil {
+		oldAutoGas.Stop()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -523,6 +545,7 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	// uninitialized guard must be checked again even if it paused the channel.
 	s.reloadFailed = guardErr != nil && !errors.Is(guardErr, wallet.ErrSecurityLocked)
 	s.nativePrice = priceProvider
+	s.usdtRate = usdtRateProvider
 	// An imported hot mnemonic changes the gas wallet address; the next poll
 	// must derive it again instead of trusting the cached one.
 	if s.hotResolver != nil {
@@ -546,6 +569,11 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	// outflow guard even while new deposits and sweeps are disabled.
 	applyRPCLimits(cfg)
 	applyRPCThrottle(cfg)
+	scanner.SetChainProofTTL(time.Duration(cfg.ChainProofTTLSeconds) * time.Second)
+	s.monitor().configure(
+		time.Duration(cfg.NodeStatusTickSeconds)*time.Second,
+		time.Duration(cfg.NodeStatusCacheTTLSeconds)*time.Second,
+	)
 	s.pools = poolsForConfig(cfg, s.pools)
 	s.startRPCDiscoveryLocked()
 
@@ -572,6 +600,10 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 		// The native source decides which loop owns discovery, so the block
 		// pass only reads blocks for the mainnet coin in fallback mode.
 		chainConfig.NativeSource = cfg.NativeScan
+		chainConfig.ScanInterval = time.Duration(cfg.EffectiveScanIntervalSeconds(chain)) * time.Second
+		chainConfig.DisableObserveHead = !cfg.ObserveHeadOn()
+		chainConfig.ObserveHeadInterval = time.Duration(cfg.ObserveHeadIntervalSeconds) * time.Second
+		chainConfig.AddressBatchSize = cfg.GetLogsAddressBatchSize
 		chainConfigs = append(chainConfigs, chainConfig)
 	}
 
@@ -579,6 +611,7 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	led := ledger.New(s.db, s.creditor, newAddressResolver(s.addresses),
 		cfg.CreditMinAmount, cfg.CreditMaxAmount, cfg.CreditMultiplier)
 	led.SetNativePricer(priceProvider)
+	led.SetCreditRateProvider(newLedgerCreditRateProvider(cfg, usdtRateProvider))
 	// Instant credit: the first verified observation lands the balance and a
 	// reorg/failed transaction revokes exactly that credit. Disabled = the
 	// previous confirmation-gated behaviour, unchanged.
@@ -600,6 +633,12 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 			slog.Warn("[cryptopay] unmatched deposit push failed", "error", err)
 		}
 	})
+	led.SetCreditedNotifier(func(_ context.Context, t scanner.Transfer, decimals int, userID int64, _ float64, _ bool) {
+		s.mu.RLock()
+		disp := s.autoGas
+		s.mu.RUnlock()
+		disp.Enqueue(t, decimals, userID)
+	})
 	addressLister := func(ctx context.Context, chain string) ([]string, error) {
 		family, err := addresses.FamilyForChain(chain)
 		if err != nil {
@@ -608,9 +647,20 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 		return s.addresses.ActiveAddresses(ctx, family)
 	}
 
-	// 5s poll: finality is decided by the chain's safe tag, so a tighter
-	// interval only shortens detection latency, not safety.
-	s.worker = scanner.NewWorker(s.db, pools, chainConfigs, cursor, led, addressLister, 5*time.Second, 2000)
+	// Poll interval defaults to 5s and honours global/per-chain overrides.
+	// Finality is decided by the chain's safe/finalized tag, so a wider
+	// interval trades detection latency for lower RPC usage without lowering safety.
+	s.worker = scanner.NewWorker(s.db, pools, chainConfigs, cursor, led, addressLister, cfg.MinWorkerScanInterval(), 2000)
+	s.worker.SetRecentReplayConfig(
+		time.Duration(cfg.RecentReplayIntervalSeconds)*time.Second,
+		uint64(cfg.RecentReplayWindow),
+		uint64(cfg.RecentReplayBatchBlocks),
+	)
+	s.worker.SetRecheckConfig(
+		time.Duration(cfg.CreditedRecheckIntervalSeconds)*time.Second,
+		time.Duration(cfg.ProvisionalRecheckIntervalSeconds)*time.Second,
+		cfg.CreditedRecheckWindowMinutes,
+	)
 	s.worker.SetSecurityGuards(s.checkWalletActivity, s.scanWalletOutflows)
 	s.worker.SetDepositScanObserver(s.depositNetworkStatus.observer(fingerprint))
 	// A gas top-up we send to a deposit address is our own money moving, not a
@@ -725,12 +775,15 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 		}
 		sweepConfirmations[chain] = uint64(depth)
 	}
+	sweepConc := cfg.EffectiveSweepConcurrency()
 	s.planner = sweeper.NewPlanner(s.db, newBalanceReader(s.db, sweepDecimals), sweeper.Config{
-		GlobalThreshold: cfg.SweepGlobalThreshold,
-		MinPerAddress:   sweepMin,
-		GasTopUp:        cfg.GasTopUp,
-		HotWalletEVM:    cfg.HotWalletEVM,
-		HotWalletSolana: cfg.HotWalletSolana,
+		GlobalThreshold:  cfg.SweepGlobalThreshold,
+		MinPerAddress:    sweepMin,
+		GasTopUp:         cfg.GasTopUp,
+		HotWalletEVM:     cfg.HotWalletEVM,
+		HotWalletSolana:  cfg.HotWalletSolana,
+		SweepConcurrency: sweepConc,
+		MaxInFlightGas:   4,
 	}, pools)
 	// The executor keys specs by chain|contract: one address may hold both
 	// USDT and USDC, and each needs its own transfer spec. The Native flag is
@@ -738,12 +791,24 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	// transfer, so it must be carried through here.
 	sweepTokens := sweepTokenSpecs()
 	s.executor = sweeper.NewExecutor(s.db, pools, s.wallet, sweeper.Config{
-		Confirmations:   sweepConfirmations,
-		GlobalThreshold: cfg.SweepGlobalThreshold,
-		MinPerAddress:   sweepMin,
-		GasTopUp:        cfg.GasTopUp,
-		HotWalletEVM:    cfg.HotWalletEVM,
+		Confirmations:    sweepConfirmations,
+		GlobalThreshold:  cfg.SweepGlobalThreshold,
+		MinPerAddress:    sweepMin,
+		GasTopUp:         cfg.GasTopUp,
+		HotWalletEVM:     cfg.HotWalletEVM,
+		SweepConcurrency: sweepConc,
+		MaxInFlightGas:   4,
 	}, sweepTokens, newBalanceReader(s.db, sweepDecimals), cfg.HotIndex)
+	if s.gasSequencer == nil {
+		s.gasSequencer = sweeper.NewGasSequencer(4)
+	}
+	s.executor.SetGasSequencer(s.gasSequencer)
+
+	if cryptoWorkersAllowed() && cfg.AutoGasOnDepositOn() {
+		disp := newAutoGasDispatcher(s, autoGasWorkerCount)
+		disp.Start(context.Background())
+		s.autoGas = disp
+	}
 
 	if cryptoWorkersAllowed() {
 		maintCtx, maintCancel := context.WithCancel(context.Background())
@@ -760,6 +825,11 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 func (s *Service) maintenance(ctx context.Context) {
 	poolTicker := time.NewTicker(10 * time.Minute)
 	defer poolTicker.Stop()
+	// Reconcile pending gas top-up receipts independently of SweepAuto so
+	// gas-payer capacity is released once top-ups confirm even when scheduled
+	// sweeps are disabled.
+	gasReconcileTicker := time.NewTicker(time.Minute)
+	defer gasReconcileTicker.Stop()
 	// Sweeps move money: check rarely and only on the hour, so a fork that
 	// enables it never sees more than one automatic run per sweep cycle.
 	sweepTicker := time.NewTicker(time.Hour)
@@ -768,6 +838,8 @@ func (s *Service) maintenance(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-gasReconcileTicker.C:
+			s.reconcilePendingGasTopUps(ctx)
 		case <-poolTicker.C:
 			if err := s.addresses.EnsurePool(ctx); err != nil {
 				slog.Warn("[cryptopay] pool top-up failed", "error", err)
@@ -778,29 +850,16 @@ func (s *Service) maintenance(ctx context.Context) {
 			// manual run's rollback is just as real, and this is the only place
 			// that would notice it.
 			s.auditRecentSweeps(ctx)
+			s.reconcilePendingGasTopUps(ctx)
 			if !s.Config().SweepAuto {
 				continue
 			}
 			maintCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-			// A data-key vault only sweeps automatically when the operator
-			// explicitly stored the sealed automatic-sweep share.
-			if s.wallet != nil {
-				if locked, lockErr := s.wallet.SignerLocked(maintCtx); lockErr == nil && locked {
-					if unsealErr := s.wallet.UnlockAutoSigner(maintCtx); unsealErr != nil {
-						slog.Warn("[cryptopay] scheduled sweep paused: signer locked and no automatic share", "error", unsealErr)
-						cancel()
-						continue
-					}
-				}
-			}
-			summary, err := s.runSweep(maintCtx, false, false, nil, "")
-			if err == nil {
-				s.topUpAddressPoolIfUnlocked(maintCtx)
-			}
-			if s.wallet != nil {
-				s.wallet.LockSigner()
-			}
+			summary, err, paused := s.runScheduledSweep(maintCtx)
 			cancel()
+			if paused {
+				continue
+			}
 			if err != nil {
 				slog.Warn("[cryptopay] scheduled sweep failed", "error", err)
 				continue
@@ -811,6 +870,27 @@ func (s *Service) maintenance(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (s *Service) runScheduledSweep(ctx context.Context) (summary *sweeper.Summary, err error, paused bool) {
+	s.sweepMu.Lock()
+	defer s.sweepMu.Unlock()
+	// A data-key vault only sweeps automatically when the operator
+	// explicitly stored the sealed automatic-sweep share.
+	if s.wallet != nil {
+		if locked, lockErr := s.wallet.SignerLocked(ctx); lockErr == nil && locked {
+			if unsealErr := s.wallet.UnlockAutoSigner(ctx); unsealErr != nil {
+				slog.Warn("[cryptopay] scheduled sweep paused: signer locked and no automatic share", "error", unsealErr)
+				return nil, nil, true
+			}
+		}
+		defer s.wallet.LockSigner()
+	}
+	summary, err = s.runSweepLocked(ctx, false, false, nil, "")
+	if err == nil {
+		s.topUpAddressPoolIfUnlocked(ctx)
+	}
+	return summary, err, false
 }
 
 // auditRecentSweeps re-reads the receipts of recently swept jobs against the
@@ -837,6 +917,26 @@ func (s *Service) auditRecentSweeps(ctx context.Context) {
 	}
 }
 
+func (s *Service) reconcilePendingGasTopUps(ctx context.Context) {
+	s.mu.RLock()
+	exec := s.executor
+	s.mu.RUnlock()
+	if exec == nil {
+		return
+	}
+	recCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	reconciled, err := exec.ReconcilePendingGasTopUps(recCtx, "")
+	if err != nil {
+		slog.Warn("[cryptopay] pending gas top-up reconciliation incomplete",
+			"reconciled", reconciled, "error", rpc.SafeError(err))
+		return
+	}
+	if reconciled > 0 {
+		slog.Info("[cryptopay] reconciled pending gas top-ups", "reconciled", reconciled)
+	}
+}
+
 // Config returns the current config snapshot.
 func (s *Service) Config() CryptoConfig {
 	s.mu.RLock()
@@ -853,6 +953,7 @@ func (s *Service) Config() CryptoConfig {
 	cfg.Confirmations = maps.Clone(cfg.Confirmations)
 	cfg.ScanRange = maps.Clone(cfg.ScanRange)
 	cfg.ScanConcurrency = maps.Clone(cfg.ScanConcurrency)
+	cfg.ScanIntervalByChain = maps.Clone(cfg.ScanIntervalByChain)
 	cfg.SweepMinPerAddress = maps.Clone(cfg.SweepMinPerAddress)
 	cfg.GasTopUp = maps.Clone(cfg.GasTopUp)
 	return cfg
@@ -1013,7 +1114,7 @@ func (s *Service) HotWalletStatuses(ctx context.Context) ([]HotWalletStatus, err
 			continue
 		}
 		st.RPCReady = true
-		st.Enough = raw.Cmp(sweeper.GasWalletRequirement(price)) >= 0
+		st.Enough = raw.Cmp(sweeper.GasWalletRequirementForChain(chain, price)) >= 0
 		out = append(out, st)
 	}
 	return out, nil
@@ -1063,6 +1164,10 @@ func (s *Service) runSweep(ctx context.Context, dryRun, manual bool, chains []st
 // runSweepLocked is shared by synchronous and asynchronous runs. Its caller
 // owns sweepMu; acquiring it again would deadlock every asynchronous run.
 func (s *Service) runSweepLocked(ctx context.Context, dryRun, manual bool, chains []string, share string) (summary *sweeper.Summary, err error) {
+	return s.runSweepLockedWithProgress(ctx, dryRun, manual, chains, share, nil)
+}
+
+func (s *Service) runSweepLockedWithProgress(ctx context.Context, dryRun, manual bool, chains []string, share string, onProgress func(SweepRunProgress)) (summary *sweeper.Summary, err error) {
 	if !dryRun {
 		// Notify on the common result path: manual runs, scheduled sweeps and
 		// resumption of already-signed jobs must report the same failures.
@@ -1123,10 +1228,24 @@ func (s *Service) runSweepLocked(ctx context.Context, dryRun, manual bool, chain
 	if manual && !dryRun {
 		// A single click must clear the whole queue, and one failing job must not
 		// keep the rest of it waiting (see drainManualSweep).
-		return drainManualSweep(ctx, exec, defaultSweepDrain)
+		return drainSweepWithProgress(ctx, exec, defaultSweepDrain, func(p SweepRunProgress) {
+			if s.wallet != nil {
+				s.wallet.ExtendSignerLease()
+			}
+			if onProgress != nil {
+				onProgress(p)
+			}
+		})
 	}
 	if manual {
 		return exec.RunManualAndWait(ctx, dryRun)
+	}
+	if !dryRun {
+		return drainSweepWithProgress(ctx, scheduledPassRunner{exec: exec}, scheduledSweepDrain, func(_ SweepRunProgress) {
+			if s.wallet != nil {
+				s.wallet.ExtendSignerLease()
+			}
+		})
 	}
 	return exec.RunAndWait(ctx, dryRun)
 }
@@ -1139,13 +1258,14 @@ func (s *Service) runSweepLocked(ctx context.Context, dryRun, manual bool, chain
 // it describes one process's current work, not durable history — the durable
 // record is sweep_records, which every job writes as it goes.
 type SweepRunState struct {
-	ID        string           `json:"id"`
-	DryRun    bool             `json:"dry_run"`
-	Chains    []string         `json:"chains"`
-	StartedAt time.Time        `json:"started_at"`
-	Finished  bool             `json:"finished"`
-	Error     string           `json:"error,omitempty"`
-	Summary   *sweeper.Summary `json:"summary,omitempty"`
+	ID        string            `json:"id"`
+	DryRun    bool              `json:"dry_run"`
+	Chains    []string          `json:"chains"`
+	StartedAt time.Time         `json:"started_at"`
+	Finished  bool              `json:"finished"`
+	Error     string            `json:"error,omitempty"`
+	Summary   *sweeper.Summary  `json:"summary,omitempty"`
+	Progress  *SweepRunProgress `json:"progress,omitempty"`
 }
 
 var (
@@ -1233,7 +1353,12 @@ func (s *Service) startSweepAsync(dryRun bool, chains []string, share string) (*
 		// Detached from any request: a browser leaving must not cancel the run.
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		summary, err := s.runSweepLocked(ctx, dryRun, true, state.Chains, "")
+		summary, err := s.runSweepLockedWithProgress(ctx, dryRun, true, state.Chains, "", func(p SweepRunProgress) {
+			sweepRunsMu.Lock()
+			cp := p
+			state.Progress = &cp
+			sweepRunsMu.Unlock()
+		})
 		sweepRunsMu.Lock()
 		state.Finished = true
 		state.Summary = summary
@@ -1259,6 +1384,10 @@ func (s *Service) SweepRun(id string) *SweepRunState {
 	}
 	snapshot := *run
 	snapshot.Chains = slices.Clone(run.Chains)
+	if run.Progress != nil {
+		cp := *run.Progress
+		snapshot.Progress = &cp
+	}
 	return &snapshot
 }
 
@@ -1270,6 +1399,10 @@ func (s *Service) SweepRuns() []*SweepRunState {
 	for _, run := range sweepRuns {
 		snapshot := *run
 		snapshot.Chains = slices.Clone(run.Chains)
+		if run.Progress != nil {
+			cp := *run.Progress
+			snapshot.Progress = &cp
+		}
 		out = append(out, &snapshot)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.After(out[j].StartedAt) })
@@ -1606,6 +1739,206 @@ type DepositInfo struct {
 	// client must label them as USD for that asset, never as a coin amount.
 	MinAmount float64 `json:"min_amount"`
 	MaxAmount float64 `json:"max_amount"`
+	// RateSource reports whether stablecoin deposits settle at the operator's
+	// fixed custom rate ("custom") or OKX's C2C lowest-10 average ("okx_c2c").
+	RateSource string `json:"rate_source,omitempty"`
+	// RateUpdatedAt is the RFC3339 observation timestamp for the cached OKX
+	// C2C rate when RateSource == "okx_c2c".
+	RateUpdatedAt string `json:"rate_updated_at,omitempty"`
+	// BonusPercent is the optional extra bonus percentage (e.g. 1 => +1%)
+	// applied on top of the base USDT/USD conversion rate. Omitted when 0.
+	BonusPercent float64 `json:"bonus_percent,omitempty"`
+}
+
+// OKXC2CRateCacheTTLSeconds exposes the 10-minute OKX C2C cache TTL in seconds.
+const OKXC2CRateCacheTTLSeconds = int(usdtrate.CacheTTL / time.Second)
+
+// CreditRatePreview summarizes the active or previewed USDT conversion rate
+// for the admin panel.
+type CreditRatePreview struct {
+	Mode            string   `json:"mode"`
+	ConfiguredMode  string   `json:"configured_mode"`
+	CustomRate      float64  `json:"custom_rate"`
+	BonusPercent    float64  `json:"bonus_percent"`
+	BaseRate        *float64 `json:"base_rate,omitempty"`
+	EffectiveRate   *float64 `json:"effective_rate,omitempty"`
+	Source          string   `json:"source,omitempty"`
+	Cached          bool     `json:"cached"`
+	CacheTTLSeconds int      `json:"cache_ttl_seconds"`
+	ObservedAt      string   `json:"observed_at,omitempty"`
+	ExpiresAt       string   `json:"expires_at,omitempty"`
+	SampleCount     int      `json:"sample_count,omitempty"`
+	TotalOrders     int      `json:"total_orders,omitempty"`
+	SamplePrices    []string `json:"sample_prices,omitempty"`
+	Error           string   `json:"error,omitempty"`
+}
+
+type ledgerCreditRateAdapter struct {
+	mode         string
+	multiplier   float64
+	bonusPercent float64
+	provider     *usdtrate.Provider
+}
+
+func (a ledgerCreditRateAdapter) Quote(ctx context.Context) (ledger.CreditRateQuote, error) {
+	bonus := a.bonusPercent
+	if bonus <= 0 || bonus > maxCreditBonusPercent || math.IsNaN(bonus) || math.IsInf(bonus, 0) {
+		bonus = 0
+	}
+	if a.mode == CreditRateModeOKXC2C {
+		if a.provider == nil {
+			return ledger.CreditRateQuote{}, fmt.Errorf("%w: okx c2c provider unavailable", usdtrate.ErrUnavailable)
+		}
+		q, err := a.provider.Quote(ctx)
+		if err != nil {
+			return ledger.CreditRateQuote{}, err
+		}
+		return ledger.CreditRateQuote{
+			Rate:         ApplyCreditBonus(q.Rate, bonus),
+			BaseRate:     q.Rate,
+			BonusPercent: bonus,
+			At:           q.At,
+			Source:       q.Source,
+		}, nil
+	}
+	if math.IsNaN(a.multiplier) || math.IsInf(a.multiplier, 0) || a.multiplier <= 0 {
+		return ledger.CreditRateQuote{}, fmt.Errorf("credit multiplier must be positive")
+	}
+	baseRate := decimal.NewFromFloat(a.multiplier)
+	return ledger.CreditRateQuote{
+		Rate:         ApplyCreditBonus(baseRate, bonus),
+		BaseRate:     baseRate,
+		BonusPercent: bonus,
+		Source:       CreditRateModeCustom,
+	}, nil
+}
+
+func newLedgerCreditRateProvider(cfg CryptoConfig, provider *usdtrate.Provider) ledger.CreditRateProvider {
+	return ledgerCreditRateAdapter{
+		mode:         cfg.EffectiveCreditRateMode(),
+		multiplier:   cfg.CreditMultiplier,
+		bonusPercent: cfg.EffectiveCreditBonusPercent(),
+		provider:     provider,
+	}
+}
+
+func (s *Service) liveUSDTRateProvider(cfg CryptoConfig) *usdtrate.Provider {
+	if s == nil {
+		return nil
+	}
+	endpoint := strings.TrimSpace(cfg.OKXC2CPriceURL)
+	if endpoint == "" {
+		endpoint = usdtrate.DefaultOKXC2CURL
+	}
+	s.mu.RLock()
+	p := s.usdtRate
+	s.mu.RUnlock()
+	if p != nil && p.Endpoint() == endpoint {
+		return p
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.usdtRate != nil && s.usdtRate.Endpoint() == endpoint {
+		return s.usdtRate
+	}
+	currentEndpoint := strings.TrimSpace(s.config.OKXC2CPriceURL)
+	if currentEndpoint == "" {
+		currentEndpoint = usdtrate.DefaultOKXC2CURL
+	}
+	provider := usdtrate.New(endpoint)
+	if endpoint == currentEndpoint {
+		s.usdtRate = provider
+	}
+	return provider
+}
+
+func (s *Service) liveCreditRateProvider(cfg CryptoConfig) ledger.CreditRateProvider {
+	return newLedgerCreditRateProvider(cfg, s.liveUSDTRateProvider(cfg))
+}
+
+const (
+	usdtRateDisplayTimeout = 3 * time.Second
+	usdtRatePreviewTimeout = 10 * time.Second
+)
+
+// CreditRatePreview computes the effective USDT credit rate for the admin UI,
+// optionally overriding the mode or forcing a live refresh of the OKX C2C cache.
+func (s *Service) CreditRatePreview(parent context.Context, modeOverride string, refresh bool) CreditRatePreview {
+	cfg := DefaultCryptoConfig()
+	if s != nil {
+		cfg = s.Config()
+		if math.IsNaN(cfg.CreditMultiplier) || math.IsInf(cfg.CreditMultiplier, 0) || cfg.CreditMultiplier <= 0 {
+			cfg.CreditMultiplier = DefaultCryptoConfig().CreditMultiplier
+		}
+	}
+	configuredMode := cfg.EffectiveCreditRateMode()
+	effectiveMode := configuredMode
+	switch strings.ToLower(strings.TrimSpace(modeOverride)) {
+	case CreditRateModeCustom:
+		effectiveMode = CreditRateModeCustom
+	case CreditRateModeOKXC2C:
+		effectiveMode = CreditRateModeOKXC2C
+	}
+	bonusPercent := cfg.EffectiveCreditBonusPercent()
+	preview := CreditRatePreview{
+		Mode:            effectiveMode,
+		ConfiguredMode:  configuredMode,
+		CustomRate:      cfg.CreditMultiplier,
+		BonusPercent:    bonusPercent,
+		CacheTTLSeconds: OKXC2CRateCacheTTLSeconds,
+	}
+	if effectiveMode == CreditRateModeCustom {
+		baseRate := cfg.CreditMultiplier
+		effectiveRate := ApplyCreditBonusFloat(baseRate, bonusPercent)
+		preview.BaseRate = &baseRate
+		preview.EffectiveRate = &effectiveRate
+		preview.Source = CreditRateModeCustom
+		return preview
+	}
+	provider := s.liveUSDTRateProvider(cfg)
+	if provider == nil {
+		preview.Source = CreditRateModeOKXC2C
+		preview.Error = usdtrate.ErrUnavailable.Error()
+		return preview
+	}
+	ctx, cancel := context.WithTimeout(parent, usdtRatePreviewTimeout)
+	defer cancel()
+	var (
+		quote usdtrate.Quote
+		err   error
+	)
+	if refresh {
+		quote, err = provider.Refresh(ctx)
+	} else {
+		quote, err = provider.Quote(ctx)
+	}
+	preview.Source = CreditRateModeOKXC2C
+	if err != nil {
+		preview.Error = rpc.SanitizeNodeMessage(err.Error())
+		return preview
+	}
+	baseVal, _ := quote.Rate.Float64()
+	if baseVal > 0 {
+		preview.BaseRate = &baseVal
+		effectiveVal := baseVal
+		if bonusPercent > 0 {
+			effectiveVal = roundDisplayRate(ApplyCreditBonus(quote.Rate, bonusPercent))
+		}
+		if effectiveVal > 0 {
+			preview.EffectiveRate = &effectiveVal
+		}
+	}
+	preview.Cached = quote.Cached
+	if !quote.At.IsZero() {
+		preview.ObservedAt = quote.At.UTC().Format(time.RFC3339)
+	}
+	if !quote.ExpiresAt.IsZero() {
+		preview.ExpiresAt = quote.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	preview.SampleCount = quote.SampleCount
+	preview.TotalOrders = quote.TotalOrders
+	preview.SamplePrices = slices.Clone(quote.SamplePrices)
+	return preview
 }
 
 // DepositAsset is one asset a user can send to a chain's deposit address.
@@ -1663,11 +1996,53 @@ func (s *Service) DepositInfo(ctx context.Context, userID int64) (*DepositInfo, 
 		return nil, err
 	}
 	info := buildDepositInfo(cfg, assigned)
+	s.attachCreditRate(ctx, cfg, info)
 	s.attachNativeReferencePrices(ctx, info)
 	// ETA decoration is best effort: a missing measurement leaves the field
 	// null, and the page must render without it.
 	s.attachDepositETAs(ctx, info)
 	return info, nil
+}
+
+// attachCreditRate populates stablecoin rates when okx_c2c mode is enabled.
+// Failures are silent by design so an OKX blip never blocks users from viewing
+// their deposit addresses; the UI falls back to settlement-time rate wording.
+func (s *Service) attachCreditRate(parent context.Context, cfg CryptoConfig, info *DepositInfo) {
+	if s == nil || info == nil || cfg.EffectiveCreditRateMode() != CreditRateModeOKXC2C {
+		return
+	}
+	provider := s.liveUSDTRateProvider(cfg)
+	if provider == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, usdtRateDisplayTimeout)
+	defer cancel()
+	quote, err := provider.Quote(ctx)
+	if err != nil || quote.Rate.Sign() <= 0 {
+		return
+	}
+	bonusPercent := cfg.EffectiveCreditBonusPercent()
+	rateDec := quote.Rate
+	if bonusPercent > 0 {
+		rateDec = ApplyCreditBonus(quote.Rate, bonusPercent)
+	}
+	rateVal := roundDisplayRate(rateDec)
+	if rateVal <= 0 {
+		return
+	}
+	if !quote.At.IsZero() {
+		info.RateUpdatedAt = quote.At.UTC().Format(time.RFC3339)
+	}
+	for ci := range info.Chains {
+		for ai := range info.Chains[ci].Assets {
+			asset := &info.Chains[ci].Assets[ai]
+			if asset.MarketPriced {
+				continue
+			}
+			v := rateVal
+			asset.Rate = &v
+		}
+	}
 }
 
 // attachDepositETAs decorates the deposit page with the same normal-path ETA
@@ -1693,13 +2068,24 @@ func (s *Service) attachDepositETAs(ctx context.Context, info *DepositInfo) {
 
 // buildDepositInfo renders the public deposit page from config alone. Kept
 // pure so the pricing contract can be tested without a database: every asset
-// declares how it is priced, and only fixed-rate assets carry a rate.
+// declares how it is priced, and only fixed-rate assets carry a rate directly.
 func buildDepositInfo(cfg CryptoConfig, assigned map[string]string) *DepositInfo {
-	rate := cfg.CreditMultiplier
+	rateMode := cfg.EffectiveCreditRateMode()
+	bonusPercent := cfg.EffectiveCreditBonusPercent()
+	var rate float64
+	if rateMode == CreditRateModeCustom {
+		base := cfg.CreditMultiplier
+		if math.IsNaN(base) || math.IsInf(base, 0) || base <= 0 {
+			base = DefaultCryptoConfig().CreditMultiplier
+		}
+		rate = ApplyCreditBonusFloat(base, bonusPercent)
+	}
 	info := &DepositInfo{
-		Enabled:   true,
-		MinAmount: cfg.CreditMinAmount,
-		MaxAmount: cfg.CreditMaxAmount,
+		Enabled:      true,
+		MinAmount:    cfg.CreditMinAmount,
+		MaxAmount:    cfg.CreditMaxAmount,
+		RateSource:   rateMode,
+		BonusPercent: bonusPercent,
 	}
 	for _, chain := range cfg.Chains {
 		family := addresses.FamilyEVM
@@ -1722,9 +2108,10 @@ func buildDepositInfo(cfg CryptoConfig, assigned map[string]string) *DepositInfo
 				// Native coin: settled at the market price at credit time, so
 				// no fixed rate is exposed at all.
 				asset.MarketPriced = true
-			} else {
-				// Stablecoin: the token amount is the USD amount, so the
-				// configured multiplier still applies directly.
+			} else if rateMode == CreditRateModeCustom {
+				// Stablecoin: under custom mode, the configured fixed multiplier
+				// applies directly. Under okx_c2c mode, attachCreditRate fills the
+				// live cached lowest-10 average (or leaves nil if unavailable).
 				fixed := rate
 				asset.Rate = &fixed
 			}

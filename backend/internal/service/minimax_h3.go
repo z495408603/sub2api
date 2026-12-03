@@ -385,7 +385,7 @@ func (s *OpenAIGatewayService) ForwardMiniMaxH3WithContentType(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", upstreamContentType)
 	req.Header.Set("Accept", "application/json")
@@ -399,6 +399,7 @@ func (s *OpenAIGatewayService) ForwardMiniMaxH3WithContentType(ctx context.Conte
 		}
 	}
 	SetActualOpenAIUpstreamEndpoint(c, "/v1/videos")
+	req = applySelfOperatedAccountOutboundGuard(req, account)
 	resp, err := s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(started).Milliseconds())
 	if err != nil {

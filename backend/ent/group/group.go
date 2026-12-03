@@ -138,6 +138,8 @@ const (
 	FieldReturnRequestedModel = "return_requested_model"
 	// FieldSaveResponseMsgID holds the string denoting the save_response_msg_id field in the database.
 	FieldSaveResponseMsgID = "save_response_msg_id"
+	// FieldRedactUpstreamErrors holds the string denoting the redact_upstream_errors field in the database.
+	FieldRedactUpstreamErrors = "redact_upstream_errors"
 	// FieldAllowLive holds the string denoting the allow_live field in the database.
 	FieldAllowLive = "allow_live"
 	// FieldForceOpenaiFast holds the string denoting the force_openai_fast field in the database.
@@ -178,6 +180,10 @@ const (
 	FieldSubsiteDistributable = "subsite_distributable"
 	// FieldSubsiteMinRateMultiplier holds the string denoting the subsite_min_rate_multiplier field in the database.
 	FieldSubsiteMinRateMultiplier = "subsite_min_rate_multiplier"
+	// FieldSubsiteID holds the string denoting the subsite_id field in the database.
+	FieldSubsiteID = "subsite_id"
+	// FieldSelfOperatedFundingMode holds the string denoting the self_operated_funding_mode field in the database.
+	FieldSelfOperatedFundingMode = "self_operated_funding_mode"
 	// EdgeAPIKeys holds the string denoting the api_keys edge name in mutations.
 	EdgeAPIKeys = "api_keys"
 	// EdgeRedeemCodes holds the string denoting the redeem_codes edge name in mutations.
@@ -314,6 +320,7 @@ var Columns = []string{
 	FieldCrossProtocolConversionEnabled,
 	FieldReturnRequestedModel,
 	FieldSaveResponseMsgID,
+	FieldRedactUpstreamErrors,
 	FieldAllowLive,
 	FieldForceOpenaiFast,
 	FieldFreeOpenaiFast,
@@ -334,6 +341,8 @@ var Columns = []string{
 	FieldProfitSafetyBuffer,
 	FieldSubsiteDistributable,
 	FieldSubsiteMinRateMultiplier,
+	FieldSubsiteID,
+	FieldSelfOperatedFundingMode,
 }
 
 var (
@@ -461,6 +470,8 @@ var (
 	DefaultReturnRequestedModel bool
 	// DefaultSaveResponseMsgID holds the default value on creation for the "save_response_msg_id" field.
 	DefaultSaveResponseMsgID bool
+	// DefaultRedactUpstreamErrors holds the default value on creation for the "redact_upstream_errors" field.
+	DefaultRedactUpstreamErrors bool
 	// DefaultAllowLive holds the default value on creation for the "allow_live" field.
 	DefaultAllowLive bool
 	// DefaultForceOpenaiFast holds the default value on creation for the "force_openai_fast" field.
@@ -501,6 +512,8 @@ var (
 	DefaultProfitSafetyBuffer float64
 	// DefaultSubsiteDistributable holds the default value on creation for the "subsite_distributable" field.
 	DefaultSubsiteDistributable bool
+	// SelfOperatedFundingModeValidator is a validator for the "self_operated_funding_mode" field. It is called by the builders before save.
+	SelfOperatedFundingModeValidator func(string) error
 )
 
 // OrderOption defines the ordering options for the Group queries.
@@ -796,6 +809,11 @@ func BySaveResponseMsgID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSaveResponseMsgID, opts...).ToFunc()
 }
 
+// ByRedactUpstreamErrors orders the results by the redact_upstream_errors field.
+func ByRedactUpstreamErrors(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRedactUpstreamErrors, opts...).ToFunc()
+}
+
 // ByAllowLive orders the results by the allow_live field.
 func ByAllowLive(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldAllowLive, opts...).ToFunc()
@@ -874,6 +892,16 @@ func BySubsiteDistributable(opts ...sql.OrderTermOption) OrderOption {
 // BySubsiteMinRateMultiplier orders the results by the subsite_min_rate_multiplier field.
 func BySubsiteMinRateMultiplier(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSubsiteMinRateMultiplier, opts...).ToFunc()
+}
+
+// BySubsiteID orders the results by the subsite_id field.
+func BySubsiteID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSubsiteID, opts...).ToFunc()
+}
+
+// BySelfOperatedFundingMode orders the results by the self_operated_funding_mode field.
+func BySelfOperatedFundingMode(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSelfOperatedFundingMode, opts...).ToFunc()
 }
 
 // ByAPIKeysCount orders the results by api_keys count.

@@ -52,6 +52,7 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // upstream_model_mismatch
 			sqlmock.AnyArg(), // group_id
 			sqlmock.AnyArg(), // subscription_id
+			sqlmock.AnyArg(), // team_id
 			log.InputTokens,
 			log.OutputTokens,
 			log.CacheCreationTokens,
@@ -106,6 +107,9 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // session_id
 			log.NativeCompactionV2,
 			sqlmock.AnyArg(), // service_tier_multiplier
+			sqlmock.AnyArg(), // subsite_id
+			sqlmock.AnyArg(), // subsite_funding_mode
+			sqlmock.AnyArg(), // subsite_bonus_deducted
 			createdAt,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
@@ -151,6 +155,7 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // upstream_model_mismatch
 			sqlmock.AnyArg(), // group_id
 			sqlmock.AnyArg(), // subscription_id
+			sqlmock.AnyArg(), // team_id
 			log.InputTokens,
 			log.OutputTokens,
 			log.CacheCreationTokens,
@@ -205,6 +210,9 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // session_id
 			log.NativeCompactionV2,
 			sqlmock.AnyArg(), // service_tier_multiplier
+			sqlmock.AnyArg(), // subsite_id
+			sqlmock.AnyArg(), // subsite_funding_mode
+			sqlmock.AnyArg(), // subsite_bonus_deducted
 			createdAt,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(100), createdAt))
@@ -286,9 +294,9 @@ func TestPrepareUsageLogInsert_PersistsNativeCompactionV2WithoutChangingRequestT
 	prepared := prepareUsageLogInsert(log)
 
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-	require.Equal(t, "boolean", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-3])
-	require.Equal(t, true, prepared.args[len(prepared.args)-3])
-	require.Equal(t, int16(service.RequestTypeStream), prepared.args[30])
+	require.Equal(t, "boolean", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-6])
+	require.Equal(t, true, prepared.args[len(prepared.args)-6])
+	require.Equal(t, int16(service.RequestTypeStream), prepared.args[31])
 	require.Equal(t, service.RequestTypeStream, log.RequestType)
 	require.True(t, log.Stream)
 	require.False(t, log.OpenAIWSMode)
@@ -312,9 +320,9 @@ func TestPrepareUsageLogInsert_ClaudeRefusalKeepsStreamFlag(t *testing.T) {
 		prepared := prepareUsageLogInsert(log)
 
 		require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-		require.Equal(t, int16(service.RequestTypeClaudeRefusal), prepared.args[30], "request_type 入库值是 6")
-		require.Equal(t, stream, prepared.args[31], "拒答不覆盖真实 stream 字段")
-		require.Equal(t, false, prepared.args[32])
+		require.Equal(t, int16(service.RequestTypeClaudeRefusal), prepared.args[31], "request_type 入库值是 6")
+		require.Equal(t, stream, prepared.args[32], "拒答不覆盖真实 stream 字段")
+		require.Equal(t, false, prepared.args[33])
 		require.Equal(t, service.RequestTypeClaudeRefusal, log.RequestType)
 	}
 }
@@ -340,11 +348,11 @@ func TestPrepareUsageLogInsert_PersistsImageSizeMetadata(t *testing.T) {
 		CreatedAt:          time.Date(2025, 1, 6, 12, 0, 0, 0, time.UTC),
 	})
 
-	require.Equal(t, sql.NullString{String: imageSize, Valid: true}, prepared.args[38])
-	require.Equal(t, sql.NullString{String: inputSize, Valid: true}, prepared.args[39])
-	require.Equal(t, sql.NullString{String: outputSize, Valid: true}, prepared.args[40])
-	require.Equal(t, sql.NullString{String: source, Valid: true}, prepared.args[41])
-	breakdownJSON, ok := prepared.args[42].(string)
+	require.Equal(t, sql.NullString{String: imageSize, Valid: true}, prepared.args[39])
+	require.Equal(t, sql.NullString{String: inputSize, Valid: true}, prepared.args[40])
+	require.Equal(t, sql.NullString{String: outputSize, Valid: true}, prepared.args[41])
+	require.Equal(t, sql.NullString{String: source, Valid: true}, prepared.args[42])
+	breakdownJSON, ok := prepared.args[43].(string)
 	require.True(t, ok)
 	require.JSONEq(t, `{"1K":1,"4K":1}`, breakdownJSON)
 }
@@ -996,6 +1004,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullBool{},
 			sql.NullInt64{},
 			sql.NullInt64{},
+			sql.NullInt64{}, // team_id
 			0, 0, 0, 0, 0, 0,
 			0, 0.0, // image_output_tokens, image_output_cost
 			0, 0.0, // image_input_tokens, image_input_cost
@@ -1038,6 +1047,9 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},
 			false,             // native_compaction_v2
 			sql.NullFloat64{}, // service_tier_multiplier
+			sql.NullInt64{},   // subsite_id
+			sql.NullString{},  // subsite_funding_mode
+			0.0,               // subsite_bonus_deducted
 			now,
 		}})
 		require.NoError(t, err)
@@ -1074,6 +1086,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullBool{},    // upstream_model_mismatch
 			sql.NullInt64{},   // group_id
 			sql.NullInt64{},   // subscription_id
+			sql.NullInt64{},   // team_id
 			1,                 // input_tokens
 			2,                 // output_tokens
 			3,                 // cache_creation_tokens
@@ -1128,6 +1141,9 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // session_id
 			false,             // native_compaction_v2
 			sql.NullFloat64{}, // service_tier_multiplier
+			sql.NullInt64{},   // subsite_id
+			sql.NullString{},  // subsite_funding_mode
+			0.0,               // subsite_bonus_deducted
 			now,
 		}})
 		require.NoError(t, err)
@@ -1153,6 +1169,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullBool{},
 			sql.NullInt64{},
 			sql.NullInt64{},
+			sql.NullInt64{}, // team_id
 			1, 2, 3, 4, 5, 6,
 			0, 0.0, // image_output_tokens, image_output_cost
 			0, 0.0, // image_input_tokens, image_input_cost
@@ -1195,6 +1212,9 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // session_id
 			true,              // native_compaction_v2
 			sql.NullFloat64{}, // service_tier_multiplier
+			sql.NullInt64{},   // subsite_id
+			sql.NullString{},  // subsite_funding_mode
+			0.0,               // subsite_bonus_deducted
 			now,
 		}})
 		require.NoError(t, err)
@@ -1221,6 +1241,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullBool{},
 			sql.NullInt64{},
 			sql.NullInt64{},
+			sql.NullInt64{}, // team_id
 			1, 2, 3, 4, 5, 6,
 			0, 0.0, // image_output_tokens, image_output_cost
 			0, 0.0, // image_input_tokens, image_input_cost
@@ -1263,6 +1284,9 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // session_id
 			false,             // native_compaction_v2
 			sql.NullFloat64{}, // service_tier_multiplier
+			sql.NullInt64{},   // subsite_id
+			sql.NullString{},  // subsite_funding_mode
+			0.0,               // subsite_bonus_deducted
 			now,
 		}})
 		require.NoError(t, err)

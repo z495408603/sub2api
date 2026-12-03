@@ -247,6 +247,9 @@ func RegisterAdminRoutes(
 		// 分站管理（Super-Admin）
 		registerAdminSubsiteRoutes(admin, h)
 
+		// 团队管理（Super-Admin）
+		registerAdminTeamRoutes(admin, h)
+
 		// 链上直充（内置渠道：配置 / 地址 / 归集）
 		RegisterCryptoAdminRoutes(admin, h.Crypto)
 
@@ -502,6 +505,7 @@ func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth
 		groups.PUT("/:id", h.Admin.Group.Update)
 		groups.DELETE("/:id", h.Admin.Group.Delete)
 		groups.GET("/:id/stats", h.Admin.Group.GetStats)
+		groups.GET("/:id/load", h.Admin.Group.GetLoad)
 		groups.GET("/:id/rate-multipliers", h.Admin.Group.GetGroupRateMultipliers)
 		// 分组专属倍率 = 用户实付价格：批量改价/清空会直接改钱，要求 step-up 2FA。
 		// （分组默认倍率与各模态单价走 PUT /groups/:id，由 handler 按实际改动判定。）
@@ -860,6 +864,11 @@ func registerBackupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAut
 		// 与改配置同级：要求 step-up 2FA。
 		backup.POST("/s3-config/test", gin.HandlerFunc(stepUpAuth), h.Admin.Backup.TestS3Connection)
 
+		// GitHub Releases 私有仓库备份存储配置（GET 仅返脱敏元数据，PUT/测试探测要求 step-up 2FA）
+		backup.GET("/github-config", h.Admin.Backup.GetGitHubConfig)
+		backup.PUT("/github-config", gin.HandlerFunc(stepUpAuth), h.Admin.Backup.UpdateGitHubConfig)
+		backup.POST("/github-config/test", gin.HandlerFunc(stepUpAuth), h.Admin.Backup.TestGitHubConnection)
+
 		// 异步生图对象存储配置（与备份共用 S3 客户端，可直接复用备份凭证）
 		backup.GET("/image-storage", h.Admin.Backup.GetImageStorageConfig)
 		// 同 S3 配置：改写对象存储目标可将生成内容导向外部账号——要求 step-up 2FA
@@ -1093,9 +1102,17 @@ func registerAdminSubsiteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		subsites.POST("", h.Admin.Subsite.Create)
 		subsites.GET("/config", h.Admin.Subsite.GetConfig)
 		subsites.PUT("/config", h.Admin.Subsite.UpdateConfig)
+		subsites.GET("/applications", h.Admin.Subsite.ListApplications)
+		subsites.POST("/applications/:id/approve", h.Admin.Subsite.ApproveApplication)
+		subsites.POST("/applications/:id/reject", h.Admin.Subsite.RejectApplication)
+		subsites.POST("/applications/:id/close", h.Admin.Subsite.CloseApplication)
 		subsites.GET("/distributable-groups", h.Admin.Subsite.ListDistributableGroups)
 		subsites.PUT("/distributable-groups/batch", h.Admin.Subsite.BatchUpdateDistributableGroups)
 		subsites.PUT("/distributable-groups/:group_id", h.Admin.Subsite.UpdateDistributableGroup)
+		subsites.GET("/self-operated/groups", h.Admin.Subsite.ListSelfOperatedGroups)
+		subsites.PATCH("/self-operated/groups/:id/status", h.Admin.Subsite.UpdateSelfOperatedGroupStatus)
+		subsites.GET("/self-operated/accounts", h.Admin.Subsite.ListSelfOperatedAccounts)
+		subsites.PATCH("/self-operated/accounts/:id/status", h.Admin.Subsite.UpdateSelfOperatedAccountStatus)
 		subsites.GET("/ledger", h.Admin.Subsite.ListLedger)
 		subsites.GET("/audit-logs", h.Admin.Subsite.ListAuditLogs)
 		subsites.GET("/:id", h.Admin.Subsite.Get)
@@ -1107,7 +1124,33 @@ func registerAdminSubsiteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		subsites.POST("/:id/domains/:domain_id/activate", h.Admin.Subsite.ActivateDomain)
 		subsites.POST("/:id/domains/:domain_id/disable", h.Admin.Subsite.DisableDomain)
 		subsites.DELETE("/:id/domains/:domain_id", h.Admin.Subsite.DeleteDomain)
+		subsites.GET("/:id/security", h.Admin.Subsite.GetSecurity)
+		subsites.POST("/:id/security/reset", h.Admin.Subsite.ResetSecurity)
 	}
+}
+
+// registerAdminTeamRoutes mounts Super-Admin team oversight routes under /api/v1/admin/teams
+// and /api/v1/admin/users/:id/teams.
+// Read routes are secret_free; write/balance/dissolve routes are gated via mutating:teams (Step-Up 2FA).
+func registerAdminTeamRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	if h == nil || h.Admin == nil || h.Admin.Team == nil {
+		return
+	}
+	teams := admin.Group("/teams")
+	{
+		teams.GET("", h.Admin.Team.List)
+		teams.GET("/:id", h.Admin.Team.Get)
+		teams.PUT("/:id", h.Admin.Team.Update)
+		teams.POST("/:id/status", h.Admin.Team.SetStatus)
+		teams.POST("/:id/balance", h.Admin.Team.AdjustBalance)
+		teams.GET("/:id/members", h.Admin.Team.ListMembers)
+		teams.DELETE("/:id/members/:user_id", h.Admin.Team.RemoveMember)
+		teams.GET("/:id/usage", h.Admin.Team.ListUsage)
+		teams.GET("/:id/usage/summary", h.Admin.Team.GetUsageSummary)
+		teams.GET("/:id/ledger", h.Admin.Team.ListLedger)
+		teams.DELETE("/:id", h.Admin.Team.Dissolve)
+	}
+	admin.GET("/users/:id/teams", h.Admin.Team.ListUserTeams)
 }
 
 func registerChannelMonitorV2Routes(admin *gin.RouterGroup, h *handler.Handlers, settingService *service.SettingService) {

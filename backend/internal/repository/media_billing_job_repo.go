@@ -14,12 +14,16 @@ import (
 )
 
 const mediaBillingJobColumns = `
-	id, kind, user_id, api_key_id, account_id, group_id, subscription_id,
+	id, kind, user_id, api_key_id, account_id, group_id,
+	subsite_id, subsite_self_operated, subsite_funding_mode,
+	subscription_id,
 	upstream_task_id, status, reserved_amount, snapshot, intent,
 	created_at, updated_at, available_at, attempts`
 
 const leasedMediaBillingJobColumns = `
-	jobs.id, jobs.kind, jobs.user_id, jobs.api_key_id, jobs.account_id, jobs.group_id, jobs.subscription_id,
+	jobs.id, jobs.kind, jobs.user_id, jobs.api_key_id, jobs.account_id, jobs.group_id,
+	jobs.subsite_id, jobs.subsite_self_operated, jobs.subsite_funding_mode,
+	jobs.subscription_id,
 	jobs.upstream_task_id, jobs.status, jobs.reserved_amount, jobs.snapshot, jobs.intent,
 	jobs.created_at, jobs.updated_at, jobs.available_at, jobs.attempts`
 
@@ -33,10 +37,12 @@ type mediaBillingJobScanner interface {
 
 func scanMediaBillingJob(scanner mediaBillingJobScanner) (*service.MediaBillingJob, error) {
 	var (
-		job            service.MediaBillingJob
-		subscriptionID sql.NullInt64
-		snapshot       []byte
-		intentJSON     []byte
+		job                service.MediaBillingJob
+		subsiteID          sql.NullInt64
+		subsiteFundingMode sql.NullString
+		subscriptionID     sql.NullInt64
+		snapshot           []byte
+		intentJSON         []byte
 	)
 	if err := scanner.Scan(
 		&job.ID,
@@ -45,6 +51,9 @@ func scanMediaBillingJob(scanner mediaBillingJobScanner) (*service.MediaBillingJ
 		&job.APIKeyID,
 		&job.AccountID,
 		&job.GroupID,
+		&subsiteID,
+		&job.SubsiteSelfOperated,
+		&subsiteFundingMode,
 		&subscriptionID,
 		&job.UpstreamTaskID,
 		&job.Status,
@@ -57,6 +66,14 @@ func scanMediaBillingJob(scanner mediaBillingJobScanner) (*service.MediaBillingJ
 		&job.Attempts,
 	); err != nil {
 		return nil, err
+	}
+	if subsiteID.Valid {
+		v := subsiteID.Int64
+		job.SubsiteID = &v
+	}
+	if subsiteFundingMode.Valid {
+		v := subsiteFundingMode.String
+		job.SubsiteFundingMode = &v
 	}
 	if subscriptionID.Valid {
 		job.SubscriptionID = &subscriptionID.Int64
@@ -93,13 +110,29 @@ func (r *usageBillingRepository) CreateMediaBillingJob(ctx context.Context, inpu
 		}
 	}()
 
+	if teamID := resolveMediaBillingJobTeamID(job); teamID != nil && *teamID > 0 {
+		tid := *teamID
+		if _, lockErr := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1::bigint)`, teamBalanceWithdrawLockKey(tid)); lockErr != nil {
+			return nil, lockErr
+		}
+		exists, existsErr := teamExistsForBilling(ctx, tx, tid)
+		if existsErr != nil {
+			return nil, existsErr
+		}
+		if !exists {
+			return nil, service.ErrTeamNotFound
+		}
+	}
+
 	created, err := scanMediaBillingJob(tx.QueryRowContext(ctx, `
 		INSERT INTO media_billing_jobs (
-			id, kind, user_id, api_key_id, account_id, group_id, subscription_id,
+			id, kind, user_id, api_key_id, account_id, group_id,
+			subsite_id, subsite_self_operated, subsite_funding_mode,
+			subscription_id,
 			upstream_task_id, status, reserved_amount, snapshot, intent,
 			available_at, attempts
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 		ON CONFLICT (id) DO NOTHING
 		RETURNING `+mediaBillingJobColumns,
 		job.ID,
@@ -108,6 +141,9 @@ func (r *usageBillingRepository) CreateMediaBillingJob(ctx context.Context, inpu
 		job.APIKeyID,
 		job.AccountID,
 		job.GroupID,
+		job.SubsiteID,
+		job.SubsiteSelfOperated,
+		job.SubsiteFundingMode,
 		job.SubscriptionID,
 		job.UpstreamTaskID,
 		job.Status,
@@ -140,7 +176,7 @@ func (r *usageBillingRepository) CreateMediaBillingJob(ctx context.Context, inpu
 		}
 	}
 
-	if created.Kind == service.MediaBillingKindGrokVideo {
+	if created.Kind == service.MediaBillingKindGrokVideo && !isMediaBillingJobBonusOnly(created) {
 		if created.SubscriptionID != nil {
 			if err := r.reserveMediaBillingSubscription(ctx, tx, created); err != nil {
 				return nil, err
@@ -148,6 +184,7 @@ func (r *usageBillingRepository) CreateMediaBillingJob(ctx context.Context, inpu
 		} else if created.ReservedAmount > 0 {
 			_, reserveErr := reserveUsageBillingBatchImageBalance(ctx, tx, &service.BatchImageBalanceHoldCommand{
 				UserID:           created.UserID,
+				TeamID:           resolveMediaBillingJobTeamID(job, created),
 				APIKeyID:         created.APIKeyID,
 				BatchID:          created.ID,
 				HoldAmount:       created.ReservedAmount,
@@ -515,10 +552,12 @@ func (r *usageBillingRepository) ApplyMediaBillingJob(ctx context.Context, id st
 		return nil, err
 	}
 	result := &service.UsageBillingApplyResult{Applied: claimed}
+	bonusOnly := isMediaBillingJobBonusOnly(job)
 	if !claimed {
-		if job.Kind == service.MediaBillingKindGrokVideo && job.SubscriptionID == nil && job.ReservedAmount > 0 {
+		if !bonusOnly && job.Kind == service.MediaBillingKindGrokVideo && job.SubscriptionID == nil && job.ReservedAmount > 0 {
 			holdResult, captureErr := captureUsageBillingBatchImageBalance(ctx, tx, &service.BatchImageBalanceHoldCommand{
 				UserID:       job.UserID,
+				TeamID:       resolveMediaBillingJobTeamID(job),
 				APIKeyID:     job.APIKeyID,
 				BatchID:      job.ID,
 				HoldAmount:   job.ReservedAmount,
@@ -529,7 +568,7 @@ func (r *usageBillingRepository) ApplyMediaBillingJob(ctx context.Context, id st
 			}
 			result.NewBalance = holdResult.NewBalance
 		}
-		if job.Kind == service.MediaBillingKindImage && cmd.BalancePreauthorized {
+		if !bonusOnly && job.Kind == service.MediaBillingKindImage && cmd.BalancePreauthorized {
 			pending, pendingErr := r.isBalanceFinalizationPendingTx(ctx, tx, cmd.RequestID, cmd.APIKeyID)
 			if pendingErr != nil {
 				return nil, pendingErr
@@ -538,12 +577,25 @@ func (r *usageBillingRepository) ApplyMediaBillingJob(ctx context.Context, id st
 		}
 	} else {
 		effectsCommand := cmd
-		if job.Kind == service.MediaBillingKindGrokVideo && job.SubscriptionID == nil {
+		if !bonusOnly && !effectsCommand.BalancePreauthorized && effectsCommand.SubscriptionCost <= 0 &&
+			effectsCommand.BalanceCost > 0 && (effectsCommand.TeamID == nil || *effectsCommand.TeamID <= 0) {
+			if job.Intent.SubsiteSpreadEligible ||
+				(job.Intent.SubsiteSelfOperated && job.Intent.SubsiteFundingMode == service.SubsiteFundingModeBalanceOnly) ||
+				(job.SubsiteID != nil && *job.SubsiteID > 0) ||
+				(job.Intent.Usage.SubsiteID != nil && *job.Intent.Usage.SubsiteID > 0) {
+				effectsCommand.SyncBalanceForSubsiteSpread = true
+			}
+		}
+		if !bonusOnly && job.Kind == service.MediaBillingKindGrokVideo && job.SubscriptionID == nil {
 			holdResult, captureErr := r.captureMediaBillingVideoBalance(ctx, tx, job, cmd.BalanceCost)
 			if captureErr != nil {
 				return nil, captureErr
 			}
 			result.NewBalance = holdResult.NewBalance
+			if cmd.BalanceCost > 0 {
+				collected := service.QuantizeUsageBillingAmount(cmd.BalanceCost)
+				result.CollectedAmount = &collected
+			}
 			effectsCommand.BalanceCost = 0
 			effectsCommand.BalancePreauthorized = false
 		}
@@ -580,6 +632,7 @@ func (r *usageBillingRepository) captureMediaBillingVideoBalance(ctx context.Con
 		topUp := service.QuantizeUsageBillingAmount(actual - hold)
 		_, err := reserveUsageBillingBatchImageBalance(ctx, tx, &service.BatchImageBalanceHoldCommand{
 			UserID:     job.UserID,
+			TeamID:     resolveMediaBillingJobTeamID(job),
 			APIKeyID:   job.APIKeyID,
 			BatchID:    job.ID,
 			HoldAmount: topUp,
@@ -594,11 +647,42 @@ func (r *usageBillingRepository) captureMediaBillingVideoBalance(ctx context.Con
 	}
 	return captureUsageBillingBatchImageBalance(ctx, tx, &service.BatchImageBalanceHoldCommand{
 		UserID:       job.UserID,
+		TeamID:       resolveMediaBillingJobTeamID(job),
 		APIKeyID:     job.APIKeyID,
 		BatchID:      job.ID,
 		HoldAmount:   hold,
 		ActualAmount: actual,
 	})
+}
+
+func resolveMediaBillingJobTeamID(jobs ...*service.MediaBillingJob) *int64 {
+	for _, job := range jobs {
+		if job == nil {
+			continue
+		}
+		if job.TeamID != nil && *job.TeamID > 0 {
+			v := *job.TeamID
+			return &v
+		}
+		if job.Intent != nil && job.Intent.Command.TeamID != nil && *job.Intent.Command.TeamID > 0 {
+			v := *job.Intent.Command.TeamID
+			return &v
+		}
+		if len(job.Snapshot) > 0 {
+			var snap struct {
+				Unit struct {
+					Command struct {
+						TeamID *int64 `json:"team_id"`
+					} `json:"command"`
+				} `json:"unit"`
+			}
+			if json.Unmarshal(job.Snapshot, &snap) == nil && snap.Unit.Command.TeamID != nil && *snap.Unit.Command.TeamID > 0 {
+				v := *snap.Unit.Command.TeamID
+				return &v
+			}
+		}
+	}
+	return nil
 }
 
 func (r *usageBillingRepository) FailMediaBillingJob(ctx context.Context, id string) (_ *service.UsageBillingApplyResult, err error) {
@@ -630,9 +714,10 @@ func (r *usageBillingRepository) FailMediaBillingJob(ctx context.Context, id str
 		return nil, service.ErrUsageBillingRequestConflict
 	}
 	result := &service.UsageBillingApplyResult{Applied: true}
-	if job.SubscriptionID == nil && job.ReservedAmount > 0 {
+	if !isMediaBillingJobBonusOnly(job) && job.SubscriptionID == nil && job.ReservedAmount > 0 {
 		holdResult, captureErr := captureUsageBillingBatchImageBalance(ctx, tx, &service.BatchImageBalanceHoldCommand{
 			UserID:       job.UserID,
+			TeamID:       resolveMediaBillingJobTeamID(job),
 			APIKeyID:     job.APIKeyID,
 			BatchID:      job.ID,
 			HoldAmount:   job.ReservedAmount,
@@ -659,6 +744,11 @@ func (r *usageBillingRepository) FailMediaBillingJob(ctx context.Context, id str
 	}
 	tx = nil
 	return result, nil
+}
+
+func isMediaBillingJobBonusOnly(job *service.MediaBillingJob) bool {
+	return job != nil && job.SubsiteSelfOperated &&
+		job.SubsiteFundingMode != nil && *job.SubsiteFundingMode == service.SubsiteFundingModeBonusOnly
 }
 
 // ReconcileMediaBillingJob pauses unresolved video polling without moving any
@@ -761,7 +851,28 @@ func (r *usageBillingRepository) CompleteMediaBillingJob(ctx context.Context, id
 	return r.mediaBillingMissingOrConflict(ctx, id)
 }
 
+const (
+	mediaBillingAllDueStatusSQL      = `'creating', 'submitted', 'reconciliation', 'ready', 'billed'`
+	mediaBillingActiveDueStatusSQL   = `'submitted', 'ready', 'billed'`
+	mediaBillingRecoveryDueStatusSQL = `'creating', 'reconciliation'`
+)
+
 func (r *usageBillingRepository) ListMediaBillingJobs(ctx context.Context, limit int) ([]*service.MediaBillingJob, error) {
+	return r.listMediaBillingJobsByStatusSQL(ctx, limit, mediaBillingAllDueStatusSQL)
+}
+
+// ListActiveMediaBillingJobs leases hot-path jobs whose status predicate matches
+// the partial index media_billing_jobs_available_at_idx exactly.
+func (r *usageBillingRepository) ListActiveMediaBillingJobs(ctx context.Context, limit int) ([]*service.MediaBillingJob, error) {
+	return r.listMediaBillingJobsByStatusSQL(ctx, limit, mediaBillingActiveDueStatusSQL)
+}
+
+// ListRecoveryMediaBillingJobs leases infrequent crash/reconciliation recovery jobs.
+func (r *usageBillingRepository) ListRecoveryMediaBillingJobs(ctx context.Context, limit int) ([]*service.MediaBillingJob, error) {
+	return r.listMediaBillingJobsByStatusSQL(ctx, limit, mediaBillingRecoveryDueStatusSQL)
+}
+
+func (r *usageBillingRepository) listMediaBillingJobsByStatusSQL(ctx context.Context, limit int, statusSQL string) ([]*service.MediaBillingJob, error) {
 	if err := r.validateMediaBillingRepository(); err != nil {
 		return nil, err
 	}
@@ -775,7 +886,7 @@ func (r *usageBillingRepository) ListMediaBillingJobs(ctx context.Context, limit
 		WITH picked AS (
 			SELECT id
 			FROM media_billing_jobs
-			WHERE status IN ('creating', 'submitted', 'reconciliation', 'ready', 'billed')
+			WHERE status IN (`+statusSQL+`)
 				AND available_at <= NOW()
 			ORDER BY available_at, created_at
 			FOR UPDATE SKIP LOCKED

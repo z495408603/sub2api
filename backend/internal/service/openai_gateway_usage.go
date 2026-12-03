@@ -47,7 +47,8 @@ type OpenAIRecordUsageInput struct {
 	// TierPolicy is the group's service-tier billing policy captured while the
 	// request was in flight, from the same group object that decided any forced
 	// tier. nil falls back to the key's routed group.
-	TierPolicy *OpenAITierBillingPolicy
+	TierPolicy      *OpenAITierBillingPolicy
+	SubsiteSnapshot *SubsiteSelfOperatedSnapshot
 	ChannelUsageFields
 }
 
@@ -91,8 +92,8 @@ func (s *OpenAIGatewayService) RecordCyberPolicyUsageLog(ctx context.Context, in
 		Model:     in.Model,
 		Stream:    in.Stream,
 		Usage: OpenAIUsage{
-			InputTokens:  in.InputTokens,
-			OutputTokens: in.OutputTokens,
+			InputTokens:  clampNonNegativeInt(in.InputTokens),
+			OutputTokens: clampNonNegativeInt(in.OutputTokens),
 		},
 	}
 	if err := s.RecordUsage(ctx, &OpenAIRecordUsageInput{
@@ -128,6 +129,22 @@ func (s *OpenAIGatewayService) SetSubsiteService(subsiteService *SubsiteService)
 	}
 }
 
+// SetTeamUsageDailyRecorder attaches the optional TeamRepository/recorder for team_usage_daily rollups.
+func (s *OpenAIGatewayService) SetTeamUsageDailyRecorder(recorder TeamUsageDailyRecorder) {
+	if s != nil {
+		s.teamUsageRecorder = recorder
+	}
+}
+
+func (s *OpenAIGatewayService) openAIRateResolver() *userGroupRateResolver {
+	if s.userGroupRateResolver != nil {
+		return s.userGroupRateResolver
+	}
+	resolver := newUserGroupRateResolver(nil, nil, resolveUserGroupRateCacheTTL(s.cfg), nil, "service.openai_gateway")
+	resolver.SetSubsiteService(s.subsiteService)
+	return resolver
+}
+
 // ResolveUserGroupRateMultiplier resolves the same cached multiplier used by OpenAI usage billing.
 func (s *OpenAIGatewayService) ResolveUserGroupRateMultiplier(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) float64 {
 	rate, _ := s.resolveUserGroupRateWithSubsite(ctx, nil, nil, userID, groupID, groupDefaultMultiplier)
@@ -138,12 +155,19 @@ func (s *OpenAIGatewayService) resolveUserGroupRateWithSubsite(ctx context.Conte
 	if s == nil {
 		return groupDefaultMultiplier, SubsiteRateResolution{EffectiveRate: groupDefaultMultiplier, FloorRate: groupDefaultMultiplier}
 	}
-	resolver := s.userGroupRateResolver
-	if resolver == nil {
-		resolver = newUserGroupRateResolver(nil, nil, resolveUserGroupRateCacheTTL(s.cfg), nil, "service.openai_gateway")
-		resolver.SetSubsiteService(s.subsiteService)
+	return s.openAIRateResolver().ResolveWithSubsiteMeta(ctx, user, group, userID, groupID, groupDefaultMultiplier)
+}
+
+func (s *OpenAIGatewayService) resolveAPIKeyRateWithSubsite(ctx context.Context, apiKey *APIKey, user *User, group *Group, userID, groupID int64, groupDefaultMultiplier float64) (float64, SubsiteRateResolution) {
+	if s == nil {
+		return groupDefaultMultiplier, SubsiteRateResolution{EffectiveRate: groupDefaultMultiplier, FloorRate: groupDefaultMultiplier}
 	}
-	return resolver.ResolveWithSubsiteMeta(ctx, user, group, userID, groupID, groupDefaultMultiplier)
+	return s.openAIRateResolver().ResolveForAPIKeyWithSubsiteMeta(ctx, apiKey, user, group, userID, groupID, groupDefaultMultiplier)
+}
+
+func (s *OpenAIGatewayService) resolveAPIKeyRateMultiplier(ctx context.Context, apiKey *APIKey, groupID int64, groupDefaultMultiplier float64) float64 {
+	rate, _ := s.resolveAPIKeyRateWithSubsite(ctx, apiKey, nil, apiKeyGroupFromKey(apiKey), balancePreauthorizationAPIKeyUserID(apiKey), groupID, groupDefaultMultiplier)
+	return rate
 }
 
 // resolveUserGroupRateMultiplierSnapshotOnly reads only a warm local override
@@ -154,12 +178,14 @@ func (s *OpenAIGatewayService) resolveUserGroupRateMultiplierSnapshotOnly(userID
 	if s == nil {
 		return groupDefaultMultiplier
 	}
-	resolver := s.userGroupRateResolver
-	if resolver == nil {
-		resolver = newUserGroupRateResolver(nil, nil, resolveUserGroupRateCacheTTL(s.cfg), nil, "service.openai_gateway")
-		resolver.SetSubsiteService(s.subsiteService)
+	return s.openAIRateResolver().ResolveSnapshotOnly(userID, groupID, groupDefaultMultiplier)
+}
+
+func (s *OpenAIGatewayService) resolveAPIKeyRateMultiplierSnapshotOnly(apiKey *APIKey, userID, groupID int64, groupDefaultMultiplier float64) float64 {
+	if s == nil {
+		return groupDefaultMultiplier
 	}
-	return resolver.ResolveSnapshotOnly(userID, groupID, groupDefaultMultiplier)
+	return s.openAIRateResolver().ResolveForAPIKeySnapshotOnly(apiKey, userID, groupID, groupDefaultMultiplier)
 }
 
 // openAIUsagePricingAt 返回本次用量记录使用的定价时刻：优先请求级 PricingAt
@@ -169,6 +195,23 @@ func openAIUsagePricingAt(input *OpenAIRecordUsageInput) time.Time {
 		return input.PricingAt
 	}
 	return timezone.Now()
+}
+
+func clampNonNegativeOpenAIUsage(u *OpenAIUsage) {
+	if u == nil {
+		return
+	}
+	u.InputTokens = clampNonNegativeInt(u.InputTokens)
+	u.ImageInputTokens = clampNonNegativeInt(u.ImageInputTokens)
+	u.ImageCacheReadTokens = clampNonNegativeInt(u.ImageCacheReadTokens)
+	u.OutputTokens = clampNonNegativeInt(u.OutputTokens)
+	u.CacheCreationInputTokens = clampNonNegativeInt(u.CacheCreationInputTokens)
+	u.CacheCreation5mTokens = clampNonNegativeInt(u.CacheCreation5mTokens)
+	u.CacheCreation1hTokens = clampNonNegativeInt(u.CacheCreation1hTokens)
+	u.CacheCreation30mInputTokens = clampNonNegativeInt(u.CacheCreation30mInputTokens)
+	u.CacheCreation12hInputTokens = clampNonNegativeInt(u.CacheCreation12hInputTokens)
+	u.CacheReadInputTokens = clampNonNegativeInt(u.CacheReadInputTokens)
+	u.ImageOutputTokens = clampNonNegativeInt(u.ImageOutputTokens)
 }
 
 // openAITierPolicyForUsage picks the policy that bills this request: the one
@@ -208,6 +251,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if err != nil {
 		return err
 	}
+	clampNonNegativeOpenAIUsage(&result.Usage)
 	if !isGrokVideoUsageResult(result, nil) {
 		ApplyOpenAIImageBillingResolution(result)
 	}
@@ -265,7 +309,14 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 	var subsiteRes SubsiteRateResolution
 	if apiKey.GroupID != nil && apiKey.Group != nil {
-		multiplier, subsiteRes = s.resolveUserGroupRateWithSubsite(ctx, user, apiKey.Group, user.ID, *apiKey.GroupID, apiKey.Group.RateMultiplier)
+		multiplier, subsiteRes = s.resolveAPIKeyRateWithSubsite(ctx, apiKey, user, apiKey.Group, user.ID, *apiKey.GroupID, apiKey.Group.RateMultiplier)
+	}
+	subsiteSnap := input.SubsiteSnapshot
+	if subsiteSnap == nil || !subsiteSnap.IsSelfOperated {
+		subsiteSnap = SubsiteSelfOperatedSnapshotForBilling(ctx, apiKey, nil)
+	}
+	if subsiteSnap != nil && subsiteSnap.IsSelfOperated && subsiteSnap.EffectiveRate != nil {
+		multiplier = *subsiteSnap.EffectiveRate
 	}
 	// token 倍率叠加高峰因子（token 计费含图片 token，图片按次倍率不受影响）。
 	// 高峰因子按请求级 PricingAt 现算（与利润门 D 同源同刻，跨峰谷请求不中途
@@ -315,16 +366,15 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if claudeGroup != nil {
 		model := firstUsageBillingModel(billingModels)
 		billingCtx = withClaudeFallbackPricingGroup(ctx, claudeGroup, model, true)
-		// 单价已经换成 Claude 真价：倍率也必须按承载 Claude 的 Anthropic 分组
-		// 解析，否则真价 × 供应商折扣率仍会低计。
-		if rebased := s.adjustClaudeFallbackMultiplier(ctx, user.ID, apiKey, claudeGroup, baseMultiplier); rebased != baseMultiplier {
-			billingMultiplier, imageMultiplier = computePeakAwareMultipliers(apiKey, rebased, pricingAt)
-			billingBaseMultiplier = rebased
-			toolMultiplier = resolveToolRateMultiplier(apiKey, rebased)
-			if claudeGroup.ID > 0 {
-				_, subsiteRes = s.resolveUserGroupRateWithSubsite(ctx, user, claudeGroup, user.ID, claudeGroup.ID, claudeGroup.RateMultiplier)
-			} else {
-				subsiteRes = SubsiteRateResolution{Applied: true, EffectiveRate: rebased, FloorRate: rebased, EligibleForSpread: false}
+		// 单价已经换成 Claude 真价：倍率与分站差价元数据也必须成对按承载 Claude 的
+		// Anthropic 分组解析，否则真价 × 供应商折扣率仍会低计或错算分站差价。
+		rebased, rebasedSubsite, replaced := s.adjustClaudeFallbackMultiplierWithSubsite(ctx, user, apiKey, claudeGroup, baseMultiplier, subsiteRes)
+		if replaced {
+			subsiteRes = rebasedSubsite
+			if rebased != baseMultiplier {
+				billingMultiplier, imageMultiplier = computePeakAwareMultipliers(apiKey, rebased, pricingAt)
+				billingBaseMultiplier = rebased
+				toolMultiplier = resolveToolRateMultiplier(apiKey, rebased)
 			}
 		}
 	}
@@ -390,11 +440,14 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			}
 		}
 	}
-	// A provider can return deterministic request validation/context errors as
-	// response.failed over an HTTP-200 stream while also reporting input usage.
-	// Keep that usage visible for diagnostics, but never deduct the user's
-	// balance for work the provider rejected before generation started.
-	if result.NonBillableUpstreamError {
+	// A provider can return explicit upstream errors (e.g. response.failed or
+	// deterministic request validation/context errors) over an HTTP-200 stream
+	// after reporting intermediate input usage. Settle billing/preauthorization
+	// at zero, log the observed tokens for diagnostics, and skip persisting a
+	// normal usage_logs / rollup entry so failed requests do not pollute usage
+	// tables or mimic zero-cost billing leaks (issue #802).
+	nonBillableUpstreamError := result.NonBillableUpstreamError && result.ForcedBillingCost <= 0
+	if nonBillableUpstreamError {
 		billingMode := string(BillingModeToken)
 		if cost != nil && strings.TrimSpace(cost.BillingMode) != "" {
 			billingMode = cost.BillingMode
@@ -403,7 +456,15 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		logger.L().With(
 			zap.String("component", "service.openai_gateway"),
 			zap.Int64("account_id", account.ID),
+			zap.Int64("user_id", user.ID),
+			zap.Int64("api_key_id", apiKey.ID),
 			zap.String("request_id", result.RequestID),
+			zap.String("model", result.Model),
+			zap.Int("input_tokens", actualInputTokens),
+			zap.Int("output_tokens", result.Usage.OutputTokens),
+			zap.Int("cache_read_tokens", result.Usage.CacheReadInputTokens),
+			zap.Int("cache_creation_tokens", result.Usage.CacheCreationInputTokens),
+			zap.Bool("usage_log_skipped", true),
 		).Info("openai_usage.non_billable_upstream_request_error")
 	}
 	// Forced billing (e.g. Grok safety refusals) replaces the computed usage
@@ -424,7 +485,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// ActualCost is evaluated again at the Standard tier with the same channel,
 	// peak and long-context policy, then scaled by the tier multiplier.
 	var serviceTierMultiplier *float64
-	if !result.NonBillableUpstreamError && result.ForcedBillingCost <= 0 && cost != nil &&
+	if !nonBillableUpstreamError && result.ForcedBillingCost <= 0 && cost != nil &&
 		(cost.BillingMode == "" || cost.BillingMode == string(BillingModeToken)) {
 		if tier := openAIPremiumTier(serviceTier); tier != "" {
 			override, hasOverride := openAITierPolicyForUsage(input, apiKey).multiplierFor(billingAccount, tier)
@@ -443,6 +504,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// Determine billing type
 	isSubscriptionBilling := subscription != nil && apiKey.Group != nil &&
 		apiKey.Group.IsSubscriptionType() && !result.ForceBalanceBilling
+	if IsSelfOperatedBonusOnly(subsiteSnap) {
+		isSubscriptionBilling = false
+	}
 	billingType := BillingTypeBalance
 	if isSubscriptionBilling {
 		billingType = BillingTypeSubscription
@@ -498,6 +562,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 
 	usageLog := &UsageLog{
 		UserID:                   user.ID,
+		TeamID:                   cloneInt64Pointer(apiKey.TeamID),
 		APIKeyID:                 apiKey.ID,
 		AccountID:                account.ID,
 		RequestID:                requestID,
@@ -550,6 +615,17 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		usageLog.TotalCost = cost.TotalCost
 		usageLog.ActualCost = canonicalUsageActualCost(cost)
 		usageLog.LongContextBillingApplied = cost.LongContextBillingApplied
+	}
+	if subsiteSnap != nil && subsiteSnap.IsSelfOperated {
+		sid := subsiteSnap.SubsiteID
+		mode := subsiteSnap.FundingMode
+		usageLog.SubsiteID = &sid
+		usageLog.SubsiteFundingMode = &mode
+		if IsSelfOperatedBonusOnly(subsiteSnap) {
+			usageLog.SubsiteBonusDeducted = usageLog.ActualCost
+		} else {
+			usageLog.SubsiteBonusDeducted = 0
+		}
 	}
 	isDeepSeekToolOnlyCharge := result.FixedToolBilling && (result.WebSearchCalls > 0 ||
 		result.AudioUsage != nil ||
@@ -622,7 +698,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）
-	if apiKey.GroupID != nil {
+	if apiKey.GroupID != nil && !nonBillableUpstreamError {
 		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
 			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
 			tokens, cost.TotalCost, pricingAt,
@@ -633,24 +709,31 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	subsiteEff := subsiteRes.EffectiveRate
 	subsiteFloor := subsiteRes.FloorRate
 	subsiteEligible := subsiteRes.EligibleForSpread
-	if apiKey.Group != nil {
+	if result.ForcedBillingCost > 0 {
+		subsiteEligible = false
+	} else if apiKey.Group != nil {
 		if isDeepSeekToolOnlyCharge && apiKey.Group.ToolRateIndependent {
 			subsiteEligible = false
-		} else if isVideoUsage && (cost == nil || cost.BillingMode != string(BillingModeToken)) && apiKey.Group.VideoRateIndependent {
+		} else if (isVideoUsage || (result.MiniMaxH3BaseCost != nil && result.VideoCount > 0)) && (cost == nil || cost.BillingMode != string(BillingModeToken)) && apiKey.Group.VideoRateIndependent {
 			subsiteEligible = false
 		} else if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) && apiKey.Group.ImageRateIndependent {
 			subsiteEligible = false
-		} else if (result.WebSearchCalls > 0 || result.OCRPages > 0) && apiKey.Group.ToolRateIndependent {
+		} else if (result.WebSearchCalls > 0 || result.OCRPages > 0 || result.SearchCount > 0 || result.FetchCount > 0) && apiKey.Group.ToolRateIndependent {
+			subsiteEligible = false
+		} else if result.AudioUsage != nil && result.FixedToolBilling && isDeepSeekSpeechLabel(result.Model) && apiKey.Group.ToolRateIndependent {
 			subsiteEligible = false
 		}
 	}
 
-	if capturePreparedMediaUsage(ctx, usageLog, input, cost, accountRateMultiplier, isSubscriptionBilling, subsiteFrozen, subsiteEff, subsiteFloor, subsiteEligible) {
+	if capturePreparedMediaUsage(ctx, usageLog, input, cost, accountRateMultiplier, isSubscriptionBilling, subsiteFrozen, subsiteEff, subsiteFloor, subsiteEligible, subsiteSnap) {
 		return nil
 	}
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
 		observeSmallUsage(ctx, usageLog, account, errSmallSimpleMode, false)
-		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+		if !nonBillableUpstreamError {
+			writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+			recordTeamUsageDailyBestEffort(ctx, s.teamUsageRecorder, usageLog)
+		}
 		logger.LegacyPrintf("service.openai_gateway", "[SIMPLE MODE] Usage recorded (not billed): user=%d, tokens=%d", usageLog.UserID, usageLog.TotalTokens())
 		s.deferredService.ScheduleLastUsedUpdate(account.ID)
 		return nil
@@ -665,32 +748,38 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 
 	billingErr := func() error {
 		_, err := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
-			Cost:                  cost,
-			User:                  user,
-			APIKey:                apiKey,
-			Account:               account,
-			Subscription:          subscription,
-			RequestPayloadHash:    resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
-			IsSubscriptionBill:    isSubscriptionBilling,
-			AccountRateMultiplier: accountRateMultiplier,
-			APIKeyService:         input.APIKeyService,
-			Platform:              quotaPlatform,
-			SubsiteHasFrozenRates: subsiteFrozen,
-			SubsiteEffectiveRate:  subsiteEff,
-			SubsiteFloorRate:      subsiteFloor,
-			SubsiteSpreadEligible: subsiteEligible,
+			Cost:                     cost,
+			User:                     user,
+			APIKey:                   apiKey,
+			Account:                  account,
+			Subscription:             subscription,
+			RequestPayloadHash:       resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
+			IsSubscriptionBill:       isSubscriptionBilling,
+			NonBillableUpstreamError: nonBillableUpstreamError,
+			AccountRateMultiplier:    accountRateMultiplier,
+			APIKeyService:            input.APIKeyService,
+			Platform:                 quotaPlatform,
+			SubsiteHasFrozenRates:    subsiteFrozen,
+			SubsiteEffectiveRate:     subsiteEff,
+			SubsiteFloorRate:         subsiteFloor,
+			SubsiteSpreadEligible:    subsiteEligible,
+			SubsiteSnapshot:          subsiteSnap,
 		}, s.billingDeps(), s.usageBillingRepo)
 		return err
 	}()
 
 	if billingErr != nil {
-		// Preserve actual cost as the reconciliation source when durable billing
-		// is temporarily unavailable. Zeroing it would silently turn a retryable
-		// accounting failure into an apparently free request.
-		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+		if !nonBillableUpstreamError {
+			// Preserve actual cost as the reconciliation source when durable billing
+			// is temporarily unavailable. Zeroing it would silently turn a retryable
+			// accounting failure into an apparently free request.
+			writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+		}
 		return billingErr
 	}
-	writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+	if !nonBillableUpstreamError {
+		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+	}
 
 	return nil
 }
@@ -1187,7 +1276,7 @@ func groupMediaPricingLooksIncomplete(group *Group) bool {
 	if len(group.ModelPricing) > 0 || group.LongContextPricingEnabled {
 		return false
 	}
-	if group.OCRPricePer1kPages != nil || group.SearchPricePer1k != nil || group.FetchPricePer1k != nil ||
+	if group.OCRPricePer1kPages != nil || group.GrokModerationRefusalPrice != nil || group.SearchPricePer1k != nil || group.FetchPricePer1k != nil ||
 		group.AudioRealtimePricePerMin != nil ||
 		group.AudioTTSPricePerMillionChars != nil ||
 		group.AudioSTTPricePerHour != nil ||

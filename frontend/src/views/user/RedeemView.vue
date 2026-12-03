@@ -7,11 +7,20 @@
       <KeyRotationGateNotice v-if="keyRotationRequired" :status="keyRotationStatus" />
       <KeyRotationRiskAckBanner v-else-if="riskAckActive" :status="keyRotationStatus" />
       <TwoFactorSuggestionBanner storage-key="redeem" />
-      <div class="grid grid-cols-1 divide-y divide-default overflow-hidden rounded-lg bg-default shadow-xs ring ring-default sm:grid-cols-[1.4fr_1fr] sm:divide-x sm:divide-y-0 dark:shadow-none">
+      <div
+        class="grid grid-cols-1 divide-y divide-default overflow-hidden rounded-lg bg-default shadow-xs ring ring-default sm:divide-x sm:divide-y-0 dark:shadow-none"
+        :class="showSubsiteBonusCard ? 'sm:grid-cols-3' : 'sm:grid-cols-[1.4fr_1fr]'"
+      >
         <div class="px-5 py-4 sm:px-6">
           <p class="text-sm text-muted">{{ t('redeem.currentBalance') }}</p>
           <p class="mt-1 text-2xl font-semibold tabular-nums text-highlighted">
             ${{ user?.balance?.toFixed(2) || '0.00' }}
+          </p>
+        </div>
+        <div v-if="showSubsiteBonusCard" class="px-5 py-4 sm:px-6" data-testid="redeem-subsite-bonus-balance">
+          <p class="text-sm text-muted">{{ t('redeem.subsiteBonusBalance') }}</p>
+          <p class="mt-1 text-2xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+            ${{ Number(user?.subsite_bonus_balance || 0).toFixed(2) }}
           </p>
         </div>
         <div class="px-5 py-4 sm:px-6">
@@ -20,6 +29,27 @@
             {{ user?.concurrency || 0 }} <span class="text-xs font-normal text-muted">{{ t('redeem.requests') }}</span>
           </p>
         </div>
+      </div>
+      <UAlert
+        v-if="showSubsiteBonusCard"
+        color="info"
+        variant="subtle"
+        icon="i-lucide-gift"
+        :description="t('redeem.subsiteBonusIsolationBanner')"
+        data-testid="redeem-subsite-bonus-banner"
+      />
+      <div
+        v-if="showTeamBillingNote"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-default bg-elevated/40 px-3.5 py-2 text-xs text-muted"
+        data-test="redeem-team-billing-hint"
+      >
+        <span class="inline-flex items-center gap-2">
+          <UIcon name="i-lucide-users-round" class="size-4 shrink-0 text-primary" aria-hidden="true" />
+          {{ t('teams.adapters.fundTeamHint') }}
+        </span>
+        <UButton :to="teamBillingTarget" size="xs" color="primary" variant="link" trailing-icon="i-lucide-arrow-right">
+          {{ t('teams.adapters.goToTeamBilling') }}
+        </UButton>
       </div>
 
       <!-- 负余额不是系统乱扣：临时入账被链上回滚 + 已消费才会为负，必须说清楚。
@@ -98,6 +128,7 @@
               </UBadge>
             </li>
             <li>{{ t('redeem.codeRule4') }}</li>
+            <li v-if="showSubsiteBonusCard">{{ t('redeem.codeRuleSubsiteBonus') }}</li>
           </ul>
         </template>
       </UAlert>
@@ -302,6 +333,17 @@
                   {{ t(redeemSubscriptionDays < 0 ? 'redeem.subscriptionDaysReduced' : 'redeem.subscriptionDays', { days: Math.abs(redeemSubscriptionDays) }) }}
                 </p>
               </div>
+              <div v-else-if="redeemResult.type === 'subsite_bonus'" class="space-y-2">
+                <p class="font-semibold tabular-nums">
+                  {{ t('redeem.subsiteBonusAdded') }}:
+                  {{ formatSignedCurrency(redeemResult.value) }}
+                </p>
+                <p v-if="redeemSubsiteBonusAfter !== null" class="text-sm">
+                  {{ t('redeem.newSubsiteBonusBalance') }}:
+                  <span class="font-semibold tabular-nums">${{ redeemSubsiteBonusAfter.toFixed(2) }}</span>
+                </p>
+                <p class="text-xs text-muted">{{ t('redeem.subsiteBonusIsolationBanner') }}</p>
+              </div>
               <p v-else class="font-medium">{{ t('redeem.resultRecorded') }}</p>
             </template>
           </UAlert>
@@ -319,9 +361,11 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { getActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
 import { useSubscriptionStore } from '@/stores/subscriptions'
+import { useTeamsStore } from '@/stores/teams'
 import { redeemAPI, authAPI, type RedeemHistoryItem } from '@/api'
 import type { RedeemCode } from '@/types'
 import AppLayout from '@/components/layout/AppLayout.vue'
@@ -334,17 +378,38 @@ import { isKeyRotationRequiredError } from '@/api/keyRotationGate'
 import { useKeyRotationGate } from '@/composables/useKeyRotationGate'
 import TwoFactorSuggestionBanner from '@/components/user/TwoFactorSuggestionBanner.vue'
 import { formatDateTime } from '@/utils/format'
+import { extractApiErrorCode, localizeStepUpErrorCode } from '@/utils/apiError'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const authStore = useAuthStore()
 const appStore = useAppStore()
 const subscriptionStore = useSubscriptionStore()
+const teamsStore = getActivePinia() ? useTeamsStore() : null
+const teamsEnabled = computed(() => appStore.cachedPublicSettings?.teams_enabled !== false)
+const isBillingEligibleTeam = (team: { my_role?: string } | null | undefined): boolean =>
+  team?.my_role === 'owner' || team?.my_role === 'admin'
+const billingEligibleTeam = computed(() => {
+  const active = teamsStore?.activeTeam
+  if (isBillingEligibleTeam(active)) return active!
+  return teamsStore?.myTeams.find((team) => isBillingEligibleTeam(team)) ?? null
+})
+const showTeamBillingNote = computed(() => teamsEnabled.value && billingEligibleTeam.value !== null)
+const teamBillingTarget = computed(() =>
+  billingEligibleTeam.value ? `/teams/${billingEligibleTeam.value.id}?tab=billing` : '/teams'
+)
 const { required: keyRotationRequired, status: keyRotationStatus } = useKeyRotationGate()
 const riskAckActive = computed(
   () => !keyRotationRequired.value && Boolean(keyRotationStatus.value?.risk_ack_expires_at)
 )
 
 const user = computed(() => authStore.user)
+const hasSubsiteBonusHistory = computed(() => history.value.some((item) => item.type === 'subsite_bonus'))
+const showSubsiteBonusCard = computed(
+  () =>
+    (user.value?.subsite_bonus_balance ?? 0) > 0 ||
+    (redeemSubsiteBonusAfter.value ?? 0) > 0 ||
+    hasSubsiteBonusHistory.value
+)
 // 允许余额为负（临时入账被回滚后用户已消费的部分）；这里只负责解释，不改口径。
 const isNegativeBalance = computed(() => (user.value?.balance ?? 0) < 0)
 
@@ -354,6 +419,7 @@ const redeemResult = ref<RedeemCode | null>(null)
 const showRedeemResult = ref(false)
 const redeemBalanceAfter = ref<number | null>(null)
 const redeemConcurrencyAfter = ref<number | null>(null)
+const redeemSubsiteBonusAfter = ref<number | null>(null)
 const errorMessage = ref('')
 const redeemConcurrencyChange = computed(() => Math.trunc(redeemResult.value?.value ?? 0))
 // The service applies 30 days when an older/legacy subscription code carries zero days.
@@ -380,7 +446,7 @@ const contactInfo = ref('')
 // Helper functions for history display
 const isBalanceType = (type: string) => {
   // crypto_revoke 是链上充值回滚时补写的负向余额流水，展示口径与余额一致。
-  return type === 'balance' || type === 'admin_balance' || type === 'payment_balance' || type === 'affiliate_balance' || type === 'crypto_revoke'
+  return type === 'balance' || type === 'admin_balance' || type === 'payment_balance' || type === 'affiliate_balance' || type === 'crypto_revoke' || type === 'subsite_bonus'
 }
 
 const isSubscriptionType = (type: string) => {
@@ -396,6 +462,8 @@ const isRevokeType = (type: string) => type === 'crypto_revoke'
 const getHistoryItemTitle = (item: RedeemHistoryItem) => {
   if (item.type === 'balance') {
     return t('redeem.balanceAddedRedeem')
+  } else if (item.type === 'subsite_bonus') {
+    return t('redeem.subsiteBonusAdded')
   } else if (item.type === 'payment_balance') {
     return t('redeem.balanceAddedCrypto')
   } else if (item.type === 'affiliate_balance') {
@@ -438,9 +506,12 @@ const formatSignedNumber = (value: number) => `${value >= 0 ? '+' : ''}${value}`
 // cached user would double count if an automatic profile refresh already saw it.
 const refreshAccountAfterRedeem = async (type: RedeemCode['type']) => {
   try {
-    const refreshed = await authStore.refreshUser({ force: true })
+    const refreshed = await authStore.refreshUser({ force: true, bypassInflight: true })
     if (type === 'balance' && Number.isFinite(refreshed.balance)) redeemBalanceAfter.value = refreshed.balance
     if (type === 'concurrency' && Number.isFinite(refreshed.concurrency)) redeemConcurrencyAfter.value = refreshed.concurrency
+    if (type === 'subsite_bonus' && Number.isFinite(refreshed.subsite_bonus_balance)) {
+      redeemSubsiteBonusAfter.value = Number(refreshed.subsite_bonus_balance)
+    }
   } catch (error) {
     console.error('Failed to refresh user after redeem:', error)
     appStore.showWarning(t('redeem.userRefreshFailed'))
@@ -486,6 +557,7 @@ const handleRedeem = async () => {
   showRedeemResult.value = false
   redeemBalanceAfter.value = null
   redeemConcurrencyAfter.value = null
+  redeemSubsiteBonusAfter.value = null
 
   let result: RedeemCode
 
@@ -496,20 +568,46 @@ const handleRedeem = async () => {
     // 403 KEY_ROTATION_REQUIRED：页面已展示整改卡片（由全局事件驱动），
     // 不再弹“兑换失败”，否则会把安全要求说成业务错误。
     if (isKeyRotationRequiredError(error)) return
-    errorMessage.value = error.response?.data?.detail || t('redeem.failedToRedeem')
-    appStore.showError(t('redeem.redeemFailed'))
+    const errorCode = extractApiErrorCode(error)
+    const stepUpMsg = localizeStepUpErrorCode(errorCode)
+    const codeKey = errorCode ? `redeem.errors.${errorCode}` : ''
+    let localizedCodeMessage = stepUpMsg || ''
+    if (!localizedCodeMessage && errorCode) {
+      if (te?.(codeKey) || errorCode === 'REDEEM_CODE_SUBSITE_MISMATCH') {
+        localizedCodeMessage = t(codeKey)
+      } else {
+        const candidate = t(codeKey)
+        if (candidate !== codeKey) localizedCodeMessage = candidate
+      }
+    }
+    errorMessage.value =
+      localizedCodeMessage ||
+      error?.response?.data?.detail ||
+      error?.detail ||
+      t('redeem.failedToRedeem')
+    appStore.showError(localizedCodeMessage || t('redeem.redeemFailed'))
     return
   }
 
-  // The code is consumed now: show the server-confirmed result immediately. Follow-up reads
-  // update only the relevant stores and history; their failures must never turn success into error.
+  // The code is consumed now: show the server-confirmed result immediately. Use
+  // authoritative post-redeem totals from POST /redeem when present so the modal
+  // never shows a stale cached balance while /auth/me?fresh=1 reconciles store state.
   redeemResult.value = result
+  if (result.type === 'balance' && typeof result.new_balance === 'number' && Number.isFinite(result.new_balance)) {
+    redeemBalanceAfter.value = result.new_balance
+  }
+  if (result.type === 'concurrency' && typeof result.new_concurrency === 'number' && Number.isFinite(result.new_concurrency)) {
+    redeemConcurrencyAfter.value = result.new_concurrency
+  }
+  if (result.type === 'subsite_bonus' && typeof result.new_subsite_bonus_balance === 'number' && Number.isFinite(result.new_subsite_bonus_balance)) {
+    redeemSubsiteBonusAfter.value = result.new_subsite_bonus_balance
+  }
   redeemCode.value = ''
   showRedeemResult.value = true
   appStore.showSuccess(t('redeem.codeRedeemSuccess'))
 
   try {
-    const refreshAccount = result.type === 'balance' || result.type === 'concurrency'
+    const refreshAccount = result.type === 'balance' || result.type === 'concurrency' || result.type === 'subsite_bonus'
       ? refreshAccountAfterRedeem(result.type)
       : Promise.resolve()
     const refreshSubscription = result.type === 'subscription'
@@ -528,6 +626,9 @@ const handleRedeem = async () => {
 
 onMounted(async () => {
   fetchHistory()
+  if (teamsEnabled.value && teamsStore) {
+    void teamsStore.fetchMyTeams().catch(() => {})
+  }
   try {
     const settings = await authAPI.getPublicSettings()
     contactInfo.value = settings.contact_info || ''

@@ -102,6 +102,7 @@ type BatchImageJob struct {
 	ID                int64
 	BatchID           string
 	UserID            int64
+	TeamID            *int64
 	APIKeyID          *int64
 	AccountID         *int64
 	Provider          string
@@ -132,6 +133,11 @@ type BatchImageJob struct {
 	HoldUnitPrice           float64
 	SubsiteFloorRate        *float64
 	SubsiteSpreadEligible   *bool
+	GroupID                 *int64
+	SubsiteID               *int64
+	SubsiteSelfOperated     bool
+	SubsiteFundingMode      *string
+	SubsiteEffectiveRate    *float64
 	PricingSnapshotVersion  int
 	Currency                string
 	HoldID                  *string
@@ -164,6 +170,7 @@ type BatchImageJob struct {
 type CreateBatchImageJobParams struct {
 	BatchID           string
 	UserID            int64
+	TeamID            *int64
 	APIKeyID          *int64
 	AccountID         *int64
 	Provider          string
@@ -194,6 +201,11 @@ type CreateBatchImageJobParams struct {
 	HoldUnitPrice           float64
 	SubsiteFloorRate        *float64
 	SubsiteSpreadEligible   *bool
+	GroupID                 *int64
+	SubsiteID               *int64
+	SubsiteSelfOperated     bool
+	SubsiteFundingMode      *string
+	SubsiteEffectiveRate    *float64
 	PricingSnapshotVersion  int
 	Currency                string
 	HoldID                  *string

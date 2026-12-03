@@ -690,18 +690,33 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 			payload = c.restoreToolNames(payload)
 		}
 		eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
-		if eventType == "error" || eventType == "response.failed" {
+		if eventType == "error" || eventType == "response.failed" || openAIWSMessageIsFailedTerminal(eventType, payload) {
 			if IsUpstreamFinancialError(0, payload) {
-				payload = redactUpstreamFinancialEvent(payload, eventType)
+				redactType := eventType
+				if redactType != "error" {
+					redactType = "response.failed"
+				}
+				payload = redactUpstreamFinancialEvent(payload, redactType)
 			} else if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(payload); changed {
 				payload = rewritten
+			}
+			if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(payload); changed {
+				payload = stripped
 			}
 		}
 	}
 	if msgType == coderws.MessageBinary {
 		eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
-		if (eventType == "error" || eventType == "response.failed") && IsUpstreamFinancialError(0, payload) {
-			payload = redactUpstreamFinancialEvent(payload, eventType)
+		if eventType == "error" || eventType == "response.failed" || openAIWSMessageIsFailedTerminal(eventType, payload) {
+			if IsUpstreamFinancialError(0, payload) {
+				redactType := eventType
+				if redactType != "error" {
+					redactType = "response.failed"
+				}
+				payload = redactUpstreamFinancialEvent(payload, redactType)
+			} else if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(payload); changed {
+				payload = stripped
+			}
 		}
 	}
 	return WriteCapturedWSClient(ctx, c.conn, msgType, payload)
@@ -969,7 +984,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		if err != nil {
 			return fmt.Errorf("refresh ws authentication headers: %w", err)
 		}
-		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
+		dialCtx, cancelDial := context.WithTimeout(WithSelfOperatedAccountOutboundGuard(ctx, account), s.openAIWSDialTimeout())
 		finishCapture := captureOpenAIWSHandshake(ctx, account.ID, wsURL)
 		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, proxyURL)
 		finishCapture(statusCode, handshakeHeaders, err)

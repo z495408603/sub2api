@@ -247,6 +247,67 @@ func isOpenAIContextWindowError(upstreamMsg string, upstreamBody []byte) bool {
 	return !gjson.ValidBytes(upstreamBody) && match(string(upstreamBody))
 }
 
+// isOpenAIAccountScheduleOverloadFailure reports whether err is a retryable
+// upstream overload that should temporarily escape active sticky sessions.
+// Only HTTP 503/529 or an explicit server_is_overloaded capacity-shed body
+// qualify; request-level failures (400/401/403/429, context window, ...) must
+// not poison account stickiness.
+func isOpenAIAccountScheduleOverloadFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var failoverErr *UpstreamFailoverError
+	if !errors.As(err, &failoverErr) || failoverErr == nil {
+		return false
+	}
+	switch failoverErr.StatusCode {
+	case http.StatusServiceUnavailable, 529:
+		return true
+	}
+	return failoverErr.IsOpenAICapacityShed()
+}
+
+// ErrOpenAIInvalidEncryptedContent marks an upstream 400 caused by replayed
+// encrypted content that the selected account cannot hydrate (typically items
+// minted by another account in a multi-account pool). The rejection describes the
+// request payload, not account health, so callers must not record it as an
+// account scheduling failure.
+var ErrOpenAIInvalidEncryptedContent = errors.New("openai invalid encrypted content")
+
+// IsOpenAIInvalidEncryptedContentError reports whether err is the request-scoped
+// invalid_encrypted_content failure returned after same-account recovery was
+// exhausted.
+func IsOpenAIInvalidEncryptedContentError(err error) bool {
+	return errors.Is(err, ErrOpenAIInvalidEncryptedContent)
+}
+
+// openAIEncryptedContentHydrationFailedMessage recognizes upstream 400 text that
+// reports unhydratable replayed ciphertext even when the structured code is
+// absent ("... encrypted content hydration failed ...").
+func openAIEncryptedContentHydrationFailedMessage(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	if lower == "" || !strings.Contains(lower, "hydration failed") {
+		return false
+	}
+	return strings.Contains(lower, "encrypted content") || strings.Contains(lower, "encrypted_content")
+}
+
+func isOpenAIInvalidEncryptedContentError(statusCode int, upstreamMsg string, body []byte) bool {
+	if statusCode != http.StatusBadRequest {
+		return false
+	}
+	code := strings.ToLower(strings.TrimSpace(extractUpstreamErrorCode(body)))
+	if code == "invalid_encrypted_content" {
+		return true
+	}
+	lowerMsg := strings.ToLower(strings.TrimSpace(upstreamMsg))
+	if code == "thinking_signature_invalid" {
+		return strings.Contains(lowerMsg, "encrypted content") &&
+			(strings.Contains(lowerMsg, "could not be verified") || strings.Contains(lowerMsg, "could not be decrypted"))
+	}
+	return openAIEncryptedContentHydrationFailedMessage(lowerMsg)
+}
+
 // isOpenAINonBillableRequestError identifies deterministic request failures
 // which can arrive as a HTTP-200 response.failed/error event with a usage
 // object attached. Those tokens describe a rejected request, not accepted
@@ -544,9 +605,16 @@ func newOpenAIUpstreamFailoverError(
 		failoverErr.ClientStatusCode = http.StatusBadGateway
 		failoverErr.ClientMessage = openAIUpstreamAccessUnavailableClientMessage
 	} else if requestScopedCapacity {
-		// Preserve the provider's actionable overload message after gateway
-		// retries are exhausted, but expose it as a retryable server_error.
-		failoverErr.ClientStatusCode = http.StatusServiceUnavailable
+		// Preserve the provider's actionable overload message and actual HTTP
+		// status after gateway retries are exhausted instead of synthesizing a
+		// 503 when upstream returned a different status (e.g. 400, 429, 500, 529).
+		// Auth statuses (401/403) and out-of-range codes still mask to 502.
+		if statusCode >= http.StatusBadRequest && statusCode <= 599 &&
+			statusCode != http.StatusUnauthorized && statusCode != http.StatusForbidden {
+			failoverErr.ClientStatusCode = statusCode
+		} else {
+			failoverErr.ClientStatusCode = http.StatusBadGateway
+		}
 		failoverErr.ClientMessage = openAICapacityShedClientMessage(upstreamMsg, responseBody)
 	}
 	return failoverErr
@@ -617,13 +685,14 @@ func openAIResponsesToolsUnsupportedMessage(upstreamModel string) string {
 // so the error is never attributed to account health.
 func newOpenAIResponsesToolsUnsupportedFailoverError(upstreamModel string) *UpstreamFailoverError {
 	return &UpstreamFailoverError{
-		StatusCode:        http.StatusBadRequest,
-		Stage:             GatewayFailureStageRequestCompatibility,
-		Scope:             GatewayFailureScopeRequest,
-		Reason:            OpenAIResponsesToolsUnsupportedReason,
-		NextAccountAction: NextAccountRetry,
-		ClientStatusCode:  http.StatusBadRequest,
-		ClientMessage:     openAIResponsesToolsUnsupportedMessage(upstreamModel),
+		StatusCode:               http.StatusBadRequest,
+		Stage:                    GatewayFailureStageRequestCompatibility,
+		Scope:                    GatewayFailureScopeRequest,
+		Reason:                   OpenAIResponsesToolsUnsupportedReason,
+		NextAccountAction:        NextAccountRetry,
+		ClientStatusCode:         http.StatusBadRequest,
+		ClientMessage:            openAIResponsesToolsUnsupportedMessage(upstreamModel),
+		LocalSkipWithoutUpstream: true,
 	}
 }
 
@@ -779,7 +848,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		if contentType == "" {
 			contentType = "application/json"
 		}
-		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBody(resp.StatusCode, body))
+		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 		if cyberMsg == "" {
 			return nil, fmt.Errorf("openai cyber_policy: %d", resp.StatusCode)
 		}
@@ -794,12 +863,12 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		if contentType == "" {
 			contentType = "application/json"
 		}
-		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBody(resp.StatusCode, body))
+		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 	}
 
-	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
-	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
+	rawUpstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
+	upstreamMsg := sanitizeUpstreamErrorMessage(rawUpstreamMsg)
 	upstreamDetail := ""
 	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
@@ -953,8 +1022,19 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// 兄弟路径早已这么做：handleCompatErrorResponse（ChatCompletions / Anthropic）
 	// 回真实状态码 + invalid_request_error + 真实 message；/v1/images 还额外透传
 	// code/param。原生 Responses 是唯一漏掉的一条。
+	clientUpstreamMsg := upstreamMsg
+	if !ContextShouldRedactUpstreamErrors(c) {
+		clientUpstreamMsg = rawUpstreamMsg
+	}
 	if clientFailure {
-		writeOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg)
+		writeOpenAIUpstreamClientError(c, resp.StatusCode, body, clientUpstreamMsg)
+		// Unhydratable replayed ciphertext is a payload problem, not account
+		// health: the client still sees the upstream 400, but callers must not
+		// record it as an account scheduling failure (which would raise the
+		// account error rate and trigger more sticky escapes).
+		if isOpenAIInvalidEncryptedContentError(resp.StatusCode, upstreamMsg, body) {
+			return nil, fmt.Errorf("%w: upstream error: %d message=%s", ErrOpenAIInvalidEncryptedContent, resp.StatusCode, upstreamMsg)
+		}
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
 		}
@@ -962,7 +1042,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	}
 
 	// 上游返回什么，就包装成 OpenAI 错误体返回什么。不要把 503 overloaded 改成 502 套话。
-	writeOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg)
+	writeOpenAIUpstreamClientError(c, resp.StatusCode, body, clientUpstreamMsg)
 
 	if upstreamMsg == "" {
 		return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
@@ -1031,15 +1111,15 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		if contentType == "" {
 			contentType = "application/json"
 		}
-		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBody(resp.StatusCode, body))
+		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 	}
 
-	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
-	if upstreamMsg == "" {
-		upstreamMsg = fmt.Sprintf("Upstream error: %d", resp.StatusCode)
+	rawUpstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
+	if rawUpstreamMsg == "" {
+		rawUpstreamMsg = fmt.Sprintf("Upstream error: %d", resp.StatusCode)
 	}
-	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
+	upstreamMsg := sanitizeUpstreamErrorMessage(rawUpstreamMsg)
 
 	upstreamDetail := ""
 	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
@@ -1137,6 +1217,10 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		errType = "api_error"
 	}
 
-	writeError(c, resp.StatusCode, errType, upstreamMsg)
+	clientUpstreamMsg := upstreamMsg
+	if !ContextShouldRedactUpstreamErrors(c) {
+		clientUpstreamMsg = rawUpstreamMsg
+	}
+	writeError(c, resp.StatusCode, errType, clientUpstreamMsg)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 }

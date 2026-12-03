@@ -142,7 +142,14 @@ func (s *CNProviderBalanceService) queryBalanceForAccount(ctx context.Context, a
 	}
 	targetURL = validatedURL
 	proxyURL := s.resolveProxyURL(ctx, account)
-	callCtx, cancel := context.WithTimeout(ctx, cnBalanceUpstreamTimeout)
+	if account.SubsiteID != nil && strings.TrimSpace(proxyURL) != "" {
+		return nil, infraerrors.New(http.StatusForbidden, "CN_BALANCE_URL_REJECTED", "proxied balance probes are not allowed for subsite accounts")
+	}
+	probeCtx := WithHTTPUpstreamRedirectsDisabled(ctx)
+	if !cnProbeAllowsPrivateHosts(s.cfg, account) {
+		probeCtx = WithHTTPUpstreamPublicHostsOnly(probeCtx)
+	}
+	callCtx, cancel := context.WithTimeout(probeCtx, cnBalanceUpstreamTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(callCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -150,7 +157,7 @@ func (s *CNProviderBalanceService) queryBalanceForAccount(ctx context.Context, a
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Accept", "application/json")
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, maxInt(account.Concurrency, 1))
 	if err != nil {

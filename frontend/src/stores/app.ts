@@ -13,6 +13,8 @@ import {
   type ReleaseInfo
 } from '@/api/admin/system'
 import { getPublicSettings as fetchPublicSettingsAPI } from '@/api/auth'
+import { hasUnsafeControlOrBackslash, isForbiddenSvgUrl, sanitizeUrl } from '@/utils/url'
+import { resolveSiteDisplayName } from '@/utils/siteBrand'
 
 export const useAppStore = defineStore('app', () => {
   // ==================== State ====================
@@ -75,10 +77,13 @@ export const useAppStore = defineStore('app', () => {
   const backendModeEnabled = computed(() => cachedPublicSettings.value?.backend_mode_enabled ?? false)
   const publicSettings = computed(() => cachedPublicSettings.value)
   const subsiteId = computed(() => cachedPublicSettings.value?.subsite_id ?? 0)
+  const isSubsite = computed(() => subsiteId.value > 0)
   const subsiteDomain = computed(() => cachedPublicSettings.value?.subsite_domain ?? '')
   const oauthBrokerOrigin = computed(() => cachedPublicSettings.value?.oauth_broker_origin ?? '')
+  const oauthCustomProviders = computed(() => cachedPublicSettings.value?.oauth_custom_providers ?? [])
   const subsiteFooterText = computed(() => cachedPublicSettings.value?.subsite_footer_text ?? '')
   const subsiteContactUrl = computed(() => cachedPublicSettings.value?.subsite_contact_url ?? '')
+  const teamsEnabled = computed(() => cachedPublicSettings.value?.teams_enabled !== false)
 
   const loadingCount = ref<number>(0)
 
@@ -332,7 +337,10 @@ export const useAppStore = defineStore('app', () => {
       window.__APP_CONFIG__ = { ...normalizedConfig }
     }
     cachedPublicSettings.value = normalizedConfig
-    siteName.value = normalizedConfig.site_name || 'Sub2API'
+    siteName.value = resolveSiteDisplayName(normalizedConfig.site_name, {
+      isSubsite: (normalizedConfig.subsite_id ?? 0) > 0,
+      subsiteDomain: normalizedConfig.subsite_domain
+    })
     siteLogo.value = normalizedConfig.site_logo || ''
     siteVersion.value = normalizedConfig.version || ''
     contactInfo.value = normalizedConfig.contact_info || ''
@@ -350,7 +358,13 @@ export const useAppStore = defineStore('app', () => {
 
   function normalizeSiteLogo(value: string | undefined): string {
     const trimmed = value?.trim() || ''
-    return /^data:image\//i.test(trimmed) ? '/site-logo' : trimmed
+    if (!trimmed || hasUnsafeControlOrBackslash(trimmed) || isForbiddenSvgUrl(trimmed)) {
+      return ''
+    }
+    if (/^data:image\//i.test(trimmed)) {
+      return sanitizeUrl(trimmed, { allowDataUrl: true, forbidSvg: true }) ? '/site-logo' : ''
+    }
+    return sanitizeUrl(trimmed, { allowRelative: true, allowDataUrl: false, forbidSvg: true })
   }
 
   /**
@@ -453,6 +467,7 @@ export const useAppStore = defineStore('app', () => {
         risk_control_enabled: false,
         service_quota_enabled: false,
         affiliate_enabled: false,
+        teams_enabled: true,
         allow_user_view_error_requests: false,
         theme_primary: 'blue',
         theme_neutral: 'neutral',
@@ -656,10 +671,13 @@ export const useAppStore = defineStore('app', () => {
     backendModeEnabled,
     publicSettings,
     subsiteId,
+    isSubsite,
     subsiteDomain,
     oauthBrokerOrigin,
+    oauthCustomProviders,
     subsiteFooterText,
     subsiteContactUrl,
+    teamsEnabled,
 
     // Actions
     toggleSidebar,

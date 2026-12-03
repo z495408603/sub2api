@@ -11,8 +11,11 @@ import "strings"
 var publicVendorHosts = map[string]struct{}{
 	"console.anthropic.com":    {},
 	"docs.anthropic.com":       {},
+	"platform.claude.com":      {},
+	"docs.claude.com":          {},
 	"support.anthropic.com":    {},
 	"status.anthropic.com":     {},
+	"status.claude.com":        {},
 	"www.anthropic.com":        {},
 	"anthropic.com":            {},
 	"platform.openai.com":      {},
@@ -22,9 +25,20 @@ var publicVendorHosts = map[string]struct{}{
 	"www.openai.com":           {},
 	"openai.com":               {},
 	"ai.google.dev":            {},
+	"aistudio.google.com":      {},
 	"cloud.google.com":         {},
 	"console.cloud.google.com": {},
+	"status.cloud.google.com":  {},
 	"support.google.com":       {},
+	"status.x.ai":              {},
+	"status.mistral.ai":        {},
+	"status.cohere.com":        {},
+	"status.perplexity.com":    {},
+	"status.deepseek.com":      {},
+	"status.moonshot.cn":       {},
+	"bigmodel.cn":              {},
+	"status.aliyun.com":        {},
+	"cloud.baidu.com":          {},
 }
 
 // urlPlaceholderBase 起的 maxKeptURLs 个私有区字符，在后续各轮脱敏期间代替被

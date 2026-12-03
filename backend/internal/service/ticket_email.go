@@ -15,6 +15,9 @@ import (
 func ProvideTicketService(repo TicketRepository, users UserRepository, queue *EmailQueueService, notifications *NotificationEmailService) *TicketService {
 	service := NewTicketService(repo, users)
 	service.notificationEmails = notifications
+	if notifications != nil && notifications.settingRepo != nil {
+		service.settings = notifications.settingRepo
+	}
 	service.emailWake = make(chan struct{}, 1)
 	if queue != nil && notifications != nil && !BackgroundJobsDisabled() {
 		queue.wg.Add(1)
@@ -111,7 +114,22 @@ func (s *TicketService) sendTicketUserReplyEmail(ctx context.Context, detail *Ti
 	}
 	locale := s.notificationEmails.ResolveRecipientLocale(ctx, recipient.ID, recipient.Email)
 	chinese := locale == notificationEmailLocaleChinese
-	link := ticketEmailURL(ctx, s.notificationEmails.settingRepo, ticketID)
+	var link string
+	if recipient.SubsiteID != nil && *recipient.SubsiteID > 0 {
+		if s.notificationEmails.subsiteService != nil {
+			if tenant, ok := s.notificationEmails.subsiteService.ResolveActiveTenantByUserID(ctx, recipient.ID); ok && tenant != nil && tenant.IsActive() {
+				if origin := tenant.Origin(); origin != "" {
+					link = origin + "/tickets/" + strconv.FormatInt(ticketID, 10)
+				}
+			}
+		} else if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() && tenant.ID == *recipient.SubsiteID {
+			if origin := tenant.Origin(); origin != "" {
+				link = origin + "/tickets/" + strconv.FormatInt(ticketID, 10)
+			}
+		}
+	} else {
+		link = ticketEmailURL(ctx, s.notificationEmails.settingRepo, ticketID)
+	}
 	display := "table"
 	if link == "" {
 		display = "none"

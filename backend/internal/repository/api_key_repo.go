@@ -23,6 +23,7 @@ import (
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
+	"golang.org/x/sync/errgroup"
 )
 
 type apiKeyRepository struct {
@@ -56,6 +57,7 @@ func (r *apiKeyRepository) Create(ctx context.Context, key *service.APIKey) erro
 			SetConcurrencyLimit(key.ConcurrencyLimit).
 			SetStatus(key.Status).
 			SetNillableGroupID(key.GroupID).
+			SetNillableTeamID(key.TeamID).
 			SetNillableLastUsedAt(key.LastUsedAt).
 			SetQuota(key.Quota).
 			SetQuotaUsed(key.QuotaUsed).
@@ -156,7 +158,16 @@ func (r *apiKeyRepository) GetByKey(ctx context.Context, key string) (*service.A
 		}
 		return nil, err
 	}
-	return r.apiKeyEntityToServiceWithRoutes(ctx, m)
+	out, err := r.apiKeyEntityToServiceWithRoutes(ctx, m)
+	if err != nil || out == nil {
+		return out, err
+	}
+	if out.TeamID != nil && *out.TeamID > 0 {
+		if err := r.attachTeamAuthContext(ctx, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // findByCredential 按 key_hash 等值查询，找不到时回退到历史明文列。
@@ -169,15 +180,25 @@ func (r *apiKeyRepository) findByCredential(ctx context.Context, key string, dec
 	if key == "" {
 		return nil, service.ErrAPIKeyNotFound
 	}
-	hash := service.HashAPIKey(key)
-	m, err := decorate(r.activeQuery().Where(apikey.KeyHashEQ(hash))).Only(ctx)
+	personalHash := service.HashAPIKey(key)
+	teamHash := service.HashTeamAPIKey(key)
+	m, err := decorate(r.activeQuery().Where(apikey.KeyHashIn(personalHash, teamHash))).Only(ctx)
 	if err == nil {
+		// Enforce domain separation: team rows must match teamHash and personal rows
+		// must match personalHash so cross-scope spoofing is impossible.
+		if m.TeamID != nil && *m.TeamID > 0 {
+			if m.KeyHash != teamHash {
+				return nil, service.ErrAPIKeyNotFound
+			}
+		} else if m.KeyHash != personalHash {
+			return nil, service.ErrAPIKeyNotFound
+		}
 		return m, nil
 	}
 	if !dbent.IsNotFound(err) {
 		return nil, err
 	}
-	return decorate(r.activeQuery().Where(apikey.KeyEQ(key))).Only(ctx)
+	return decorate(r.activeQuery().Where(apikey.KeyEQ(key), apikey.TeamIDIsNil())).Only(ctx)
 }
 
 func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*service.APIKey, error) {
@@ -186,6 +207,7 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 			apikey.FieldID,
 			apikey.FieldUserID,
 			apikey.FieldGroupID,
+			apikey.FieldTeamID,
 			apikey.FieldName,
 			apikey.FieldKeyHash,
 			apikey.FieldKeyPrefix,
@@ -226,6 +248,7 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 					user.FieldLastLoginAt,
 					user.FieldLastActiveAt,
 					user.FieldRpmLimit,
+					user.FieldSubsiteID,
 				)
 				q.WithAllowedGroups(func(gq *dbent.GroupQuery) {
 					gq.Select(group.FieldID)
@@ -263,6 +286,7 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 					group.FieldSearchPricePer1k,
 					group.FieldFetchPricePer1k,
 					group.FieldOcrPricePer1kPages,
+					group.FieldGrokModerationRefusalPrice,
 					// 搜索专用凭据随分组一起取回：执行搜索要用，
 					// 但只有配了搜索的分组才会走这条路径。
 					group.FieldSearchProviderBaseURL,
@@ -283,6 +307,7 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 					group.FieldCrossProtocolConversionEnabled,
 					group.FieldReturnRequestedModel,
 					group.FieldSaveResponseMsgID,
+					group.FieldRedactUpstreamErrors,
 					group.FieldAllowLive,
 					group.FieldForceOpenaiFast,
 					group.FieldFreeOpenaiFast,
@@ -306,6 +331,10 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 					group.FieldProfitControlEnabled,
 					group.FieldProfitMinMargin,
 					group.FieldProfitSafetyBuffer,
+					group.FieldSubsiteDistributable,
+					group.FieldSubsiteMinRateMultiplier,
+					group.FieldSubsiteID,
+					group.FieldSelfOperatedFundingMode,
 				)
 			})
 	})
@@ -315,7 +344,16 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 		}
 		return nil, err
 	}
-	return r.apiKeyEntityToServiceWithRoutes(ctx, m)
+	out, err := r.apiKeyEntityToServiceWithRoutes(ctx, m)
+	if err != nil || out == nil {
+		return out, err
+	}
+	if out.TeamID != nil && *out.TeamID > 0 {
+		if err := r.attachTeamAuthContext(ctx, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fields service.APIKeyUpdateFields) error {
@@ -329,7 +367,7 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 		// 否则旧明文还会被过渡期回退查询命中（旧 key 未失效）。
 		// 这里强制按 key.Key 重算而不是仅补空值：调用方可能只改了明文却带着
 		// 旧哈希（例如直接调用仓库的脚本/测试），补空逻辑会把旧哈希写回去。
-		key.KeyHash = service.HashAPIKey(key.Key)
+		key.KeyHash = service.HashAPIKeyForScope(key.Key, key.TeamID)
 		key.KeyPrefix = service.APIKeyPrefixFromPlaintext(key.Key)
 		return r.withTx(ctx, func(exec *dbent.Client) error {
 			if err := r.updateFields(ctx, exec, key, fields); err != nil {
@@ -345,6 +383,32 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 	}
 
 	return r.updateFields(ctx, clientFromContext(ctx, r.client), key, fields)
+}
+
+func (r *apiKeyRepository) UpdateWithGroupRoutes(ctx context.Context, key *service.APIKey, fields service.APIKeyUpdateFields, groupIDs []int64) error {
+	if fields.Key {
+		key.KeyHash = service.HashAPIKeyForScope(key.Key, key.TeamID)
+		key.KeyPrefix = service.APIKeyPrefixFromPlaintext(key.Key)
+	}
+	return r.withTx(ctx, func(exec *dbent.Client) error {
+		if !fields.IsEmpty() {
+			if err := r.updateFields(ctx, exec, key, fields); err != nil {
+				return err
+			}
+			if fields.Key {
+				if err := r.upsertAPIKeyHash(ctx, exec, key.ID, key.KeyHash, key.KeyPrefix); err != nil {
+					return err
+				}
+				if err := deleteAPIKeySecretRow(ctx, exec, key.ID); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := exec.ExecContext(ctx, "DELETE FROM api_key_group_routes WHERE api_key_id = $1", key.ID); err != nil {
+			return err
+		}
+		return insertAPIKeyGroupRoutes(ctx, exec, key.ID, groupIDs)
+	})
 }
 
 // updateFields 只写 fields 中显式声明的列，其余列保持库里当前值。
@@ -427,6 +491,13 @@ func (r *apiKeyRepository) updateFields(ctx context.Context, client *dbent.Clien
 			builder.SetGroupID(*key.GroupID)
 		} else {
 			builder.ClearGroupID()
+		}
+	}
+	if fields.TeamID {
+		if key.TeamID != nil {
+			builder.SetTeamID(*key.TeamID)
+		} else {
+			builder.ClearTeamID()
 		}
 	}
 
@@ -567,9 +638,7 @@ func (r *apiKeyRepository) deleteWithTombstone(ctx context.Context, exec *dbent.
 	return deleteAPIKeySecretRow(ctx, exec, id)
 }
 
-func (r *apiKeyRepository) apiKeyListByUserIDQuery(userID int64, filters service.APIKeyListFilters) *dbent.APIKeyQuery {
-	q := r.activeQuery().Where(apikey.UserIDEQ(userID))
-
+func (r *apiKeyRepository) applyAPIKeyListFilters(q *dbent.APIKeyQuery, filters service.APIKeyListFilters) *dbent.APIKeyQuery {
 	if filters.Search != "" {
 		// 明文列在阶段 B 清理后为 NULL，按前缀搜索必须落在 key_prefix 上，
 		// 否则列表搜索会在新版上静默失效。
@@ -591,6 +660,11 @@ func (r *apiKeyRepository) apiKeyListByUserIDQuery(userID int64, filters service
 	}
 
 	return q
+}
+
+func (r *apiKeyRepository) apiKeyListByUserIDQuery(userID int64, filters service.APIKeyListFilters) *dbent.APIKeyQuery {
+	q := r.activeQuery().Where(apikey.UserIDEQ(userID), apikey.TeamIDIsNil())
+	return r.applyAPIKeyListFilters(q, filters)
 }
 
 func (r *apiKeyRepository) ListByUserID(ctx context.Context, userID int64, params pagination.PaginationParams, filters service.APIKeyListFilters) ([]service.APIKey, *pagination.PaginationResult, error) {
@@ -618,10 +692,7 @@ func (r *apiKeyRepository) ListByUserID(ctx context.Context, userID int64, param
 	for i := range keys {
 		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
 	}
-	if err := r.attachGroupRoutes(ctx, outKeys); err != nil {
-		return nil, nil, err
-	}
-	if err := r.attachLastUsedIPs(ctx, outKeys); err != nil {
+	if err := r.attachRoutesAndLastUsedIPs(ctx, outKeys); err != nil {
 		return nil, nil, err
 	}
 
@@ -641,30 +712,176 @@ func (r *apiKeyRepository) ListAllByUserID(ctx context.Context, userID int64, fi
 	for i := range keys {
 		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
 	}
-	if err := r.attachGroupRoutes(ctx, outKeys); err != nil {
-		return nil, err
-	}
-	if err := r.attachLastUsedIPs(ctx, outKeys); err != nil {
+	if err := r.attachRoutesAndLastUsedIPs(ctx, outKeys); err != nil {
 		return nil, err
 	}
 	return outKeys, nil
 }
 
-func (r *apiKeyRepository) attachLastUsedIPs(ctx context.Context, keys []service.APIKey) error {
+// ListAllByUserIDIncludingTeams returns all non-deleted API keys owned by userID
+// across personal keys and active memberships of active (non-deleted) teams where
+// the user is authorized to manage/remediate their own team key (owner/admin, or
+// regular member while allow_member_key_creation is enabled).
+// Excluding disabled/deleted teams, inactive memberships, and member keys that the
+// creator cannot mutate prevents security gates such as KeyRotationGate from
+// deadlocking users on team keys they have no path to remediate.
+func (r *apiKeyRepository) ListAllByUserIDIncludingTeams(ctx context.Context, userID int64, filters service.APIKeyListFilters) ([]service.APIKey, error) {
+	q := r.activeQuery().Where(apikey.UserIDEQ(userID))
+	keys, err := r.applyAPIKeyListFilters(q, filters).
+		WithGroup().
+		Order(dbent.Asc(apikey.FieldID)).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	outKeys := make([]service.APIKey, 0, len(keys))
+	teamIDSet := make(map[int64]struct{})
+	for i := range keys {
+		k := *apiKeyEntityToService(keys[i])
+		if k.TeamID != nil && *k.TeamID > 0 {
+			teamIDSet[*k.TeamID] = struct{}{}
+		}
+		outKeys = append(outKeys, k)
+	}
+	if len(teamIDSet) > 0 && r.sql != nil {
+		activeTeams, err := r.filterActiveTeamIDsForUser(ctx, userID, teamIDSet)
+		if err != nil {
+			return nil, err
+		}
+		filtered := outKeys[:0]
+		for i := range outKeys {
+			if outKeys[i].TeamID == nil || *outKeys[i].TeamID <= 0 {
+				filtered = append(filtered, outKeys[i])
+				continue
+			}
+			if _, ok := activeTeams[*outKeys[i].TeamID]; ok {
+				filtered = append(filtered, outKeys[i])
+			}
+		}
+		outKeys = filtered
+	}
+	if err := r.attachRoutesAndLastUsedIPs(ctx, outKeys); err != nil {
+		return nil, err
+	}
+	return outKeys, nil
+}
+
+func (r *apiKeyRepository) filterActiveTeamIDsForUser(ctx context.Context, userID int64, teamIDSet map[int64]struct{}) (result map[int64]struct{}, err error) {
+	teamIDs := make([]int64, 0, len(teamIDSet))
+	for id := range teamIDSet {
+		teamIDs = append(teamIDs, id)
+	}
+	var (
+		query string
+		args  []any
+	)
+	if r.client != nil && r.client.Driver().Dialect() == dialect.Postgres {
+		query = `
+			SELECT t.id
+			FROM teams t
+			INNER JOIN team_members tm
+				ON tm.team_id = t.id
+				AND tm.user_id = $1
+				AND tm.deleted_at IS NULL
+				AND tm.status = $2
+			WHERE t.id = ANY($3::bigint[])
+				AND t.deleted_at IS NULL
+				AND t.status = $4
+				AND (tm.role IN ($5, $6) OR t.allow_member_key_creation = TRUE)`
+		args = []any{
+			userID,
+			service.TeamMemberStatusActive,
+			pq.Array(teamIDs),
+			service.TeamStatusActive,
+			service.TeamRoleOwner,
+			service.TeamRoleAdmin,
+		}
+	} else {
+		placeholders := make([]string, len(teamIDs))
+		args = make([]any, 0, len(teamIDs)+5)
+		args = append(
+			args,
+			userID,
+			service.TeamMemberStatusActive,
+			service.TeamStatusActive,
+			service.TeamRoleOwner,
+			service.TeamRoleAdmin,
+		)
+		for i, id := range teamIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		query = fmt.Sprintf(`
+			SELECT t.id
+			FROM teams t
+			INNER JOIN team_members tm
+				ON tm.team_id = t.id
+				AND tm.user_id = ?
+				AND tm.deleted_at IS NULL
+				AND tm.status = ?
+			WHERE t.deleted_at IS NULL
+				AND t.status = ?
+				AND (tm.role IN (?, ?) OR t.allow_member_key_creation = TRUE)
+				AND t.id IN (%s)`, strings.Join(placeholders, ", "))
+	}
+	rows, err := r.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("filter active team api keys: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	active := make(map[int64]struct{}, len(teamIDs))
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, fmt.Errorf("scan active team id: %w", scanErr)
+		}
+		active[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate active team ids: %w", err)
+	}
+	return active, nil
+}
+
+func (r *apiKeyRepository) attachRoutesAndLastUsedIPs(ctx context.Context, keys []service.APIKey) error {
 	if len(keys) == 0 || r.sql == nil {
 		return nil
 	}
-
-	apiKeyIDs := make([]int64, 0, len(keys))
+	ids := make([]int64, len(keys))
 	for i := range keys {
-		apiKeyIDs = append(apiKeyIDs, keys[i].ID)
+		ids[i] = keys[i].ID
 	}
-
-	lastUsedIPs, err := r.latestUsageLogIPs(ctx, apiKeyIDs)
-	if err != nil {
+	var (
+		routes      map[int64][]int64
+		lastUsedIPs map[int64]string
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		res, err := r.ListGroupRoutes(gctx, ids)
+		if err != nil {
+			return err
+		}
+		routes = res
+		return nil
+	})
+	g.Go(func() error {
+		res, err := r.latestUsageLogIPs(gctx, ids)
+		if err != nil {
+			return err
+		}
+		lastUsedIPs = res
+		return nil
+	})
+	if err := g.Wait(); err != nil {
 		return err
 	}
 	for i := range keys {
+		keys[i].RouteGroupIDs = routes[keys[i].ID]
 		if ip, ok := lastUsedIPs[keys[i].ID]; ok {
 			keys[i].LastUsedIP = &ip
 		}
@@ -745,7 +962,7 @@ func (r *apiKeyRepository) VerifyOwnership(ctx context.Context, userID int64, ap
 	}
 
 	ids, err := r.client.APIKey.Query().
-		Where(apikey.UserIDEQ(userID), apikey.IDIn(apiKeyIDs...), apikey.DeletedAtIsNil()).
+		Where(apikey.UserIDEQ(userID), apikey.TeamIDIsNil(), apikey.IDIn(apiKeyIDs...), apikey.DeletedAtIsNil()).
 		IDs(ctx)
 	if err != nil {
 		return nil, err
@@ -754,7 +971,7 @@ func (r *apiKeyRepository) VerifyOwnership(ctx context.Context, userID int64, ap
 }
 
 func (r *apiKeyRepository) CountByUserID(ctx context.Context, userID int64) (int64, error) {
-	count, err := r.activeQuery().Where(apikey.UserIDEQ(userID)).Count(ctx)
+	count, err := r.activeQuery().Where(apikey.UserIDEQ(userID), apikey.TeamIDIsNil()).Count(ctx)
 	return int64(count), err
 }
 
@@ -770,7 +987,7 @@ func (r *apiKeyRepository) ExistsByKey(ctx context.Context, key string) (bool, e
 	}
 	count, err := r.activeQuery().
 		Where(apikey.Or(
-			apikey.KeyHashEQ(service.HashAPIKey(key)),
+			apikey.KeyHashIn(service.HashAPIKey(key), service.HashTeamAPIKey(key)),
 			apikey.KeyEQ(key),
 		)).
 		Count(ctx)
@@ -889,13 +1106,30 @@ func (r *apiKeyRepository) ListRecentIPAddresses(ctx context.Context, apiKeyID i
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
+	// Bound the index scan to the most recent rows via idx_usage_logs_api_key_latest_ip
+	// (which requires the exact predicate `ip_address IS NOT NULL AND ip_address <> ''`)
+	// instead of scanning millions of historical usage_logs rows for heavy keys.
+	scanLimit := limit * 50
+	if scanLimit < 5000 {
+		scanLimit = 5000
+	}
+	if scanLimit > 25000 {
+		scanLimit = 25000
+	}
 	rows, err := r.sql.QueryContext(ctx, `
 		SELECT ip_address
-		FROM usage_logs
-		WHERE api_key_id = $1 AND COALESCE(ip_address, '') <> ''
+		FROM (
+			SELECT ip_address, created_at
+			FROM usage_logs
+			WHERE api_key_id = $1
+			  AND ip_address IS NOT NULL
+			  AND ip_address <> ''
+			ORDER BY created_at DESC, id DESC
+			LIMIT $3
+		) recent
 		GROUP BY ip_address
 		ORDER BY MAX(created_at) DESC
-		LIMIT $2`, apiKeyID, limit)
+		LIMIT $2`, apiKeyID, limit, scanLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -1177,6 +1411,7 @@ func apiKeyEntityToService(m *dbent.APIKey) *service.APIKey {
 		UpdatedAt:        m.UpdatedAt,
 		KeyRotatedAt:     m.KeyRotatedAt,
 		GroupID:          m.GroupID,
+		TeamID:           m.TeamID,
 		Quota:            m.Quota,
 		ConcurrencyLimit: m.ConcurrencyLimit,
 		QuotaUsed:        m.QuotaUsed,
@@ -1300,6 +1535,7 @@ func groupEntityToService(g *dbent.Group) *service.Group {
 		SearchPricePer1k:             g.SearchPricePer1k,
 		FetchPricePer1k:              g.FetchPricePer1k,
 		OCRPricePer1kPages:           g.OcrPricePer1kPages,
+		GrokModerationRefusalPrice:   g.GrokModerationRefusalPrice,
 		// 搜索专用凭据必须一并映射：执行搜索时用的是这条投影出来的
 		// Group，缺了它就会静默回落到账号凭据，分组配置等于没生效。
 		SearchProviderBaseURL:           g.SearchProviderBaseURL,
@@ -1322,6 +1558,7 @@ func groupEntityToService(g *dbent.Group) *service.Group {
 		CrossProtocolConversionEnabled:  g.CrossProtocolConversionEnabled,
 		ReturnRequestedModel:            g.ReturnRequestedModel,
 		SaveResponseMsgID:               g.SaveResponseMsgID,
+		RedactUpstreamErrors:            g.RedactUpstreamErrors,
 		AllowLive:                       g.AllowLive,
 		ForceOpenAIFast:                 g.ForceOpenaiFast,
 		FreeOpenAIFast:                  g.FreeOpenaiFast,
@@ -1346,6 +1583,8 @@ func groupEntityToService(g *dbent.Group) *service.Group {
 		ProfitSafetyBuffer:              g.ProfitSafetyBuffer,
 		SubsiteDistributable:            g.SubsiteDistributable,
 		SubsiteMinRateMultiplier:        g.SubsiteMinRateMultiplier,
+		SubsiteID:                       g.SubsiteID,
+		SelfOperatedFundingMode:         g.SelfOperatedFundingMode,
 		CreatedAt:                       g.CreatedAt,
 		UpdatedAt:                       g.UpdatedAt,
 	}
@@ -1519,4 +1758,243 @@ func (r *apiKeyRepository) attachGroupRoutes(ctx context.Context, keys []service
 		keys[i].RouteGroupIDs = routes[keys[i].ID]
 	}
 	return nil
+}
+
+func (r *apiKeyRepository) attachTeamAuthContext(ctx context.Context, key *service.APIKey) error {
+	if r == nil || r.sql == nil || key == nil || key.TeamID == nil || *key.TeamID <= 0 {
+		return nil
+	}
+	var (
+		teamID          int64
+		teamName        string
+		teamStatus      string
+		ownerUserID     int64
+		subsiteID       sql.NullInt64
+		balance         float64
+		dailyLimit      sql.NullFloat64
+		dailyUsage      float64
+		dailyWinStart   sql.NullTime
+		monthlyLimit    sql.NullFloat64
+		monthlyUsage    float64
+		monthlyWinStart sql.NullTime
+
+		memberID         sql.NullInt64
+		memberRole       sql.NullString
+		memberStatus     sql.NullString
+		memberQuotaLimit sql.NullFloat64
+		memberQuotaUsed  sql.NullFloat64
+	)
+	err := scanSingleRow(ctx, r.sql, `
+		SELECT
+			t.id, t.name, t.status, t.owner_user_id, t.subsite_id,
+			t.balance::double precision,
+			t.daily_limit_usd::double precision, t.daily_usage_usd::double precision, t.daily_window_start,
+			t.monthly_limit_usd::double precision, t.monthly_usage_usd::double precision, t.monthly_window_start,
+			tm.id, tm.role, tm.status,
+			tm.quota_limit::double precision, tm.quota_used::double precision
+		FROM teams t
+		LEFT JOIN team_members tm
+			ON tm.team_id = t.id AND tm.user_id = $2 AND tm.deleted_at IS NULL
+		WHERE t.id = $1 AND t.deleted_at IS NULL
+	`, []any{*key.TeamID, key.UserID},
+		&teamID, &teamName, &teamStatus, &ownerUserID, &subsiteID,
+		&balance,
+		&dailyLimit, &dailyUsage, &dailyWinStart,
+		&monthlyLimit, &monthlyUsage, &monthlyWinStart,
+		&memberID, &memberRole, &memberStatus,
+		&memberQuotaLimit, &memberQuotaUsed,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("load team auth context: %w", err)
+	}
+	teamCtx := &service.APIKeyTeamContext{
+		ID:              teamID,
+		Name:            teamName,
+		Status:          teamStatus,
+		OwnerUserID:     ownerUserID,
+		Balance:         balance,
+		DailyUsageUSD:   dailyUsage,
+		MonthlyUsageUSD: monthlyUsage,
+	}
+	if subsiteID.Valid {
+		v := subsiteID.Int64
+		teamCtx.SubsiteID = &v
+	}
+	if dailyLimit.Valid {
+		v := dailyLimit.Float64
+		teamCtx.DailyLimitUSD = &v
+	}
+	if dailyWinStart.Valid {
+		t := dailyWinStart.Time
+		teamCtx.DailyWindowStart = &t
+	}
+	if monthlyLimit.Valid {
+		v := monthlyLimit.Float64
+		teamCtx.MonthlyLimitUSD = &v
+	}
+	if monthlyWinStart.Valid {
+		t := monthlyWinStart.Time
+		teamCtx.MonthlyWindowStart = &t
+	}
+	key.Team = teamCtx
+	if memberID.Valid {
+		key.TeamMember = &service.APIKeyTeamMemberContext{
+			ID:         memberID.Int64,
+			Role:       memberRole.String,
+			Status:     memberStatus.String,
+			QuotaLimit: memberQuotaLimit.Float64,
+			QuotaUsed:  memberQuotaUsed.Float64,
+		}
+	}
+	return nil
+}
+
+func (r *apiKeyRepository) apiKeyListByTeamIDQuery(teamID int64, onlyUserID *int64, filters service.APIKeyListFilters) *dbent.APIKeyQuery {
+	q := r.activeQuery().Where(apikey.TeamIDEQ(teamID))
+	if onlyUserID != nil && *onlyUserID > 0 {
+		q = q.Where(apikey.UserIDEQ(*onlyUserID))
+	}
+	if filters.Search != "" {
+		q = q.Where(apikey.Or(
+			apikey.NameContainsFold(filters.Search),
+			apikey.KeyContainsFold(filters.Search),
+			apikey.KeyPrefixContainsFold(filters.Search),
+		))
+	}
+	if filters.Status != "" {
+		q = q.Where(apikey.StatusEQ(filters.Status))
+	}
+	if filters.GroupID != nil {
+		if *filters.GroupID == 0 {
+			q = q.Where(apikey.GroupIDIsNil())
+		} else {
+			q = q.Where(apikey.GroupIDEQ(*filters.GroupID))
+		}
+	}
+	return q
+}
+
+func (r *apiKeyRepository) ListByTeamID(
+	ctx context.Context,
+	teamID int64,
+	onlyUserID *int64,
+	params pagination.PaginationParams,
+	filters service.APIKeyListFilters,
+) ([]service.APIKey, *pagination.PaginationResult, error) {
+	q := r.apiKeyListByTeamIDQuery(teamID, onlyUserID, filters)
+
+	total, err := q.Count(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	keysQuery := q.
+		WithUser().
+		WithGroup().
+		Offset(params.Offset()).
+		Limit(params.Limit())
+	for _, order := range apiKeyListOrder(params) {
+		keysQuery = keysQuery.Order(order)
+	}
+
+	keys, err := keysQuery.All(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	outKeys := make([]service.APIKey, 0, len(keys))
+	for i := range keys {
+		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
+	}
+	if err := r.attachRoutesAndLastUsedIPs(ctx, outKeys); err != nil {
+		return nil, nil, err
+	}
+
+	return outKeys, paginationResultFromTotal(int64(total), params), nil
+}
+
+func (r *apiKeyRepository) CountActiveByTeamID(ctx context.Context, teamID int64) (int64, error) {
+	count, err := r.activeQuery().
+		Where(apikey.TeamIDEQ(teamID), apikey.StatusNEQ(service.StatusAPIKeyDisabled)).
+		Count(ctx)
+	return int64(count), err
+}
+
+func (r *apiKeyRepository) DisableTeamKeysByTeamID(ctx context.Context, teamID int64) error {
+	return r.DisableTeamKeysByTeamIDTx(ctx, nil, teamID)
+}
+
+func (r *apiKeyRepository) DisableTeamKeysByTeamIDTx(ctx context.Context, tx *sql.Tx, teamID int64) error {
+	if teamID <= 0 {
+		return nil
+	}
+	exec := r.sql
+	if tx != nil {
+		exec = tx
+	}
+	if exec == nil {
+		_, err := r.client.APIKey.Update().
+			Where(apikey.TeamIDEQ(teamID), apikey.DeletedAtIsNil(), apikey.StatusNEQ(service.StatusAPIKeyDisabled)).
+			SetStatus(service.StatusAPIKeyDisabled).
+			SetUpdatedAt(time.Now()).
+			Save(ctx)
+		return err
+	}
+	_, err := exec.ExecContext(ctx, `
+		UPDATE api_keys
+		   SET status = $1, updated_at = NOW()
+		 WHERE team_id = $2 AND deleted_at IS NULL AND status <> $1
+	`, service.StatusAPIKeyDisabled, teamID)
+	return err
+}
+
+func (r *apiKeyRepository) DisableTeamKeysByTeamAndUserID(ctx context.Context, teamID, userID int64) error {
+	return r.DisableTeamKeysByTeamAndUserIDTx(ctx, nil, teamID, userID)
+}
+
+func (r *apiKeyRepository) DisableTeamKeysByTeamAndUserIDTx(ctx context.Context, tx *sql.Tx, teamID, userID int64) error {
+	if teamID <= 0 || userID <= 0 {
+		return nil
+	}
+	exec := r.sql
+	if tx != nil {
+		exec = tx
+	}
+	if exec == nil {
+		_, err := r.client.APIKey.Update().
+			Where(apikey.TeamIDEQ(teamID), apikey.UserIDEQ(userID), apikey.DeletedAtIsNil(), apikey.StatusNEQ(service.StatusAPIKeyDisabled)).
+			SetStatus(service.StatusAPIKeyDisabled).
+			SetUpdatedAt(time.Now()).
+			Save(ctx)
+		return err
+	}
+	_, err := exec.ExecContext(ctx, `
+		UPDATE api_keys
+		   SET status = $1, updated_at = NOW()
+		 WHERE team_id = $2 AND user_id = $3 AND deleted_at IS NULL AND status <> $1
+	`, service.StatusAPIKeyDisabled, teamID, userID)
+	return err
+}
+
+func (r *apiKeyRepository) ListKeyHashesByTeamID(ctx context.Context, teamID int64) ([]string, error) {
+	if teamID <= 0 {
+		return nil, nil
+	}
+	return r.activeQuery().
+		Where(apikey.TeamIDEQ(teamID)).
+		Select(apikey.FieldKeyHash).
+		Strings(ctx)
+}
+
+func (r *apiKeyRepository) ListKeyHashesByTeamAndUserID(ctx context.Context, teamID, userID int64) ([]string, error) {
+	if teamID <= 0 || userID <= 0 {
+		return nil, nil
+	}
+	return r.activeQuery().
+		Where(apikey.TeamIDEQ(teamID), apikey.UserIDEQ(userID)).
+		Select(apikey.FieldKeyHash).
+		Strings(ctx)
 }

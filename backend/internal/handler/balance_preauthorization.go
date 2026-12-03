@@ -14,6 +14,10 @@ type balancePreauthorizer interface {
 	Preauthorize(context.Context, service.BalancePreauthorizationRequest) (*service.BalancePreauthorizationGuard, error)
 }
 
+type balanceFixedAmountTeamPreauthorizer interface {
+	PreauthorizeFixedAmountForTeam(ctx context.Context, requestID string, apiKeyID, userID int64, teamID *int64, authorizationFingerprint string, holdAmount float64) (*service.BalancePreauthorizationGuard, error)
+}
+
 type balanceFixedAmountPreauthorizer interface {
 	PreauthorizeFixedAmount(ctx context.Context, requestID string, apiKeyID, userID int64, authorizationFingerprint string, holdAmount float64) (*service.BalancePreauthorizationGuard, error)
 }
@@ -24,6 +28,20 @@ type balancePreauthorizationPricingProvider interface {
 
 type balancePreauthorizationRequirement interface {
 	RequiresPreauthorization(billingType int8) bool
+}
+
+type balancePreauthorizationContextRequirement interface {
+	RequiresPreauthorizationForContext(ctx context.Context, billingType int8) bool
+}
+
+func requiresGatewayPreauthorization(ctx context.Context, preauthorizer balancePreauthorizer, billingType int8) bool {
+	if ctxReq, ok := preauthorizer.(balancePreauthorizationContextRequirement); ok {
+		return ctxReq.RequiresPreauthorizationForContext(ctx, billingType)
+	}
+	if req, ok := preauthorizer.(balancePreauthorizationRequirement); ok {
+		return req.RequiresPreauthorization(billingType)
+	}
+	return true
 }
 
 func preauthorizeTextGatewayRequest(
@@ -61,8 +79,7 @@ func preauthorizeTextGatewayRequestWithID(
 		return nil, nil
 	}
 	billingType := service.BalancePreauthorizationBillingType(apiKey, subscription)
-	if requirement, ok := preauthorizer.(balancePreauthorizationRequirement); ok &&
-		!requirement.RequiresPreauthorization(billingType) {
+	if !requiresGatewayPreauthorization(ctx, preauthorizer, billingType) {
 		return nil, nil
 	}
 	userID := apiKey.UserID
@@ -82,6 +99,7 @@ func preauthorizeTextGatewayRequestWithID(
 		RequestID:                 reqID,
 		APIKeyID:                  apiKey.ID,
 		UserID:                    userID,
+		TeamID:                    apiKey.TeamID,
 		AuthorizationFingerprint:  payloadHash,
 		BillingType:               billingType,
 		BillableInputBytes:        len(body),
@@ -113,8 +131,7 @@ func preauthorizeFixedAmountGatewayRequest(
 	if billingType != service.BillingTypeBalance {
 		return nil, nil
 	}
-	if requirement, ok := preauthorizer.(balancePreauthorizationRequirement); ok &&
-		!requirement.RequiresPreauthorization(billingType) {
+	if !requiresGatewayPreauthorization(ctx, preauthorizer, billingType) {
 		return nil, nil
 	}
 	fixed, ok := preauthorizer.(balanceFixedAmountPreauthorizer)
@@ -132,6 +149,9 @@ func preauthorizeFixedAmountGatewayRequest(
 	payloadHash := service.HashUsageRequestPayload(body)
 	if payloadHash == "" {
 		payloadHash = service.HashUsageRequestPayload([]byte(reqID))
+	}
+	if teamFixed, ok := preauthorizer.(balanceFixedAmountTeamPreauthorizer); ok && apiKey.TeamID != nil && *apiKey.TeamID > 0 {
+		return teamFixed.PreauthorizeFixedAmountForTeam(ctx, reqID, apiKey.ID, userID, apiKey.TeamID, payloadHash, holdAmount)
 	}
 	return fixed.PreauthorizeFixedAmount(ctx, reqID, apiKey.ID, userID, payloadHash, holdAmount)
 }
@@ -169,8 +189,7 @@ func preauthorizePerRequestGatewayRequest(
 		return nil, nil
 	}
 	billingType := service.BalancePreauthorizationBillingType(apiKey, subscription)
-	if requirement, ok := preauthorizer.(balancePreauthorizationRequirement); ok &&
-		!requirement.RequiresPreauthorization(billingType) {
+	if !requiresGatewayPreauthorization(ctx, preauthorizer, billingType) {
 		return nil, nil
 	}
 	userID := apiKey.UserID
@@ -182,6 +201,7 @@ func preauthorizePerRequestGatewayRequest(
 		RequestID:                service.ResolveBalancePreauthorizationRequestID(ctx),
 		APIKeyID:                 apiKey.ID,
 		UserID:                   userID,
+		TeamID:                   apiKey.TeamID,
 		AuthorizationFingerprint: payloadHash,
 		BillingType:              billingType,
 		EstimateKind:             service.PreauthorizationEstimatePerRequest,

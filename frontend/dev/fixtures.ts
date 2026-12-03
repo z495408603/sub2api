@@ -48,6 +48,7 @@ export function createFixtures(now = new Date()) {
     role: 'user', status: 'active', balance: 128.64, concurrency: 8,
     allowed_groups: null, balance_notify_enabled: false, balance_notify_threshold: null,
     balance_notify_extra_emails: [], owns_subsite: true, owned_subsite_id: 101,
+    subsite_bonus_balance: 15,
     created_at: timestamp, updated_at: timestamp,
   }
   const groups: Group[] = [
@@ -57,6 +58,8 @@ export function createFixtures(now = new Date()) {
   ].map(([name, platform], i) => ({
     id: i + 1, name, platform: platform as Group['platform'], description: '本地生成的演示分组',
     rate_multiplier: 1, is_exclusive: false, status: 'active', subscription_type: i < 3 ? 'subscription' : 'standard',
+    is_self_operated: i === 4,
+    self_operated_funding_mode: i === 4 ? 'bonus_only' : null,
     daily_reset_mode: i === 1 ? 'anchored_24h' : 'calendar',
     daily_limit_usd: i < 3 ? 12 + i * 4 : null, weekly_limit_usd: i < 3 ? 60 + i * 20 : null,
     monthly_limit_usd: i < 3 ? 180 + i * 60 : null,
@@ -220,6 +223,7 @@ function createAdminFixtures(now: Date, groups: Group[], sourceKeys: ApiKey[], s
     model_routing: null,
     model_routing_enabled: false,
     save_response_msg_id: group.platform === 'anthropic',
+    redact_upstream_errors: group.platform === 'openai',
     mcp_xml_inject: false,
     account_count: 3,
     active_account_count: index === 3 ? 2 : 3,
@@ -571,7 +575,7 @@ function createPageFixtures(now: Date, user: User, groups: Group[]) {
       description: '包含健康与慢响应案例，方便验收状态和价格展示。',
       platforms: [
         { platform: 'gemini', groups: [groups[2]].map(group => ({ ...group, is_exclusive: true })), supported_models: [{ name: 'gemini-2.5-pro', platform: 'gemini', pricing: tokenPricing(1.25, 10) }] },
-        { platform: 'deepseek', groups: [groups[4]].map(group => ({ ...group, is_exclusive: false })), supported_models: [{ name: 'deepseek-chat', platform: 'deepseek', pricing: tokenPricing(0.27, 1.1) }] },
+        { platform: 'deepseek', groups: [groups[4]].map(group => ({ ...group, is_exclusive: false, is_self_operated: true, self_operated_funding_mode: 'bonus_only' as const })), supported_models: [{ name: 'deepseek-chat', platform: 'deepseek', pricing: tokenPricing(0.27, 1.1) }] },
       ],
     },
   ]
@@ -831,4 +835,6 @@ export const settings: PublicSettings = {
   available_channels_enabled: true,
   model_plaza_enabled: true, model_plaza_require_auth: false, plugin_management_enabled: false,
   service_quota_enabled: false, affiliate_enabled: true, allow_user_view_error_requests: true,
+  subsite_self_apply_enabled: true,
+  teams_enabled: true,
 }

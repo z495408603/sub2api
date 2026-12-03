@@ -65,6 +65,21 @@
               @keyup.enter="handleSubmitRegistration"
             />
           </div>
+          <div v-else-if="affiliateEnabled">
+            <label class="input-label">
+              {{ t('auth.invitationCodeLabel') }}
+              <span class="ml-1 text-xs font-normal text-muted">({{ t('common.optional') }})</span>
+            </label>
+            <input
+              v-model="affiliateCodeInput"
+              data-testid="oauth-complete-aff-code"
+              type="text"
+              class="input w-full"
+              :placeholder="t('auth.invitationCodePlaceholder')"
+              :disabled="isSubmitting"
+              @keyup.enter="handleSubmitRegistration"
+            />
+          </div>
           <p v-if="registrationError" class="text-sm text-error">
             {{ registrationError }}
           </p>
@@ -219,7 +234,7 @@ import {
   type OAuthTokenResponse
 } from '@/api/auth'
 import { passkeyAPI } from '@/api/passkey'
-import type { TotpLoginResponse } from '@/types'
+import type { AuthResponse, TotpLoginResponse } from '@/types'
 import {
   clearAllAffiliateReferralCodes,
   loadOAuthAffiliateCode,
@@ -228,10 +243,12 @@ import {
 import {
   completeSubsiteHandoffIfNeeded,
   consumeOAuthFragment,
+  hasSubsiteHandoffTarget,
   maybePerformSubsiteHandoff,
   type SubsiteHandoffPayload
 } from '@/utils/oauthCallback'
 import { sanitizeInternalRedirectPath } from '@/utils/url'
+import { resolveOAuthFragmentSecurityError } from '@/utils/subsiteSecurityErrors'
 
 const route = useRoute()
 const router = useRouter()
@@ -247,6 +264,8 @@ const registrationEmail = ref('')
 const password = ref('')
 const confirmPassword = ref('')
 const invitationCode = ref('')
+const affiliateCodeInput = ref(loadOAuthAffiliateCode())
+const affiliateEnabled = computed(() => appStore.cachedPublicSettings?.affiliate_enabled === true)
 const registrationError = ref('')
 const pendingProvider = ref<'github' | 'google'>('github')
 const redirectTo = ref('/dashboard')
@@ -383,7 +402,9 @@ async function handleSubmitTotpChallenge() {
 
   isSubmitting.value = true
   try {
-    const response = await authStore.login2FA(totpTempToken.value, code)
+    const response = pendingSubsiteDomain.value
+      ? await authStore.login2FA(totpTempToken.value, code, undefined, undefined, { skipPersist: true })
+      : await authStore.login2FA(totpTempToken.value, code)
     if (response && isTotp2FARequired(response)) {
       applyTotpChallenge(response as TotpLoginResponse)
       return
@@ -392,7 +413,7 @@ async function handleSubmitTotpChallenge() {
       window.sessionStorage.removeItem(EMAIL_OAUTH_PENDING_PROVIDER_KEY)
     }
     clearAllAffiliateReferralCodes()
-    if (pendingSubsiteDomain.value) {
+    if (pendingSubsiteDomain.value || hasSubsiteHandoffTarget(response as SubsiteHandoffPayload)) {
       try {
         if (
           await completeSubsiteHandoffIfNeeded(response as SubsiteHandoffPayload, {
@@ -410,6 +431,9 @@ async function handleSubmitTotpChallenge() {
           authStore.clearAuth({ preservePendingAuthSession: true })
         }
         throw handoffErr
+      }
+      if (pendingSubsiteDomain.value && response && typeof authStore.setAuthFromResponse === 'function') {
+        authStore.setAuthFromResponse(response as AuthResponse)
       }
     }
     appStore.showSuccess(t('auth.loginSuccess'))
@@ -436,11 +460,14 @@ async function handlePasskeyFactorVerify() {
   passkeyVerifying.value = true
   try {
     const credential = await passkeyAPI.acceptLoginChallenge(passkeyOptions.value)
-    const completion = await login2FAPasskeyFinish({
+    const passkeyRequest = {
       temp_token: totpTempToken.value,
       session_token: passkeySessionToken.value,
       credential
-    })
+    }
+    const completion = pendingSubsiteDomain.value
+      ? await login2FAPasskeyFinish(passkeyRequest, { skipPersist: true })
+      : await login2FAPasskeyFinish(passkeyRequest)
     await finalizeTokenResponse(completion, redirectTo.value)
   } catch (e: unknown) {
     const fallback =
@@ -580,7 +607,7 @@ async function handleSubmitRegistration() {
   try {
     const payload: { password: string; invitation_code?: string; aff_code?: string } = {
       password: password.value,
-      ...oauthAffiliatePayload(loadOAuthAffiliateCode())
+      ...oauthAffiliatePayload(affiliateCodeInput.value.trim() || loadOAuthAffiliateCode())
     }
     if (invitationRequired.value) {
       payload.invitation_code = code
@@ -626,7 +653,10 @@ onMounted(async () => {
     params.get('error_description') || params.get('error_message') || ''
 
   if (fragmentError) {
-    callbackError.value = fragmentErrorDescription || fragmentError
+    callbackError.value =
+      resolveOAuthFragmentSecurityError(fragmentError, fragmentErrorDescription, t) ||
+      fragmentErrorDescription ||
+      fragmentError
     invalidCallback.value = true
     return
   }

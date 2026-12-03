@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -277,6 +278,11 @@ func extractUpstreamErrorMessage(body []byte) string {
 		return m
 	}
 
+	// 字符串 error 风格：{"error":"Overloaded"}
+	if errVal := gjson.GetBytes(body, "error"); errVal.Type == gjson.String && strings.TrimSpace(errVal.Str) != "" {
+		return errVal.Str
+	}
+
 	// ChatGPT 内部 API 风格：{"detail":"..."}
 	if d := gjson.GetBytes(body, "detail").String(); strings.TrimSpace(d) != "" {
 		return d
@@ -284,6 +290,55 @@ func extractUpstreamErrorMessage(body []byte) string {
 
 	// 兜底：尝试顶层 message
 	return gjson.GetBytes(body, "message").String()
+}
+
+// IsPassthroughJSONErrorBody reports whether body is a valid JSON object
+// suitable for verbatim passthrough on unredacted Anthropic passthrough errors
+// (excluding empty bodies, plain text, and proxy/WAF HTML error pages).
+func IsPassthroughJSONErrorBody(body []byte) bool {
+	return isPassthroughJSONErrorBody(body)
+}
+
+func isPassthroughJSONErrorBody(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return false
+	}
+	return gjson.ValidBytes(trimmed)
+}
+
+// ResolvePassthroughJSONContentType returns a safe JSON Content-Type header
+// preserved from upstream headers, defaulting to "application/json".
+func ResolvePassthroughJSONContentType(headers http.Header) string {
+	if headers != nil {
+		if ct := strings.TrimSpace(headers.Get("Content-Type")); ct != "" && !strings.ContainsAny(ct, "\r\n") {
+			mediaType, _, err := mime.ParseMediaType(ct)
+			if err == nil && (mediaType == "application/json" ||
+				(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json"))) {
+				return ct
+			}
+		}
+	}
+	return "application/json"
+}
+
+func canPassthroughRawAnthropicError(c *gin.Context, account *Account, statusCode int, body []byte) bool {
+	if account == nil || !account.IsAnthropicAPIKeyPassthroughEnabled() {
+		return false
+	}
+	if statusCode < http.StatusBadRequest || statusCode > 599 {
+		return false
+	}
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		return false
+	}
+	if ContextShouldRedactUpstreamErrors(c) {
+		return false
+	}
+	if IsUpstreamFinancialError(statusCode, body) || IsUpstreamRequestBodyBudgetExhausted(body) {
+		return false
+	}
+	return isPassthroughJSONErrorBody(body)
 }
 
 const upstreamBillingAccountFrozenRefCode int64 = 400901
@@ -452,8 +507,8 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 	logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (non-retryable): Account=%d(%s) Status=%d RequestID=%s Body=%s",
 		account.ID, account.Name, resp.StatusCode, resp.Header.Get("x-request-id"), truncateString(string(body), 1000))
 
-	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
-	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
+	rawUpstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
+	upstreamMsg := sanitizeUpstreamErrorMessage(rawUpstreamMsg)
 
 	// Print a compact upstream request fingerprint when we hit the Claude Code OAuth
 	// credential scope error. This avoids requiring env-var tweaks in a fixed deploy.
@@ -501,7 +556,12 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		}
 	}
 	if shouldDisable {
-		return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body}
+		return nil, &UpstreamFailoverError{
+			StatusCode:           resp.StatusCode,
+			ResponseBody:         body,
+			ResponseHeaders:      resp.Header.Clone(),
+			AnthropicPassthrough: account != nil && account.IsAnthropicAPIKeyPassthroughEnabled(),
+		}
 	}
 
 	MarkResponseCommitted(c)
@@ -532,7 +592,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 			"type": "error",
 			"error": gin.H{
 				"type":    errType,
-				"message": ClientUpstreamErrorMessage(errMsg),
+				"message": ClientUpstreamErrorMessageForContext(c, errMsg),
 			},
 		})
 
@@ -544,6 +604,20 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 			return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
 		}
 		return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, summary)
+	}
+	if canPassthroughRawAnthropicError(c, account, resp.StatusCode, body) {
+		copySafeRetryAfterHeader(c, resp.Header)
+		s.WriteAnthropicPassthroughErrorHeaders(c, c.Writer.Header(), resp.Header)
+		contentType := ResolvePassthroughJSONContentType(resp.Header)
+		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
+		summary := upstreamMsg
+		if summary == "" {
+			summary = truncateForLog(body, 512)
+		}
+		if summary == "" {
+			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
+		}
+		return nil, fmt.Errorf("upstream error: %d message=%s", resp.StatusCode, summary)
 	}
 	if resp.StatusCode == http.StatusUnprocessableEntity && !isOpenAIDeterministicClientErrorMessage("", body) {
 		c.JSON(http.StatusBadGateway, gin.H{"type": "error", "error": gin.H{
@@ -558,7 +632,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 
 	switch resp.StatusCode {
 	case 400:
-		c.Data(http.StatusBadRequest, "application/json", sanitizeClientUpstreamErrorBody(http.StatusBadRequest, body))
+		c.Data(http.StatusBadRequest, "application/json", sanitizeClientUpstreamErrorBodyForContext(c, http.StatusBadRequest, body))
 		summary := upstreamMsg
 		if summary == "" {
 			summary = truncateForLog(body, 512)
@@ -568,9 +642,15 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		}
 		return nil, fmt.Errorf("upstream error: %d message=%s", resp.StatusCode, summary)
 	default:
-		statusCode, errType, _, errMsg = WrapUpstreamErrorForClient(resp.StatusCode, body)
-		if strings.TrimSpace(upstreamMsg) != "" {
-			errMsg = upstreamMsg
+		statusCode, errType, _, errMsg = WrapUpstreamErrorForClientWithContext(c, resp.StatusCode, body)
+		if !IsUpstreamFinancialError(resp.StatusCode, body) && !IsUpstreamRequestBodyBudgetExhausted(body) {
+			if ContextShouldRedactUpstreamErrors(c) {
+				if strings.TrimSpace(upstreamMsg) != "" {
+					errMsg = upstreamMsg
+				}
+			} else if rawUpstreamMsg != "" {
+				errMsg = rawUpstreamMsg
+			}
 		}
 	}
 
@@ -578,7 +658,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		"type": "error",
 		"error": gin.H{
 			"type":    errType,
-			"message": ClientUpstreamErrorMessage(errMsg),
+			"message": ClientUpstreamErrorMessageForContext(c, errMsg),
 		},
 	})
 
@@ -603,6 +683,9 @@ func (s *GatewayService) handleRetryExhaustedSideEffects(ctx context.Context, re
 }
 
 func (s *GatewayService) handleFailoverSideEffects(ctx context.Context, resp *http.Response, account *Account, requestedModel ...string) {
+	if s.rateLimitService == nil {
+		return
+	}
 	body, _ := s.readUpstreamErrorBody(resp)
 	if len(requestedModel) > 0 {
 		s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, requestedModel[0])
@@ -671,6 +754,8 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 		)
 	}
 
+	copySafeRetryAfterHeader(c, resp.Header)
+
 	if status, errType, errMsg, matched := applyErrorPassthroughRule(
 		c,
 		account.Platform,
@@ -684,7 +769,7 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 			"type": "error",
 			"error": gin.H{
 				"type":    errType,
-				"message": ClientUpstreamErrorMessage(errMsg),
+				"message": ClientUpstreamErrorMessageForContext(c, errMsg),
 			},
 		})
 
@@ -698,12 +783,30 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 		return nil, fmt.Errorf("upstream error: %d (retries exhausted, passthrough rule matched) message=%s", resp.StatusCode, summary)
 	}
 
-	// 返回统一的重试耗尽错误响应
-	c.JSON(http.StatusBadGateway, gin.H{
+	if canPassthroughRawAnthropicError(c, account, resp.StatusCode, respBody) {
+		s.WriteAnthropicPassthroughErrorHeaders(c, c.Writer.Header(), resp.Header)
+		contentType := ResolvePassthroughJSONContentType(resp.Header)
+		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, respBody))
+		if upstreamMsg == "" {
+			return nil, fmt.Errorf("upstream error: %d (retries exhausted)", resp.StatusCode)
+		}
+		return nil, fmt.Errorf("upstream error: %d (retries exhausted) message=%s", resp.StatusCode, upstreamMsg)
+	}
+
+	// 重试耗尽：返回最后一次上游重试的真实状态码与错误消息（401/403 仍折为 502 防误导客户端鉴权）
+	statusCode, errType, _, errMsg := WrapUpstreamErrorForClientWithContext(c, resp.StatusCode, respBody)
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		if strings.TrimSpace(errMsg) == "" || strings.EqualFold(errMsg, "Forbidden") {
+			errMsg = "Upstream request failed"
+		}
+		statusCode = http.StatusBadGateway
+		errType = "upstream_error"
+	}
+	c.JSON(statusCode, gin.H{
 		"type": "error",
 		"error": gin.H{
-			"type":    "upstream_error",
-			"message": "Upstream request failed after retries",
+			"type":    errType,
+			"message": ClientUpstreamErrorMessageForContext(c, errMsg),
 		},
 	})
 
@@ -711,6 +814,36 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 		return nil, fmt.Errorf("upstream error: %d (retries exhausted)", resp.StatusCode)
 	}
 	return nil, fmt.Errorf("upstream error: %d (retries exhausted) message=%s", resp.StatusCode, upstreamMsg)
+}
+
+func copySafeRetryAfterHeader(c *gin.Context, headers http.Header) {
+	if c == nil || headers == nil {
+		return
+	}
+	retryAfter := strings.TrimSpace(headers.Get("Retry-After"))
+	if retryAfter == "" || len(retryAfter) > 128 || strings.ContainsAny(retryAfter, "\r\n") || !isSafeRetryAfterValue(retryAfter) {
+		return
+	}
+	c.Header("Retry-After", retryAfter)
+}
+
+func isSafeRetryAfterValue(value string) bool {
+	digitsOnly := true
+	for _, char := range value {
+		if char < '0' || char > '9' {
+			digitsOnly = false
+			break
+		}
+	}
+	if digitsOnly {
+		seconds, err := strconv.ParseUint(value, 10, 32)
+		return err == nil && seconds <= uint64((7*24*time.Hour)/time.Second)
+	}
+	retryAt, err := http.ParseTime(value)
+	if err != nil {
+		return false
+	}
+	return !retryAt.After(time.Now().Add(7 * 24 * time.Hour))
 }
 
 // streamingResult 流式响应结果
@@ -1391,28 +1524,28 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 
 		patch := &sseUsagePatch{}
 		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok {
-			patch.outputTokens = v
+			patch.outputTokens = clampNonNegativeInt(v)
 			patch.hasOutputTokens = true
 		}
 		patch.hasInputTokens = true
 		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok {
-			patch.inputTokens = v
+			patch.inputTokens = clampNonNegativeInt(v)
 		}
 		patch.hasCacheCreationInput = true
 		if v, ok := parseSSEUsageInt(usageObj["cache_creation_input_tokens"]); ok {
-			patch.cacheCreationInputTokens = v
+			patch.cacheCreationInputTokens = clampNonNegativeInt(v)
 		}
 		patch.hasCacheReadInput = true
 		if v, ok := parseSSEUsageInt(usageObj["cache_read_input_tokens"]); ok {
-			patch.cacheReadInputTokens = v
+			patch.cacheReadInputTokens = clampNonNegativeInt(v)
 		}
 		if cc, ok := usageObj["cache_creation"].(map[string]any); ok {
 			if v, exists := parseSSEUsageInt(cc["ephemeral_5m_input_tokens"]); exists {
-				patch.cacheCreation5mTokens = v
+				patch.cacheCreation5mTokens = clampNonNegativeInt(v)
 				patch.hasCacheCreation5m = true
 			}
 			if v, exists := parseSSEUsageInt(cc["ephemeral_1h_input_tokens"]); exists {
-				patch.cacheCreation1hTokens = v
+				patch.cacheCreation1hTokens = clampNonNegativeInt(v)
 				patch.hasCacheCreation1h = true
 			}
 		}
@@ -1443,35 +1576,38 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 		// must keep the message_start input, otherwise the whole
 		// uncached-input bucket disappears from billing.
 		hasPositiveInputUsage := sseDeltaReportsPositiveInputUsage(usageObj)
-		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok {
-			if v != 0 || sseDeltaReportsPositiveCacheUsage(usageObj) {
+		if raw, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok {
+			v := clampNonNegativeInt(raw)
+			if v != 0 || (raw == 0 && sseDeltaReportsPositiveCacheUsage(usageObj)) {
 				patch.inputTokens = v
 				patch.hasInputTokens = true
 			}
 		}
 		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok {
-			patch.outputTokens = v
+			patch.outputTokens = clampNonNegativeInt(v)
 			patch.hasOutputTokens = true
 		}
-		if v, ok := parseSSEUsageInt(usageObj["cache_creation_input_tokens"]); ok {
-			if v != 0 || hasPositiveInputUsage {
+		if raw, ok := parseSSEUsageInt(usageObj["cache_creation_input_tokens"]); ok {
+			v := clampNonNegativeInt(raw)
+			if v != 0 || (raw == 0 && hasPositiveInputUsage) {
 				patch.cacheCreationInputTokens = v
 				patch.hasCacheCreationInput = true
 			}
 		}
-		if v, ok := parseSSEUsageInt(usageObj["cache_read_input_tokens"]); ok {
-			if v != 0 || hasPositiveInputUsage {
+		if raw, ok := parseSSEUsageInt(usageObj["cache_read_input_tokens"]); ok {
+			v := clampNonNegativeInt(raw)
+			if v != 0 || (raw == 0 && hasPositiveInputUsage) {
 				patch.cacheReadInputTokens = v
 				patch.hasCacheReadInput = true
 			}
 		}
 		if cc, ok := usageObj["cache_creation"].(map[string]any); ok {
 			if v, exists := parseSSEUsageInt(cc["ephemeral_5m_input_tokens"]); exists {
-				patch.cacheCreation5mTokens = v
+				patch.cacheCreation5mTokens = clampNonNegativeInt(v)
 				patch.hasCacheCreation5m = true
 			}
 			if v, exists := parseSSEUsageInt(cc["ephemeral_1h_input_tokens"]); exists {
-				patch.cacheCreation1hTokens = v
+				patch.cacheCreation1hTokens = clampNonNegativeInt(v)
 				patch.hasCacheCreation1h = true
 			}
 		}
@@ -1756,9 +1892,10 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	cc5m := gjson.GetBytes(body, "usage.cache_creation.ephemeral_5m_input_tokens")
 	cc1h := gjson.GetBytes(body, "usage.cache_creation.ephemeral_1h_input_tokens")
 	if cc5m.Exists() || cc1h.Exists() {
-		response.Usage.CacheCreation5mTokens = int(cc5m.Int())
-		response.Usage.CacheCreation1hTokens = int(cc1h.Int())
+		response.Usage.CacheCreation5mTokens = clampNonNegativeInt(int(cc5m.Int()))
+		response.Usage.CacheCreation1hTokens = clampNonNegativeInt(int(cc1h.Int()))
 	}
+	clampNonNegativeClaudeUsage(&response.Usage)
 
 	// 兼容 Kimi cached_tokens → cache_read_input_tokens
 	if response.Usage.CacheReadInputTokens == 0 {
@@ -1802,7 +1939,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	body = reverseToolNamesIfPresent(c, body)
 
 	// 写入响应
-	c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBody(resp.StatusCode, body))
+	c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 	s.rateLimitService.observeModelTransientSuccess(ctx, c, account, mappedModel, body)
 
 	return &anthropicNonStreamingResult{ClaudeUsage: &response.Usage, nonBillableUpstreamError: anthropicNonStreamingUpstreamError(body)}, nil

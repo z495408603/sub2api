@@ -9,6 +9,8 @@ import promptAudit from './promptAudit'
 import plugins from './plugins'
 import crypto from './crypto'
 import subsites from './subsites'
+import teams from './teams'
+import upstreamMonitor from './upstreamMonitor'
 
 const messages = {
   ...overview,
@@ -22,6 +24,8 @@ const messages = {
   ...plugins,
   ...crypto,
   ...subsites,
+  ...teams,
+  ...upstreamMonitor,
 }
 
 import groupCacheTest from './groupCacheTest'

@@ -50,9 +50,11 @@ var (
 )
 
 const (
-	maxNotifyEmails      = 3 // Maximum number of notification emails per user
-	maxInlineAvatarBytes = 100 * 1024
-	targetAvatarBytes    = 20 * 1024
+	maxNotifyEmails          = 3 // Maximum number of notification emails per user
+	maxInlineAvatarBytes     = 100 * 1024
+	targetAvatarBytes        = 20 * 1024
+	maxInlineAvatarDimension = 4096
+	maxInlineAvatarPixels    = 16_000_000
 
 	// User-level rate limiting for notify email verification codes
 	notifyCodeUserRateLimit  = 5
@@ -93,8 +95,22 @@ func isAllowedUserAvatarContentType(value string) bool {
 	return ok
 }
 
+func avatarMIMEForImageFormat(format string) (string, bool) {
+	switch format {
+	case "png":
+		return "image/png", true
+	case "jpeg":
+		return "image/jpeg", true
+	case "webp":
+		return "image/webp", true
+	default:
+		return "", false
+	}
+}
+
 // detectUserAvatarImageMIME 用真实字节判断图片类型，防止声明 image/png 但内容
-// 是 SVG/HTML 的伪造上传。只返回白名单内的 MIME。
+// 是 SVG/HTML 的伪造上传，并在真正解码像素前拦截超大宽高/总像素解压炸弹。
+// 只返回白名单内的 MIME。
 func detectUserAvatarImageMIME(decoded []byte) (string, error) {
 	if len(decoded) == 0 {
 		return "", ErrAvatarNotImage
@@ -103,16 +119,41 @@ func detectUserAvatarImageMIME(decoded []byte) (string, error) {
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 		return "", ErrAvatarNotImage
 	}
-	switch format {
-	case "png":
-		return "image/png", nil
-	case "jpeg":
-		return "image/jpeg", nil
-	case "webp":
-		return "image/webp", nil
-	default:
+	contentType, ok := avatarMIMEForImageFormat(format)
+	if !ok {
 		return "", ErrAvatarUnsupportedType
 	}
+	if cfg.Width > maxInlineAvatarDimension || cfg.Height > maxInlineAvatarDimension ||
+		int64(cfg.Width)*int64(cfg.Height) > maxInlineAvatarPixels {
+		return "", ErrAvatarTooLarge
+	}
+	return contentType, nil
+}
+
+// decodeValidatedInlineAvatar 先通过 DecodeConfig 校验白名单格式与像素上限，
+// 再做完整 image.Decode 验证，拒绝畸形/截断或头部伪造载荷。
+func decodeValidatedInlineAvatar(decoded []byte) (image.Image, string, error) {
+	contentType, err := detectUserAvatarImageMIME(decoded)
+	if err != nil {
+		return nil, "", err
+	}
+	src, decodedFormat, err := image.Decode(bytes.NewReader(decoded))
+	if err != nil || src == nil {
+		return nil, "", ErrAvatarInvalid
+	}
+	decodedMIME, ok := avatarMIMEForImageFormat(decodedFormat)
+	if !ok || decodedMIME != contentType {
+		return nil, "", ErrAvatarInvalid
+	}
+	srcBounds := src.Bounds()
+	if srcBounds.Empty() || srcBounds.Dx() <= 0 || srcBounds.Dy() <= 0 {
+		return nil, "", ErrAvatarInvalid
+	}
+	if srcBounds.Dx() > maxInlineAvatarDimension || srcBounds.Dy() > maxInlineAvatarDimension ||
+		int64(srcBounds.Dx())*int64(srcBounds.Dy()) > maxInlineAvatarPixels {
+		return nil, "", ErrAvatarTooLarge
+	}
+	return src, contentType, nil
 }
 
 // isSupportedStoredUserAvatar 判断库里读出的头像还能不能回给前端。
@@ -601,36 +642,36 @@ func (s *UserService) UnbindUserAuthProviderWithResult(ctx context.Context, user
 func (s *UserService) UpdateProfile(ctx context.Context, userID int64, req UpdateProfileRequest) (*User, error) {
 	if txRunner, ok := s.userRepo.(userProfileIdentityTxRunner); ok {
 		var (
-			updated        *User
-			oldConcurrency int
+			updated             *User
+			invalidateAuthCache bool
 		)
 		if err := txRunner.WithUserProfileIdentityTx(ctx, func(txCtx context.Context) error {
 			var err error
-			updated, oldConcurrency, err = s.updateProfile(txCtx, userID, req)
+			updated, invalidateAuthCache, err = s.updateProfile(txCtx, userID, req)
 			return err
 		}); err != nil {
 			return nil, err
 		}
-		if s.authCacheInvalidator != nil && updated != nil && updated.Concurrency != oldConcurrency {
+		if s.authCacheInvalidator != nil && updated != nil && invalidateAuthCache {
 			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
 		}
 		return updated, nil
 	}
 
-	updated, oldConcurrency, err := s.updateProfile(ctx, userID, req)
+	updated, invalidateAuthCache, err := s.updateProfile(ctx, userID, req)
 	if err != nil {
 		return nil, err
 	}
-	if s.authCacheInvalidator != nil && updated.Concurrency != oldConcurrency {
+	if s.authCacheInvalidator != nil && invalidateAuthCache {
 		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
 	}
 	return updated, nil
 }
 
-func (s *UserService) updateProfile(ctx context.Context, userID int64, req UpdateProfileRequest) (*User, int, error) {
+func (s *UserService) updateProfile(ctx context.Context, userID int64, req UpdateProfileRequest) (*User, bool, error) {
 	user, err := s.userRepo.GetByID(ctx, userID)
 	if err != nil {
-		return nil, 0, fmt.Errorf("get user: %w", err)
+		return nil, false, fmt.Errorf("get user: %w", err)
 	}
 	oldConcurrency := user.Concurrency
 
@@ -643,15 +684,15 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 		email := strings.TrimSpace(*req.Email)
 		// 邮箱变更同样受注册邮箱结构约束，防止绕开注册校验写入超长/特殊字符地址。
 		if err := ValidateRegistrationEmailFormat(email); err != nil {
-			return nil, oldConcurrency, err
+			return nil, false, err
 		}
 		// 检查新邮箱是否已被使用
 		exists, err := s.userRepo.ExistsByEmail(ctx, email)
 		if err != nil {
-			return nil, oldConcurrency, fmt.Errorf("check email exists: %w", err)
+			return nil, false, fmt.Errorf("check email exists: %w", err)
 		}
 		if exists && email != user.Email {
-			return nil, oldConcurrency, ErrEmailExists
+			return nil, false, ErrEmailExists
 		}
 		user.Email = email
 		fields.Email = true
@@ -663,11 +704,11 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 		// 或清空时不校验，避免历史用户被卡住，但清洗后的值仍会覆盖脏数据。
 		username, err := sanitizeUsernameInput(*req.Username, user.Username)
 		if err != nil {
-			return nil, oldConcurrency, err
+			return nil, false, err
 		}
 		if username != "" && username != user.Username {
 			if err := ValidateUsername(username); err != nil {
-				return nil, oldConcurrency, err
+				return nil, false, err
 			}
 		}
 		user.Username = username
@@ -677,7 +718,7 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 	if req.AvatarURL != nil {
 		avatar, err := s.SetAvatar(ctx, userID, *req.AvatarURL)
 		if err != nil {
-			return nil, oldConcurrency, err
+			return nil, false, err
 		}
 		applyUserAvatar(user, avatar)
 	}
@@ -701,10 +742,11 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 	}
 
 	if err := s.userRepo.Update(ctx, user, fields); err != nil {
-		return nil, oldConcurrency, fmt.Errorf("update user: %w", err)
+		return nil, false, fmt.Errorf("update user: %w", err)
 	}
 
-	return user, oldConcurrency, nil
+	invalidateAuthCache := user.Concurrency != oldConcurrency || fields.BalanceNotifySettings
+	return user, invalidateAuthCache, nil
 }
 
 func (s *UserService) SetAvatar(ctx context.Context, userID int64, raw string) (*UserAvatar, error) {
@@ -806,6 +848,9 @@ func normalizeInlineUserAvatarInput(raw string) (UpsertUserAvatarInput, error) {
 		return UpsertUserAvatarInput{}, ErrAvatarUnsupportedType
 	}
 
+	if len(encoded) > base64.StdEncoding.EncodedLen(maxInlineAvatarBytes) {
+		return UpsertUserAvatarInput{}, ErrAvatarTooLarge
+	}
 	decoded, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return UpsertUserAvatarInput{}, ErrAvatarInvalid
@@ -814,23 +859,20 @@ func normalizeInlineUserAvatarInput(raw string) (UpsertUserAvatarInput, error) {
 		return UpsertUserAvatarInput{}, ErrAvatarTooLarge
 	}
 
-	// 以真实字节为准覆盖声明类型：声明的 image/png 必须真的能按 PNG/JPEG/WebP
-	// 解码，否则拒绝（防止用 SVG/HTML 字节伪装成图片落库）。
-	contentType, err = detectUserAvatarImageMIME(decoded)
+	// 以真实字节为准覆盖声明类型，并对所有内联头像（包括 <= targetAvatarBytes）
+	// 执行受像素边界保护的完整 image.Decode 验证，防止解压炸弹 OOM 或畸形载荷落库。
+	src, contentType, err := decodeValidatedInlineAvatar(decoded)
 	if err != nil {
 		return UpsertUserAvatarInput{}, err
 	}
-	if contentType != declaredType {
-		raw = "data:" + contentType + ";base64," + encoded
-	}
 
 	if len(decoded) > targetAvatarBytes {
-		decoded, contentType, err = compressInlineAvatar(decoded)
+		decoded, contentType, err = compressDecodedInlineAvatar(src)
 		if err != nil {
 			return UpsertUserAvatarInput{}, err
 		}
-		raw = "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(decoded)
 	}
+	raw = "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(decoded)
 
 	sum := sha256.Sum256(decoded)
 	return UpsertUserAvatarInput{
@@ -842,16 +884,10 @@ func normalizeInlineUserAvatarInput(raw string) (UpsertUserAvatarInput, error) {
 	}, nil
 }
 
-func compressInlineAvatar(decoded []byte) ([]byte, string, error) {
-	// 解码同时校验真实图片类型：只能重压白名单内的格式。
-	if _, err := detectUserAvatarImageMIME(decoded); err != nil {
-		return nil, "", err
-	}
-	src, _, err := image.Decode(bytes.NewReader(decoded))
-	if err != nil {
+func compressDecodedInlineAvatar(src image.Image) ([]byte, string, error) {
+	if src == nil {
 		return nil, "", ErrAvatarInvalid
 	}
-
 	srcBounds := src.Bounds()
 	if srcBounds.Empty() {
 		return nil, "", ErrAvatarInvalid
@@ -1242,14 +1278,24 @@ func (s *UserService) ChangePassword(ctx context.Context, userID int64, req Chan
 
 // GetByID 根据ID获取用户（管理员功能）
 func (s *UserService) GetByID(ctx context.Context, id int64) (*User, error) {
+	user, err := s.GetByIDForAuth(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.hydrateUserAvatar(ctx, user); err != nil {
+		return nil, fmt.Errorf("get user avatar: %w", err)
+	}
+	return user, nil
+}
+
+// GetByIDForAuth loads the core user record and resolves TokenVersion for
+// authentication and step-up middleware without querying user_avatars.
+func (s *UserService) GetByIDForAuth(ctx context.Context, id int64) (*User, error) {
 	user, err := s.userRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("get user: %w", err)
 	}
 	normalizeLoadedUserTokenVersion(user)
-	if err := s.hydrateUserAvatar(ctx, user); err != nil {
-		return nil, fmt.Errorf("get user avatar: %w", err)
-	}
 	return user, nil
 }
 
@@ -1469,35 +1515,28 @@ func saveNotifyVerifyCode(ctx context.Context, cache EmailCache, email, code str
 
 // sendNotifyVerifyEmail builds and sends the verification email.
 func (s *UserService) sendNotifyVerifyEmail(ctx context.Context, emailService *EmailService, userID int64, email, code, locale string) error {
-	siteName := "Sub2API"
-	if s.settingRepo != nil {
-		if name, err := s.settingRepo.GetValue(ctx, SettingKeySiteName); err == nil && name != "" {
-			siteName = name
-		}
+	siteName := emailService.resolveSiteNameForUser(ctx, userID, s.settingRepo)
+	var notifSvc *NotificationEmailService
+	if emailService != nil {
+		notifSvc = emailService.notificationEmailService
 	}
-	if emailService.notificationEmailService != nil {
-		if err := emailService.notificationEmailService.Send(ctx, NotificationEmailSendInput{
-			Event:          NotificationEmailEventNotificationEmailVerifyCode,
-			Locale:         locale,
-			RecipientEmail: email,
-			RecipientName:  emailRecipientName(email),
-			UserID:         userID,
-			Variables: map[string]string{
-				"verification_code":  code,
-				"expires_in_minutes": strconv.Itoa(int(verifyCodeTTL / time.Minute)),
-			},
-		}); err == nil {
-			return nil
-		} else {
-			if !shouldFallbackNotificationEmail(err) {
-				return err
-			}
-			slog.Warn("template notification email verification failed; falling back to built-in body", "recipient_hash", notificationEmailHash(email), "err", err.Error())
-		}
-	}
-	subject := fmt.Sprintf("[%s] 通知邮箱验证码 / Notification Email Verification", siteName)
-	body := buildNotifyVerifyEmailBody(code, siteName)
-	return emailService.SendEmail(ctx, email, subject, body)
+	_, err := sendTemplatedOrFallbackEmail(ctx, emailService, notifSvc, NotificationEmailSendInput{
+		Event:          NotificationEmailEventNotificationEmailVerifyCode,
+		Locale:         locale,
+		RecipientEmail: email,
+		RecipientName:  emailRecipientName(email),
+		UserID:         userID,
+		Variables: map[string]string{
+			"verification_code":  code,
+			"expires_in_minutes": strconv.Itoa(int(verifyCodeTTL / time.Minute)),
+		},
+	}, templatedEmailFallback{
+		LogMsg: "template notification email verification failed; falling back to built-in body",
+		Build: func() (string, string) {
+			return fmt.Sprintf("[%s] 通知邮箱验证码 / Notification Email Verification", sanitizeEmailHeader(siteName)), buildNotifyVerifyEmailBody(code, siteName)
+		},
+	})
+	return err
 }
 
 // VerifyAndAddNotifyEmail verifies the code and adds the email to user's extra emails.

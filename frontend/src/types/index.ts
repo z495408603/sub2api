@@ -100,8 +100,10 @@ export interface User {
   balance_notify_extra_emails: NotifyEmailEntry[]
   subscriptions?: UserSubscription[] // User's active subscriptions
   subsite_id?: number | null
+  is_subsite_user?: boolean
   owns_subsite?: boolean
   owned_subsite_id?: number | null
+  subsite_bonus_balance?: number
   last_active_at?: string | null
   created_at: string
   updated_at: string
@@ -334,8 +336,11 @@ export interface PublicSettings {
   subsite_id?: number
   subsite_domain?: string
   oauth_broker_origin?: string
+  oauth_custom_providers?: string[]
   subsite_footer_text?: string
   subsite_contact_url?: string
+  subsite_self_apply_enabled?: boolean
+  teams_enabled?: boolean
 }
 
 export interface AuthResponse {
@@ -426,6 +431,7 @@ export interface Announcement {
 
 export interface UserAnnouncement {
   id: number
+  subsite_id?: number | null
   title: string
   content: string
   notify_mode: AnnouncementNotifyMode
@@ -702,6 +708,8 @@ export interface Group {
   is_new?: boolean
   launched_at?: string | null
   launch_rate?: number | null
+  is_self_operated?: boolean
+  self_operated_funding_mode?: 'bonus_only' | 'balance_only' | null
 }
 
 export interface GroupRecentRateChange {
@@ -732,6 +740,9 @@ export interface AdminGroup extends Group {
 
   // Claude 分组保存响应消息 ID（仅 anthropic 平台使用）
   save_response_msg_id?: boolean
+
+  // 上游错误脱敏打码开关（仅 OpenAI 分组默认开启）
+  redact_upstream_errors?: boolean
 
   // MCP XML 协议注入（仅 antigravity 平台使用）
   mcp_xml_inject: boolean
@@ -841,7 +852,7 @@ export interface ApiKey {
   route_mode?: 'none' | 'single' | 'smart'
   route_group_count?: number
   is_smart_routing?: boolean
-  status: 'active' | 'inactive' | 'quota_exhausted' | 'expired'
+  status: 'active' | 'inactive' | 'disabled' | 'quota_exhausted' | 'expired'
   ip_whitelist: string[]
   ip_blacklist: string[]
   last_used_at: string | null
@@ -954,12 +965,23 @@ export interface ApiKeyPasskeyVerificationTicket {
 export interface UserPersonalApiKeyStatus {
   exists: boolean
   key_prefix?: string
+  allow_api_key_write: boolean
   created_at?: string | null
   updated_at?: string | null
   last_used_at?: string | null
   last_used_ip?: string
   rate_limit_rpm: number
   write_rate_limit_rpm: number
+}
+
+export interface CreateUserPersonalApiKeyRequest {
+  verification?: ApiKeyVerificationPayload
+  allow_api_key_write?: boolean
+}
+
+export interface UpdateUserPersonalApiKeyPermissionsRequest {
+  allow_api_key_write: boolean
+  verification?: ApiKeyVerificationPayload
 }
 
 export interface CreateUserPersonalApiKeyResponse {
@@ -1105,6 +1127,7 @@ export interface CreateGroupRequest {
   profit_safety_buffer?: number
   claude_code_only?: boolean
   save_response_msg_id?: boolean
+  redact_upstream_errors?: boolean
   fallback_group_id?: number | null
   fallback_group_id_on_invalid_request?: number | null
   mcp_xml_inject?: boolean
@@ -1187,6 +1210,7 @@ export interface UpdateGroupRequest {
   profit_safety_buffer?: number
   claude_code_only?: boolean
   save_response_msg_id?: boolean
+  redact_upstream_errors?: boolean
   fallback_group_id?: number | null
   fallback_group_id_on_invalid_request?: number | null
   mcp_xml_inject?: boolean
@@ -1248,6 +1272,7 @@ export interface Proxy {
   quality_grade?: string
   quality_summary?: string
   quality_checked?: number
+  latency_checked_at?: string
   expires_at: string | null
   fallback_mode: 'none' | 'proxy' | 'direct'
   backup_proxy_id?: number | null
@@ -1281,6 +1306,8 @@ export interface ProxyQualityCheckResult {
   exit_ip?: string
   country?: string
   country_code?: string
+  region?: string
+  city?: string
   base_latency_ms?: number
   passed_count: number
   warn_count: number
@@ -1414,6 +1441,7 @@ export interface UpstreamBalanceData {
   // Account-level wallet balance, a different number from the key's remaining quota.
   wallet_balance?: number
   wallet_used?: number
+  wallet_unit?: string
   windows?: UpstreamBalanceWindow[]
   expires_at?: string
 }
@@ -1536,6 +1564,10 @@ export interface Account {
       credits?: { expires_at?: string }[]
     }
     auto_reset_credit_enabled?: boolean
+    auto_reset_credit_5h_disabled?: boolean
+    auto_reset_credit_7d_disabled?: boolean
+    auto_reset_credit_expiry_enabled?: boolean
+    auto_reset_credit_expiry_minutes?: number
     auto_reset_credit_5h_threshold?: number
     auto_reset_credit_7d_threshold?: number
     codex_auto_reset_credit_state?: {
@@ -2039,7 +2071,7 @@ export interface CodexSessionImportResult {
 
 // ==================== Usage & Redeem Types ====================
 
-export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation'
+export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation' | 'subsite_bonus'
 export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live' | 'claude_refusal'
 export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
 export type ImageSizeBreakdown = Record<string, number>
@@ -2054,6 +2086,8 @@ export interface UsageLog {
   client_request_id?: string | null
   response_msg_id?: string | null
   model: string
+  /** Final response model; only present for user rows when the channel enables expose_response_model. */
+  response_model?: string | null
   /** Conservatively associated semantic error; not a durable delivery outcome or wire status. */
   failure_status_code?: number | null
   service_tier?: string | null
@@ -2210,6 +2244,10 @@ export interface RedeemCode {
   notes?: string
   group_id?: number | null // 订阅类型专用
   validity_days?: number // 订阅类型专用
+  new_balance?: number // 余额兑换后后端权威账户余额
+  new_concurrency?: number // 并发兑换后后端权威账户并发
+  new_subsite_bonus_balance?: number // 分站赠金兑换后后端权威分站赠金余额
+  subsite_id?: number
   user?: User
   group?: Group // 关联的分组
 }
@@ -2547,6 +2585,7 @@ export interface UsageQueryParams {
   page_size?: number
   api_key_id?: number
   user_id?: number
+  team_id?: number | null
   account_id?: number
   group_id?: number
   model?: string
@@ -2563,6 +2602,8 @@ export interface UsageQueryParams {
   include_inflight?: boolean
   inflight_only?: boolean
   request_id?: string
+  cursor_mode?: boolean
+  cursor?: string
 }
 
 // ==================== Account Usage Statistics ====================
@@ -2800,6 +2841,8 @@ export interface TwoFactorPolicy {
   required_factors: string[]
   totp_enabled: boolean
   passkey_bound: boolean
+  /** 当前请求环境/域名下 Passkey 是否可用（未禁用且在 WebAuthn RP 允许范围内）。 */
+  passkey_enabled?: boolean
   step_up_enabled: boolean
   /** step-up 的满足规则：any = 已绑定因子任选其一即可（目前唯一取值；缺省表示后端较旧、没有声明）。 */
   step_up_mode?: 'any'

@@ -2,12 +2,14 @@ package handler
 
 import (
 	"log/slog"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/errgroup"
 )
 
 // ModelPlazaHandler 处理「模型广场」查询。
@@ -120,6 +122,8 @@ type modelPlazaGroup struct {
 	ToolRateMultiplier  float64 `json:"tool_rate_multiplier"`
 	// 分组是否启用长上下文阶梯计费；关闭时模型实付列只展示最低档/基础价。
 	LongContextPricingEnabled bool              `json:"long_context_pricing_enabled"`
+	IsSelfOperated            bool              `json:"is_self_operated,omitempty"`
+	SelfOperatedFundingMode   *string           `json:"self_operated_funding_mode,omitempty"`
 	Models                    []modelPlazaModel `json:"models"`
 	// QualityStatus 分组降智检测状态：healthy（近 1h 探测正常）/ suspect（降智占比≥50%）/
 	// unknown（未开启检测或无数据）；未开启检测的分组省略。
@@ -128,8 +132,9 @@ type modelPlazaGroup struct {
 
 // modelPlazaResponse 广场页响应。
 type modelPlazaResponse struct {
-	Description string            `json:"description"`
-	Groups      []modelPlazaGroup `json:"groups"`
+	Description          string            `json:"description"`
+	DescriptionIsSubsite bool              `json:"description_is_subsite,omitempty"`
+	Groups               []modelPlazaGroup `json:"groups"`
 }
 
 // Get 返回模型广场数据。
@@ -150,41 +155,97 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 		response.Unauthorized(c, "Authentication required")
 		return
 	}
+	if h.plazaService == nil {
+		response.NotFound(c, "Model plaza is not enabled")
+		return
+	}
 
-	groups, err := h.plazaService.ListGroups(c.Request.Context())
-	if err != nil {
+	var (
+		groups               []service.PlazaGroup
+		allowedGroups        map[int64]struct{}
+		restrictPublicGroups bool
+		userRates            map[int64]float64
+		qualityStatuses      map[int64]*service.GroupQualityStatus
+	)
+	g, gctx := errgroup.WithContext(c.Request.Context())
+	g.Go(func() error {
+		res, loadErr := h.plazaService.ListGroups(gctx)
+		if loadErr != nil {
+			return loadErr
+		}
+		groups = res
+		return nil
+	})
+	if authed && h.apiKeyService != nil {
+		g.Go(func() error {
+			// 可见性数据拿不到时不能静默降级成匿名视图（会错漏专属分组），直接报错。
+			allowed, restrict, loadErr := h.apiKeyService.GetUserGroupVisibility(gctx, subject.UserID)
+			if loadErr != nil {
+				return loadErr
+			}
+			allowedGroups = allowed
+			restrictPublicGroups = restrict
+			return nil
+		})
+		g.Go(func() error {
+			rates, loadErr := h.apiKeyService.GetUserGroupRates(gctx, subject.UserID)
+			if loadErr != nil {
+				// 专属倍率仅是展示增强，失败降级为分组默认倍率。
+				slog.Warn("model_plaza_user_rates_failed", "error", loadErr, "user_id", subject.UserID)
+				return nil
+			}
+			userRates = rates
+			return nil
+		})
+	}
+	if h.gqcService != nil {
+		g.Go(func() error {
+			// 降智检测状态仅是展示增强；服务未注入或查询失败时降级为不带徽章。
+			statuses, loadErr := h.gqcService.ListGroupStatuses(gctx)
+			if loadErr != nil {
+				slog.Warn("model_plaza_quality_statuses_failed", "error", loadErr)
+				return nil
+			}
+			qualityStatuses = statuses
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	// allowedGroups == nil 表示匿名；登录用户恒为非 nil（可能为空集合）。
-	var allowedGroups map[int64]struct{}
-	var restrictPublicGroups bool
-	var userRates map[int64]float64
-	if authed {
-		allowedGroups, restrictPublicGroups, err = h.apiKeyService.GetUserGroupVisibility(c.Request.Context(), subject.UserID)
-		if err != nil {
-			// 可见性数据拿不到时不能静默降级成匿名视图（会错漏专属分组），直接报错。
-			response.ErrorFrom(c, err)
-			return
-		}
-		userRates, err = h.apiKeyService.GetUserGroupRates(c.Request.Context(), subject.UserID)
-		if err != nil {
-			// 专属倍率仅是展示增强，失败降级为分组默认倍率。
-			slog.Warn("model_plaza_user_rates_failed", "error", err, "user_id", subject.UserID)
-			userRates = nil
-		}
-	}
-
 	visible := filterPlazaVisibleGroups(groups, allowedGroups, restrictPublicGroups)
-
-	// 降智检测状态仅是展示增强；服务未注入或查询失败时降级为不带徽章。
-	var qualityStatuses map[int64]*service.GroupQualityStatus
-	if h.gqcService != nil {
-		qualityStatuses, err = h.gqcService.ListGroupStatuses(c.Request.Context())
-		if err != nil {
-			slog.Warn("model_plaza_quality_statuses_failed", "error", err)
-			qualityStatuses = nil
+	description := rt.Description
+	descriptionIsSubsite := false
+	tenant, _ := service.SubsiteTenantFromContext(c.Request.Context())
+	if h.apiKeyService != nil {
+		var userID int64
+		if authed {
+			userID = subject.UserID
+		}
+		visible, userRates = h.apiKeyService.FilterAndOverlaySubsitePlazaGroups(
+			c.Request.Context(),
+			userID,
+			tenant,
+			visible,
+			allowedGroups,
+			userRates,
+		)
+		if customDesc, ok := h.apiKeyService.ResolveSubsitePlazaDescription(c.Request.Context(), userID, tenant); ok {
+			description = customDesc
+			descriptionIsSubsite = true
+		} else if h.apiKeyService.IsSubsiteScopedPlazaView(c.Request.Context(), userID, tenant) {
+			// Active subsite or subsite-attributed user with empty subsite description
+			// must NEVER fall back to main-site Model Plaza copy (which may contain main brand/URLs).
+			description = ""
+		}
+	} else if tenant != nil && tenant.IsActive() {
+		if strings.TrimSpace(tenant.ModelPlazaDescription) != "" {
+			description = tenant.ModelPlazaDescription
+			descriptionIsSubsite = true
+		} else {
+			description = ""
 		}
 	}
 
@@ -193,8 +254,9 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 		out = append(out, toModelPlazaGroupDTO(&visible[i], userRates, qualityStatuses))
 	}
 	response.Success(c, modelPlazaResponse{
-		Description: rt.Description,
-		Groups:      out,
+		Description:          description,
+		DescriptionIsSubsite: descriptionIsSubsite,
+		Groups:               out,
 	})
 }
 
@@ -206,24 +268,41 @@ func (h *ModelPlazaHandler) AdminGet(c *gin.Context) {
 		response.NotFound(c, "Model plaza service is not available")
 		return
 	}
-	groups, err := h.plazaService.ListGroups(c.Request.Context())
-	if err != nil {
+	var (
+		groups          []service.PlazaGroup
+		qualityStatuses map[int64]*service.GroupQualityStatus
+	)
+	g, gctx := errgroup.WithContext(c.Request.Context())
+	g.Go(func() error {
+		res, loadErr := h.plazaService.ListGroups(gctx)
+		if loadErr != nil {
+			return loadErr
+		}
+		groups = res
+		return nil
+	})
+	if h.gqcService != nil {
+		g.Go(func() error {
+			// 降智检测状态仅是展示增强；查询失败时降级为不带徽章。
+			statuses, loadErr := h.gqcService.ListGroupStatuses(gctx)
+			if loadErr != nil {
+				slog.Warn("admin_model_plaza_quality_statuses_failed", "error", loadErr)
+				return nil
+			}
+			qualityStatuses = statuses
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	// 降智检测状态仅是展示增强；查询失败时降级为不带徽章。
-	var qualityStatuses map[int64]*service.GroupQualityStatus
-	if h.gqcService != nil {
-		qualityStatuses, err = h.gqcService.ListGroupStatuses(c.Request.Context())
-		if err != nil {
-			slog.Warn("admin_model_plaza_quality_statuses_failed", "error", err)
-			qualityStatuses = nil
-		}
-	}
-
 	out := make([]modelPlazaGroup, 0, len(groups))
 	for i := range groups {
+		if groups[i].SubsiteID != nil && *groups[i].SubsiteID > 0 {
+			continue
+		}
 		out = append(out, toModelPlazaGroupDTO(&groups[i], nil, qualityStatuses))
 	}
 	response.Success(c, modelPlazaResponse{Groups: out})
@@ -288,6 +367,8 @@ func toModelPlazaGroupDTO(g *service.PlazaGroup, userRates map[int64]float64, qu
 		ToolRateIndependent:       g.ToolRateIndependent,
 		ToolRateMultiplier:        g.ToolRateMultiplier,
 		LongContextPricingEnabled: g.LongContextPricingEnabled,
+		IsSelfOperated:            g.IsSelfOperated || (g.SubsiteID != nil && *g.SubsiteID > 0),
+		SelfOperatedFundingMode:   g.SelfOperatedFundingMode,
 		Models:                    models,
 	}
 	if rate, ok := userRates[g.ID]; ok {

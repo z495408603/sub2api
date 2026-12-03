@@ -106,7 +106,9 @@ type BalancePreauthorizationService struct {
 	repo            balancePreauthorizationRepository
 	// switchSource 提供「预扣 hold」的运行时开关（管理员设置页 > 部署配置）。
 	// 由构造函数从 billingCacheService 注入；未注入时回退 cfg，行为与改动前一致。
-	switchSource *BillingCacheService
+	switchSource     *BillingCacheService
+	subsiteBonusRepo SubsiteBonusRepository
+	bonusHolds       *subsiteBonusHoldStore
 }
 
 func NewBalancePreauthorizationService(
@@ -119,14 +121,26 @@ func NewBalancePreauthorizationService(
 		cfg:            cfg,
 		costCalculator: billingService,
 		repo:           repo,
+		bonusHolds:     newSubsiteBonusHoldStore(),
 	}
 	service.snapshotReader, _ = repo.(balancePreauthorizationSnapshotReader)
 	service.switchSource = billingCacheService
 	if billingCacheService != nil {
 		service.wallet = billingCacheService.cache
 		service.watermarkWallet, _ = billingCacheService.cache.(balancePreauthorizationWatermarkedWallet)
+		service.subsiteBonusRepo = billingCacheService.subsiteBonusRepo
+		if billingCacheService.bonusHolds != nil {
+			service.bonusHolds = billingCacheService.bonusHolds
+		}
 	}
 	return service
+}
+
+// SetSubsiteBonusRepository attaches the subsite bonus repository for bonus_only preauth/top-up.
+func (s *BalancePreauthorizationService) SetSubsiteBonusRepository(repo SubsiteBonusRepository) {
+	if s != nil {
+		s.subsiteBonusRepo = repo
+	}
 }
 
 // PreauthorizationEstimateKind selects how estimateHold prices a request.
@@ -168,6 +182,7 @@ type BalancePreauthorizationRequest struct {
 	RequestID                 string
 	APIKeyID                  int64
 	UserID                    int64
+	TeamID                    *int64
 	AuthorizationFingerprint  string
 	BillingType               int8
 	BillableInputBytes        int
@@ -176,6 +191,7 @@ type BalancePreauthorizationRequest struct {
 	CostInput                 CostInput
 	EstimateKind              PreauthorizationEstimateKind
 	PerRequestEstimate        PerRequestPreauthorizationEstimate
+	SubsiteBonusSnapshot      *SubsiteSelfOperatedSnapshot
 }
 
 // RequiresPreauthorization lets handlers avoid pricing and hashing work for
@@ -185,6 +201,20 @@ func (s *BalancePreauthorizationService) RequiresPreauthorization(billingType in
 		return false
 	}
 	return s.balanceHoldRuntimeEnabled(context.Background())
+}
+
+// RequiresPreauthorizationForContext also enforces bonus_only atomic holds and streaming
+// abort protection when the request targets a self-operated bonus_only group.
+func (s *BalancePreauthorizationService) RequiresPreauthorizationForContext(ctx context.Context, billingType int8) bool {
+	if s == nil {
+		return false
+	}
+	if snap, ok := SubsiteSelfOperatedSnapshotFromContext(ctx); ok &&
+		SubsiteSelfOperatedSnapshotMatchesGroup(ctx, snap, 0) &&
+		IsSelfOperatedBonusOnly(snap) {
+		return s.cfg == nil || s.cfg.RunMode != config.RunModeSimple
+	}
+	return s.RequiresPreauthorization(billingType)
 }
 
 // balanceHoldRuntimeEnabled 读「预扣 hold」的当前生效开关。
@@ -217,6 +247,25 @@ func (s *BalancePreauthorizationService) Preauthorize(
 	if s == nil {
 		return nil, balancePreauthorizationUnavailable(errors.New("balance preauthorization service is nil"))
 	}
+	selectedGroupID := int64(0)
+	if request.CostInput.GroupID != nil && *request.CostInput.GroupID > 0 {
+		selectedGroupID = *request.CostInput.GroupID
+	} else if request.CostInput.Group != nil && request.CostInput.Group.ID > 0 {
+		selectedGroupID = request.CostInput.Group.ID
+	} else {
+		selectedGroupID = SelectedGroupIDFromContext(ctx)
+	}
+	bonusSnap := request.SubsiteBonusSnapshot
+	if bonusSnap == nil {
+		bonusSnap, _ = SubsiteSelfOperatedSnapshotFromContext(ctx)
+	}
+	if SubsiteSelfOperatedSnapshotMatchesGroup(ctx, bonusSnap, selectedGroupID) && IsSelfOperatedBonusOnly(bonusSnap) {
+		if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+			return nil, nil
+		}
+		request.BillingType = BillingTypeBalance
+		return s.preauthorizeSubsiteBonus(ctx, request, bonusSnap)
+	}
 	if !s.balanceHoldRuntimeEnabled(ctx) {
 		return nil, nil
 	}
@@ -243,6 +292,7 @@ func (s *BalancePreauthorizationService) Preauthorize(
 		RequestID:                requestID,
 		APIKeyID:                 request.APIKeyID,
 		UserID:                   request.UserID,
+		TeamID:                   request.TeamID,
 		AuthorizationFingerprint: fingerprint,
 		HoldAmount:               holdAmount,
 	})
@@ -250,50 +300,24 @@ func (s *BalancePreauthorizationService) Preauthorize(
 		return nil, balancePreauthorizationUnavailable(err)
 	}
 	if record == nil || record.RequestID != requestID || record.APIKeyID != request.APIKeyID ||
-		record.UserID != request.UserID || record.HoldAmount != holdAmount ||
+		record.UserID != request.UserID || !equalOptionalTeamID(record.TeamID, request.TeamID) ||
+		record.HoldAmount != holdAmount ||
 		(record.Status != BalanceSettlementPrepared && record.Status != BalanceSettlementAuthorized) {
 		return nil, balancePreauthorizationUnavailable(fmt.Errorf("unexpected balance preauthorization state: %v", balancePreauthorizationRecordStatus(record)))
 	}
 
 	attemptID := BalancePreauthorizationAttemptID(requestID, request.APIKeyID)
-	authorized, err := s.watermarkWallet.AuthorizeExistingLiveBalance(
-		ctx,
-		request.UserID,
-		attemptID,
-		record.HoldAmount,
-	)
-	// 活期钱包缓存缺失（冷启动或被驱逐）时，从 PG 权威快照按其 watermark
-	//（外部调整 outbox 的重放边界）在水位处初始化后再授权。
-	// allowInitialize 传 !HasUnsettled 是关键守恒条件：HasUnsettled 表示存在
-	// Authorized/FinalizationPending/Pending 的用量结算（在途 hold），此时 PG
-	// u.balance 未必反映这些在途扣减，用快照重建会漏扣（掩盖在途占用）或重扣
-	//（已扣金额被恢复后再次结算），故仅在无未结算时才允许初始化；存在未结算时
-	// 本调用返回 NotFound，随后走 compensate + unavailable 失败闭合，绝不带病初始化。
-	if err == nil && authorized.Outcome == LiveBalanceOutcomeNotFound {
-		var snapshot LiveBalanceInitializationSnapshot
-		snapshot, err = s.snapshotReader.LoadLiveBalanceInitializationSnapshot(ctx, request.UserID)
-		if err == nil {
-			authorized, err = s.watermarkWallet.AuthorizeLiveBalanceAtWatermarkIfSafe(
-				ctx,
-				request.UserID,
-				attemptID,
-				snapshot.Balance,
-				snapshot.Watermark,
-				record.HoldAmount,
-				!snapshot.HasUnsettled,
-			)
-		}
-	}
+	authorized, err := s.authorizePreauthWallet(ctx, request.UserID, request.TeamID, attemptID, record.HoldAmount)
 	if err != nil {
-		s.compensateAuthorizationFailure(requestID, request.APIKeyID, request.UserID)
+		s.compensateAuthorizationFailure(requestID, request.APIKeyID, request.UserID, request.TeamID)
 		return nil, balancePreauthorizationUnavailable(fmt.Errorf("authorize live balance: %w", err))
 	}
 	if authorized.Outcome == LiveBalanceOutcomeInsufficient {
-		s.compensateAuthorizationFailure(requestID, request.APIKeyID, request.UserID)
+		s.compensateAuthorizationFailure(requestID, request.APIKeyID, request.UserID, request.TeamID)
 		return nil, ErrBalanceWithholdingFailed
 	}
 	if !liveBalanceAuthorizationSucceeded(authorized, record.HoldAmount) {
-		s.compensateAuthorizationFailure(requestID, request.APIKeyID, request.UserID)
+		s.compensateAuthorizationFailure(requestID, request.APIKeyID, request.UserID, request.TeamID)
 		return nil, balancePreauthorizationUnavailable(fmt.Errorf(
 			"authorize live balance returned outcome=%d state=%d",
 			authorized.Outcome,
@@ -301,7 +325,7 @@ func (s *BalancePreauthorizationService) Preauthorize(
 		))
 	}
 	if err := s.repo.MarkBalancePreauthorizationAuthorized(ctx, requestID, request.APIKeyID); err != nil {
-		s.compensateAuthorizationFailure(requestID, request.APIKeyID, request.UserID)
+		s.compensateAuthorizationFailure(requestID, request.APIKeyID, request.UserID, request.TeamID)
 		return nil, balancePreauthorizationUnavailable(err)
 	}
 
@@ -310,6 +334,7 @@ func (s *BalancePreauthorizationService) Preauthorize(
 		requestID:     requestID,
 		apiKeyID:      request.APIKeyID,
 		userID:        request.UserID,
+		teamID:        cloneInt64Pointer(request.TeamID),
 		attemptID:     attemptID,
 		holdAmount:    record.HoldAmount,
 		outputWindow:  outputWindow,
@@ -517,11 +542,83 @@ func (s *BalancePreauthorizationService) resolvedPricingCostInput(
 // 且忽略 begin/refund/complete 的错误——因为 PG 记录持久，失败时记录仍停留在可恢复的非终态，
 // balance preauthorization 恢复 worker 会将其重新全额退款收敛（仅 Prepared 态才允许放弃授权退款；
 // 已 Authorized 的记录由恢复路径改为全额结算，避免把崩溃窗口变成免费调用），因此这里既不阻塞也不永久卡死请求路径。
-func (s *BalancePreauthorizationService) compensateAuthorizationFailure(requestID string, apiKeyID, userID int64) {
+func (s *BalancePreauthorizationService) authorizePreauthWallet(
+	ctx context.Context,
+	userID int64,
+	teamID *int64,
+	attemptID string,
+	holdAmount float64,
+) (LiveBalanceResult, error) {
+	if teamID != nil && *teamID > 0 {
+		teamWallet, ok := s.wallet.(TeamLiveBalanceWallet)
+		if !ok {
+			return LiveBalanceResult{}, errors.New("team live balance wallet is unavailable")
+		}
+		teamSnapshotReader, ok := s.snapshotReader.(TeamLiveBalanceSnapshotReader)
+		if !ok {
+			return LiveBalanceResult{}, errors.New("team live balance snapshot reader is unavailable")
+		}
+		authorized, err := teamWallet.AuthorizeExistingTeamLiveBalance(ctx, *teamID, attemptID, holdAmount)
+		if err == nil && authorized.Outcome == LiveBalanceOutcomeNotFound {
+			var snapshot LiveBalanceInitializationSnapshot
+			snapshot, err = teamSnapshotReader.LoadLiveTeamBalanceInitializationSnapshot(ctx, *teamID)
+			if err == nil {
+				authorized, err = teamWallet.AuthorizeTeamLiveBalanceAtWatermarkIfSafe(
+					ctx,
+					*teamID,
+					attemptID,
+					snapshot.Balance,
+					snapshot.Watermark,
+					holdAmount,
+					!snapshot.HasUnsettled,
+				)
+			}
+		}
+		return authorized, err
+	}
+	authorized, err := s.watermarkWallet.AuthorizeExistingLiveBalance(
+		ctx,
+		userID,
+		attemptID,
+		holdAmount,
+	)
+	if err == nil && authorized.Outcome == LiveBalanceOutcomeNotFound {
+		var snapshot LiveBalanceInitializationSnapshot
+		snapshot, err = s.snapshotReader.LoadLiveBalanceInitializationSnapshot(ctx, userID)
+		if err == nil {
+			authorized, err = s.watermarkWallet.AuthorizeLiveBalanceAtWatermarkIfSafe(
+				ctx,
+				userID,
+				attemptID,
+				snapshot.Balance,
+				snapshot.Watermark,
+				holdAmount,
+				!snapshot.HasUnsettled,
+			)
+		}
+	}
+	return authorized, err
+}
+
+func equalOptionalTeamID(a, b *int64) bool {
+	return valueOrZero(a) == valueOrZero(b)
+}
+
+func (s *BalancePreauthorizationService) compensateAuthorizationFailure(requestID string, apiKeyID, userID int64, teamID *int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), balancePreauthorizationCompensationTimeout)
 	defer cancel()
 	beginErr := s.repo.BeginBalancePreauthorizationRefund(ctx, requestID, apiKeyID)
-	result, refundErr := s.wallet.RefundLiveBalance(ctx, userID, BalancePreauthorizationAttemptID(requestID, apiKeyID))
+	var result LiveBalanceResult
+	var refundErr error
+	if teamID != nil && *teamID > 0 {
+		if teamWallet, ok := s.wallet.(TeamLiveBalanceWallet); ok {
+			result, refundErr = teamWallet.RefundTeamLiveBalance(ctx, *teamID, BalancePreauthorizationAttemptID(requestID, apiKeyID))
+		} else {
+			refundErr = errors.New("team live balance wallet is unavailable")
+		}
+	} else {
+		result, refundErr = s.wallet.RefundLiveBalance(ctx, userID, BalancePreauthorizationAttemptID(requestID, apiKeyID))
+	}
 	if beginErr != nil || refundErr != nil {
 		return
 	}

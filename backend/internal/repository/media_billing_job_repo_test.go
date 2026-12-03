@@ -17,12 +17,22 @@ import (
 )
 
 var mediaBillingTestColumns = []string{
-	"id", "kind", "user_id", "api_key_id", "account_id", "group_id", "subscription_id",
+	"id", "kind", "user_id", "api_key_id", "account_id", "group_id",
+	"subsite_id", "subsite_self_operated", "subsite_funding_mode",
+	"subscription_id",
 	"upstream_task_id", "status", "reserved_amount", "snapshot", "intent",
 	"created_at", "updated_at", "available_at", "attempts",
 }
 
 func mediaBillingTestRow(job service.MediaBillingJob) *sqlmock.Rows {
+	var subsiteID any
+	if job.SubsiteID != nil {
+		subsiteID = *job.SubsiteID
+	}
+	var subsiteFundingMode any
+	if job.SubsiteFundingMode != nil {
+		subsiteFundingMode = *job.SubsiteFundingMode
+	}
 	var subscriptionID any
 	if job.SubscriptionID != nil {
 		subscriptionID = *job.SubscriptionID
@@ -52,7 +62,9 @@ func mediaBillingTestRow(job service.MediaBillingJob) *sqlmock.Rows {
 		availableAt = job.AvailableAt
 	}
 	return sqlmock.NewRows(mediaBillingTestColumns).AddRow(
-		job.ID, job.Kind, job.UserID, job.APIKeyID, job.AccountID, job.GroupID, subscriptionID,
+		job.ID, job.Kind, job.UserID, job.APIKeyID, job.AccountID, job.GroupID,
+		subsiteID, job.SubsiteSelfOperated, subsiteFundingMode,
+		subscriptionID,
 		job.UpstreamTaskID, job.Status, job.ReservedAmount, snapshot, intent,
 		now, updatedAt, availableAt, job.Attempts,
 	)
@@ -406,6 +418,38 @@ func TestListMediaBillingJobs_CapsBatchAndLeasesForSixtySeconds(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, jobs, 1)
 	require.Equal(t, job.ID, jobs[0].ID)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestListActiveAndRecoveryMediaBillingJobs_SplitPredicates(t *testing.T) {
+	repo, mock := newMediaBillingSQLMock(t)
+	activeJob := service.MediaBillingJob{
+		ID: "active-job", Kind: service.MediaBillingKindGrokVideo,
+		UserID: 42, APIKeyID: 7, AccountID: 9, GroupID: 11,
+		Status: service.MediaBillingSubmitted, ReservedAmount: 1,
+	}
+	mock.ExpectQuery(`(?s)WITH picked AS.*WHERE status IN \('submitted', 'ready', 'billed'\).*AND available_at <= NOW\(\).*FOR UPDATE SKIP LOCKED.*LIMIT \$1`).
+		WithArgs(1, int64(60000)).
+		WillReturnRows(mediaBillingTestRow(activeJob))
+
+	activeJobs, err := repo.ListActiveMediaBillingJobs(context.Background(), 1)
+	require.NoError(t, err)
+	require.Len(t, activeJobs, 1)
+	require.Equal(t, activeJob.ID, activeJobs[0].ID)
+
+	recoveryJob := service.MediaBillingJob{
+		ID: "recovery-job", Kind: service.MediaBillingKindGrokVideo,
+		UserID: 42, APIKeyID: 7, AccountID: 9, GroupID: 11,
+		Status: service.MediaBillingCreating, ReservedAmount: 1,
+	}
+	mock.ExpectQuery(`(?s)WITH picked AS.*WHERE status IN \('creating', 'reconciliation'\).*AND available_at <= NOW\(\).*FOR UPDATE SKIP LOCKED.*LIMIT \$1`).
+		WithArgs(1, int64(60000)).
+		WillReturnRows(mediaBillingTestRow(recoveryJob))
+
+	recoveryJobs, err := repo.ListRecoveryMediaBillingJobs(context.Background(), 1)
+	require.NoError(t, err)
+	require.Len(t, recoveryJobs, 1)
+	require.Equal(t, recoveryJob.ID, recoveryJobs[0].ID)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

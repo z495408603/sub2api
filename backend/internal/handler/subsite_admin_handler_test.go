@@ -50,6 +50,18 @@ func (r *fakeConsoleSubsiteRepo) GetSubsiteByID(_ context.Context, id int64) (*s
 	return nil, service.ErrSubsiteNotFound
 }
 
+func (r *fakeConsoleSubsiteRepo) GetSubsiteByOwnerUserID(_ context.Context, ownerUserID int64) (*service.Subsite, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.subsites {
+		if s.OwnerUserID == ownerUserID {
+			cp := *s
+			return &cp, nil
+		}
+	}
+	return nil, service.ErrSubsiteNotFound
+}
+
 func (r *fakeConsoleSubsiteRepo) EnsureWallet(_ context.Context, subsiteID int64) (*service.SubsiteWallet, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -177,6 +189,46 @@ func (r *fakeConsoleSubsiteRepo) SetPrimaryDomain(_ context.Context, subsiteID, 
 		}
 	}
 	return nil
+}
+
+func (r *fakeConsoleSubsiteRepo) GetGroupConfig(_ context.Context, _, groupID int64) (*service.SubsiteGroupConfig, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cfg, ok := r.groupConfigs[groupID]; ok {
+		cp := cfg
+		return &cp, nil
+	}
+	return nil, service.ErrSubsiteNotFound
+}
+
+func (r *fakeConsoleSubsiteRepo) UpsertGroupDisplayName(_ context.Context, subsiteID, groupID int64, displayName string, defaultRateMultiplier float64) (*service.SubsiteGroupConfig, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.groupConfigs == nil {
+		r.groupConfigs = map[int64]service.SubsiteGroupConfig{}
+	}
+	now := time.Now().UTC()
+	if existing, ok := r.groupConfigs[groupID]; ok {
+		existing.DisplayName = displayName
+		existing.UpdatedAt = now
+		r.groupConfigs[groupID] = existing
+		cp := existing
+		return &cp, nil
+	}
+	created := service.SubsiteGroupConfig{
+		SubsiteID:      subsiteID,
+		GroupID:        groupID,
+		Enabled:        false,
+		DisplayName:    displayName,
+		Description:    "",
+		RateMultiplier: defaultRateMultiplier,
+		SortOrder:      0,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	r.groupConfigs[groupID] = created
+	cp := created
+	return &cp, nil
 }
 
 func (r *fakeConsoleSubsiteRepo) ListEnabledGroupConfigsBySubsiteID(_ context.Context, _ int64) ([]service.SubsiteGroupConfig, error) {
@@ -318,6 +370,12 @@ func (r *fakeConsoleAnnouncementRepo) GetByID(_ context.Context, id int64) (*ser
 	return nil, service.ErrAnnouncementNotFound
 }
 
+func (r *fakeConsoleAnnouncementRepo) Update(_ context.Context, a *service.Announcement) error {
+	cp := *a
+	r.items[a.ID] = &cp
+	return nil
+}
+
 func (r *fakeConsoleAnnouncementRepo) Delete(_ context.Context, id int64) error {
 	delete(r.items, id)
 	return nil
@@ -355,6 +413,7 @@ func mountSubsiteAdminTestRouter(h *SubsiteAdminHandler, subsite *service.Subsit
 	g.POST("/domains/:id/verify-dns", h.VerifyDomainDNS)
 	g.POST("/domains/:id/check-cname", h.CheckDomainCNAME)
 	g.POST("/domains/:id/check-https", h.CheckDomainHTTPS)
+	g.GET("/groups", h.ListGroups)
 	g.PUT("/groups/batch", h.BatchUpdateGroups)
 	g.PUT("/groups/:group_id", h.UpdateGroup)
 	g.GET("/users/:id/api-keys", h.ListUserAPIKeys)
@@ -455,6 +514,31 @@ func TestSubsiteAdminHandler_OverviewVerifyDNSGroupClampingAPIKeyMaskAndPassword
 	require.Contains(t, w.Body.String(), `"d30_requests":3000`)
 	require.Contains(t, w.Body.String(), `"cname_target":"cname.example.test"`)
 	require.Contains(t, w.Body.String(), `"two_factor_enabled":true`)
+	require.Contains(t, w.Body.String(), `"errored_domains_count":0`)
+
+	// Active domain with cert_status=error increments errored_domains_count; disabled domain is excluded
+	repo.domains[2] = &service.SubsiteDomain{
+		ID:          2,
+		SubsiteID:   subID,
+		Domain:      "broken-apex.example",
+		VerifyToken: "kv-token-2222",
+		CertStatus:  service.SubsiteCertStatusError,
+		Status:      service.SubsiteDomainStatusActive,
+	}
+	repo.domains[3] = &service.SubsiteDomain{
+		ID:          3,
+		SubsiteID:   subID,
+		Domain:      "disabled-apex.example",
+		VerifyToken: "kv-token-3333",
+		CertStatus:  service.SubsiteCertStatusError,
+		Status:      service.SubsiteDomainStatusDisabled,
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/subsite-admin/overview", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"errored_domains_count":1`)
+	delete(repo.domains, 2)
+	delete(repo.domains, 3)
 
 	// 2. POST /domains/1/verify-dns -> HTTP 200 verified:false before DNS propagation
 	w = httptest.NewRecorder()
@@ -469,20 +553,20 @@ func TestSubsiteAdminHandler_OverviewVerifyDNSGroupClampingAPIKeyMaskAndPassword
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Contains(t, w.Body.String(), `"verified":true`)
 
-	// 3. PUT /groups/5 rejects below floor (1.2) and above ceiling (1.2*3=3.6), accepts 2.0
+	// 3. PUT /groups/5 rejects below floor (1.2), accepts rates above old 3x ceiling (3.7 / 10.0) and normal 2.0
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/5", bytes.NewBufferString(`{"enabled":true,"display_name":"Pro","description":"Fast","rate_multiplier":1.1}`)))
 	require.Equal(t, http.StatusBadRequest, w.Code)
 
 	w = httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/5", bytes.NewBufferString(`{"enabled":true,"display_name":"Pro","description":"Fast","rate_multiplier":3.7}`)))
-	require.Equal(t, http.StatusBadRequest, w.Code)
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/5", bytes.NewBufferString(`{"enabled":true,"display_name":"Pro","description":"Fast","rate_multiplier":10.0}`)))
+	require.Equal(t, http.StatusOK, w.Code)
 
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/5", bytes.NewBufferString(`{"enabled":true,"display_name":"Pro","description":"Fast","rate_multiplier":2.0}`)))
 	require.Equal(t, http.StatusOK, w.Code)
 
-	// 3b. PUT /groups/batch enforces floor/ceiling + distributable guardrails atomically
+	// 3b. PUT /groups/batch enforces floor + distributable guardrails atomically without an upper markup cap
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/batch", bytes.NewBufferString(`{"items":[]}`)))
 	require.Equal(t, http.StatusBadRequest, w.Code)
@@ -492,8 +576,12 @@ func TestSubsiteAdminHandler_OverviewVerifyDNSGroupClampingAPIKeyMaskAndPassword
 	require.Equal(t, http.StatusForbidden, w.Code)
 
 	w = httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/batch", bytes.NewBufferString(`{"items":[{"group_id":5,"enabled":true,"display_name":"Pro","rate_multiplier":3.9}]}`)))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/batch", bytes.NewBufferString(`{"items":[{"group_id":5,"enabled":true,"display_name":"Pro","rate_multiplier":1.1}]}`)))
 	require.Equal(t, http.StatusBadRequest, w.Code)
+
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/batch", bytes.NewBufferString(`{"items":[{"group_id":5,"enabled":true,"display_name":"Pro High","rate_multiplier":15.5}]}`)))
+	require.Equal(t, http.StatusOK, w.Code)
 
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/batch", bytes.NewBufferString(`{"items":[{"group_id":5,"enabled":true,"display_name":"Pro Bulk","description":"Fast","rate_multiplier":2.4,"sort_order":1}]}`)))
@@ -715,4 +803,167 @@ func TestSubsiteAdminHandler_CheckCNAMECheckHTTPSAndDBCnameTarget(t *testing.T) 
 	require.Contains(t, w.Body.String(), `"reachable":true`)
 	require.Contains(t, w.Body.String(), `"cert_status":"active"`)
 	require.Equal(t, service.SubsiteCertStatusActive, repo.domains[2].CertStatus)
+}
+
+func TestSubsiteAdminHandler_UpdateGroupDisplayNameOnlyPreservesRateAndFields(t *testing.T) {
+	subID := int64(10)
+	sub := &service.Subsite{
+		ID:                   subID,
+		OwnerUserID:          100,
+		Status:               service.SubsiteStatusActive,
+		SiteName:             "Alpha Relay",
+		RebateMode:           service.SubsiteRebateModeSpreadOnly,
+		MaxMarkupRatio:       3.0,
+		CommissionFreezeDays: 7,
+		DailyTransferLimit:   1000,
+	}
+	repo := &fakeConsoleSubsiteRepo{
+		subsites: map[int64]*service.Subsite{subID: sub},
+		distGroups: []service.SubsiteDistributableGroup{
+			{ID: 10, Name: "DeepSeek Official", Platform: "deepseek", RateMultiplier: 0.3, SubsiteDistributable: true},
+			{ID: 11, Name: "Claude Core", Platform: "anthropic", RateMultiplier: 1.0, SubsiteDistributable: true},
+		},
+		groupConfigs: map[int64]service.SubsiteGroupConfig{
+			10: {
+				SubsiteID:      subID,
+				GroupID:        10,
+				Enabled:        true,
+				DisplayName:    "DeepSeek Official",
+				Description:    "Existing desc",
+				RateMultiplier: 0.7,
+				SortOrder:      3,
+			},
+		},
+		wallets: map[int64]*service.SubsiteWallet{subID: {SubsiteID: subID}},
+	}
+	cfg := &config.Config{}
+	subsiteSvc := service.NewSubsiteService(repo, cfg, nil, nil, nil, nil)
+	consoleSvc := service.NewSubsiteConsoleService(subsiteSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := NewSubsiteAdminHandler(consoleSvc)
+	r := mountSubsiteAdminTestRouter(h, sub)
+
+	// 1. Name-only PUT preserves stored rate_multiplier (0.7), enabled, description, sort_order
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/10", bytes.NewBufferString(`{"display_name":"MAGNECT DeepSeek Pro"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var env struct {
+		Data subsiteGroupConfigDTO `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+	require.Equal(t, "MAGNECT DeepSeek Pro", env.Data.DisplayName)
+	require.InDelta(t, 0.7, env.Data.RateMultiplier, 1e-9)
+	require.True(t, env.Data.Enabled)
+	require.Equal(t, "Existing desc", env.Data.Description)
+	require.Equal(t, 3, env.Data.SortOrder)
+	require.InDelta(t, 0.7, repo.groupConfigs[10].RateMultiplier, 1e-9)
+
+	// 2. Name-only PUT on an unconfigured group inserts default hidden + floor rate
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/11", bytes.NewBufferString(`{"display_name":"Custom Claude"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "Custom Claude", repo.groupConfigs[11].DisplayName)
+	require.False(t, repo.groupConfigs[11].Enabled)
+	require.InDelta(t, 1.0, repo.groupConfigs[11].RateMultiplier, 1e-9)
+
+	// 3. Partial pricing update without rate_multiplier still returns 400
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/10", bytes.NewBufferString(`{"enabled":false,"display_name":"X"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+func TestSubsiteAdminHandler_ListGroupsReportsConfiguredState(t *testing.T) {
+	subID := int64(15)
+	sub := &service.Subsite{
+		ID:                   subID,
+		OwnerUserID:          105,
+		Status:               service.SubsiteStatusActive,
+		SiteName:             "Gamma Relay",
+		RebateMode:           service.SubsiteRebateModeHybrid,
+		MaxMarkupRatio:       3.0,
+		CommissionFreezeDays: 7,
+		DailyTransferLimit:   1000,
+	}
+	repo := &fakeConsoleSubsiteRepo{
+		subsites: map[int64]*service.Subsite{subID: sub},
+		distGroups: []service.SubsiteDistributableGroup{
+			{ID: 10, Name: "Claude Visible", Platform: "anthropic", RateMultiplier: 1.0, SubsiteDistributable: true},
+			{ID: 11, Name: "OpenAI Newly Added", Platform: "openai", RateMultiplier: 1.2, SubsiteDistributable: true},
+			{ID: 12, Name: "Gemini Hidden", Platform: "gemini", RateMultiplier: 0.8, SubsiteDistributable: true},
+		},
+		groupConfigs: map[int64]service.SubsiteGroupConfig{
+			10: {
+				SubsiteID:      subID,
+				GroupID:        10,
+				Enabled:        true,
+				DisplayName:    "Claude Visible",
+				RateMultiplier: 1.5,
+			},
+			12: {
+				SubsiteID:      subID,
+				GroupID:        12,
+				Enabled:        false,
+				DisplayName:    "Gemini Hidden",
+				RateMultiplier: 1.1,
+			},
+		},
+		wallets: map[int64]*service.SubsiteWallet{subID: {SubsiteID: subID}},
+	}
+	subsiteSvc := service.NewSubsiteService(repo, &config.Config{}, nil, nil, nil, nil)
+	consoleSvc := service.NewSubsiteConsoleService(subsiteSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := NewSubsiteAdminHandler(consoleSvc)
+	r := mountSubsiteAdminTestRouter(h, sub)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/subsite-admin/groups", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var listResp struct {
+		Data struct {
+			Items []subsiteGroupConfigDTO `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
+	require.Len(t, listResp.Data.Items, 3)
+
+	byID := make(map[int64]subsiteGroupConfigDTO, 3)
+	for _, item := range listResp.Data.Items {
+		byID[item.GroupID] = item
+	}
+	require.True(t, byID[10].Configured)
+	require.True(t, byID[10].Enabled)
+	require.False(t, byID[11].Configured)
+	require.False(t, byID[11].Enabled)
+	require.True(t, byID[12].Configured)
+	require.False(t, byID[12].Enabled)
+
+	// Saving pricing on the new group marks configured=true in both PUT and subsequent GET responses.
+	w = httptest.NewRecorder()
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/11", bytes.NewBufferString(`{"enabled":true,"display_name":"OpenAI Pro","description":"","rate_multiplier":1.8,"sort_order":2}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, putReq)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var putResp struct {
+		Data subsiteGroupConfigDTO `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &putResp))
+	require.True(t, putResp.Data.Configured)
+	require.True(t, putResp.Data.Enabled)
+
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/subsite-admin/groups", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
+	for _, item := range listResp.Data.Items {
+		byID[item.GroupID] = item
+	}
+	require.True(t, byID[11].Configured)
+	require.True(t, byID[11].Enabled)
 }

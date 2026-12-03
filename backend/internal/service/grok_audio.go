@@ -88,13 +88,14 @@ func (s *OpenAIGatewayService) ForwardGrokVoice(ctx context.Context, c *gin.Cont
 	if account.IsGrokOAuth() && isGrokCLIProxyTarget(targetURL) {
 		applyGrokCLIHeaders(req.Header)
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 	started := time.Now()
+	req = applySelfOperatedAccountOutboundGuard(req, account)
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(started).Milliseconds())
 	if err != nil {
@@ -142,10 +143,12 @@ func (s *OpenAIGatewayService) ProxyGrokRealtime(ctx context.Context, c *gin.Con
 
 type GrokRealtimeUpstream struct{ conn openAIWSClientConn }
 
-// GrokRealtimeDialError preserves an HTTP status returned before WebSocket
-// upgrade so handlers can apply the normal Grok account policy.
+// GrokRealtimeDialError preserves an HTTP status and headers returned before
+// WebSocket upgrade so handlers can apply the normal Grok account policy and
+// forward Retry-After hints on exhaustion.
 type GrokRealtimeDialError struct {
 	StatusCode int
+	Headers    http.Header
 	Err        error
 }
 
@@ -183,14 +186,15 @@ func (s *OpenAIGatewayService) OpenGrokRealtime(ctx context.Context, account *Ac
 	if account.IsGrokOAuth() && isGrokCLIProxyTarget(u.String()) {
 		applyGrokCLIHeaders(headers)
 	}
-	account.ApplyHeaderOverrides(headers)
+	account.ApplyHeaderOverrides(ctx, headers)
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	conn, status, _, err := s.getOpenAIWSPassthroughDialer().Dial(ctx, u.String(), headers, proxyURL)
+	dialCtx := WithSelfOperatedAccountOutboundGuard(ctx, account)
+	conn, status, handshakeHeaders, err := s.getOpenAIWSPassthroughDialer().Dial(dialCtx, u.String(), headers, proxyURL)
 	if err != nil {
-		return nil, &GrokRealtimeDialError{StatusCode: status, Err: err}
+		return nil, &GrokRealtimeDialError{StatusCode: status, Headers: handshakeHeaders.Clone(), Err: err}
 	}
 	return &GrokRealtimeUpstream{conn: conn}, nil
 }
@@ -317,13 +321,14 @@ func (s *OpenAIGatewayService) ProbeGrokRealtime(ctx context.Context, account *A
 	if account.IsGrokOAuth() && isGrokCLIProxyTarget(u.String()) {
 		applyGrokCLIHeaders(headers)
 	}
-	account.ApplyHeaderOverrides(headers)
+	account.ApplyHeaderOverrides(ctx, headers)
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 	dialer := s.getOpenAIWSPassthroughDialer()
-	conn, _, _, err := dialer.Dial(ctx, u.String(), headers, proxyURL)
+	dialCtx := WithSelfOperatedAccountOutboundGuard(ctx, account)
+	conn, _, _, err := dialer.Dial(dialCtx, u.String(), headers, proxyURL)
 	if err != nil {
 		return err
 	}

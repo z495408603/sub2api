@@ -194,6 +194,14 @@ func (h *GatewayHandler) keyInfoGroups(ctx context.Context, apiKey *service.APIK
 		return out
 	}
 	byID := h.keyInfoGroupCatalog(ctx)
+	var subsiteSvc *service.SubsiteService
+	var userSubsiteID *int64
+	if h.apiKeyService != nil {
+		subsiteSvc = h.apiKeyService.SubsiteService()
+	}
+	if apiKey.User != nil {
+		userSubsiteID = apiKey.User.SubsiteID
+	}
 	for i, id := range ids {
 		var g *service.Group
 		if apiKey.Group != nil && apiKey.Group.ID == id {
@@ -204,14 +212,44 @@ func (h *GatewayHandler) keyInfoGroups(ctx context.Context, apiKey *service.APIK
 		if g == nil {
 			continue
 		}
-		out = append(out, keyInfoGroupRef{ID: g.ID, Name: g.Name, Platform: g.Platform, Status: g.Status, Primary: i == 0})
+		name := g.Name
+		if subsiteSvc != nil && (userSubsiteID != nil || apiKey.User == nil) {
+			name = subsiteSvc.GroupDisplayNameForUser(ctx, apiKey.UserID, userSubsiteID, g.ID, name)
+		}
+		out = append(out, keyInfoGroupRef{ID: g.ID, Name: name, Platform: g.Platform, Status: g.Status, Primary: i == 0})
 	}
 	return out
+}
+
+func isTeamAPIKey(apiKey *service.APIKey) bool {
+	return apiKey != nil && apiKey.TeamID != nil && *apiKey.TeamID > 0
+}
+
+func isTeamKeyUsable(apiKey *service.APIKey) bool {
+	if !isTeamAPIKey(apiKey) {
+		return true
+	}
+	if apiKey.Team == nil || !apiKey.Team.IsActive() {
+		return false
+	}
+	if apiKey.TeamMember == nil || !apiKey.TeamMember.IsActive() {
+		return false
+	}
+	if apiKey.TeamMember.IsQuotaExhausted() {
+		return false
+	}
+	if apiKey.Team.IsBudgetExhausted() {
+		return false
+	}
+	return true
 }
 
 // keyUsability explains, in one place, why a request made with this key right now would be refused for a reason
 // about the key. It mirrors the checks authentication performs; it does not predict upstream availability.
 func keyUsability(apiKey *service.APIKey, groups []keyInfoGroupRef) (bool, string) {
+	if apiKey == nil {
+		return false, "disabled"
+	}
 	switch {
 	case apiKey.Status == service.StatusAPIKeyExpired || apiKey.IsExpired():
 		return false, "expired"
@@ -219,10 +257,18 @@ func keyUsability(apiKey *service.APIKey, groups []keyInfoGroupRef) (bool, strin
 		return false, "quota_exhausted"
 	case !apiKey.IsActive():
 		return false, "disabled"
+	case isTeamAPIKey(apiKey) && (apiKey.Team == nil || !apiKey.Team.IsActive()):
+		return false, "team_disabled"
+	case isTeamAPIKey(apiKey) && (apiKey.TeamMember == nil || !apiKey.TeamMember.IsActive()):
+		return false, "team_member_inactive"
 	case apiKey.GroupID == nil && len(groups) == 0:
 		return false, "no_group"
 	case len(groups) > 0 && groups[0].Status != service.StatusActive:
 		return false, "group_unavailable"
+	case isTeamAPIKey(apiKey) && apiKey.TeamMember.IsQuotaExhausted():
+		return false, "team_member_quota_exhausted"
+	case isTeamAPIKey(apiKey) && apiKey.Team.IsBudgetExhausted():
+		return false, "team_budget_exhausted"
 	}
 	return true, ""
 }
@@ -293,7 +339,7 @@ func (h *GatewayHandler) KeyGroups(c *gin.Context) {
 		}
 		seen[g.ID] = true
 		position, isBound := bound[g.ID]
-		out = append(out, h.buildKeyInfoGroup(ctx, apiKey.UserID, g, isBound, isBound && position == 0, now))
+		out = append(out, h.buildKeyInfoGroup(ctx, apiKey, g, isBound, isBound && position == 0, now))
 	}
 	// The key's own groups first, in routing order, even when the user could no longer bind them today:
 	// the key still routes there and its owner needs to see what it pays.
@@ -319,24 +365,43 @@ func (h *GatewayHandler) KeyGroups(c *gin.Context) {
 	})
 }
 
-func (h *GatewayHandler) buildKeyInfoGroup(ctx context.Context, userID int64, g *service.Group, bound, primary bool, now time.Time) keyInfoGroup {
+func (h *GatewayHandler) buildKeyInfoGroup(ctx context.Context, apiKey *service.APIKey, g *service.Group, bound, primary bool, now time.Time) keyInfoGroup {
+	userID := apiKey.UserID
+	name := g.Name
+	desc := g.Description
+	baseRate := g.RateMultiplier
 	resolved := h.resolveKeyInfoGroupRate(ctx, userID, g)
+	if h.apiKeyService != nil && h.apiKeyService.SubsiteService() != nil {
+		var userSubsiteID *int64
+		if apiKey.User != nil {
+			userSubsiteID = apiKey.User.SubsiteID
+		}
+		if userSubsiteID != nil || apiKey.User == nil {
+			proj := h.apiKeyService.SubsiteService().ProjectSubsiteGroupForUser(ctx, userID, userSubsiteID, g.ID, name, desc, baseRate)
+			if proj.Applied {
+				name = proj.DisplayName
+				desc = proj.Description
+				baseRate = proj.L1Rate
+				resolved = proj.EffectiveRate
+			}
+		}
+	}
 	peak := g.PeakMultiplierAt(now)
 	item := keyInfoGroup{
 		ID:                      g.ID,
-		Name:                    g.Name,
-		Description:             g.Description,
+		Name:                    name,
+		Description:             desc,
 		Platform:                g.Platform,
 		Status:                  g.Status,
 		BoundToKey:              bound,
 		Primary:                 primary,
 		SubscriptionType:        g.SubscriptionType,
-		RateMultiplier:          g.RateMultiplier,
+		RateMultiplier:          baseRate,
 		ResolvedRateMultiplier:  resolved,
 		PeakRateEnabled:         g.PeakRateEnabled,
 		EffectiveRateMultiplier: resolved * peak,
 	}
-	if resolved != g.RateMultiplier {
+	if resolved != baseRate {
 		personal := resolved
 		item.UserRateMultiplier = &personal
 	}

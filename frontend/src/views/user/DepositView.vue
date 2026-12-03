@@ -44,7 +44,7 @@
         <div v-else-if="loadError" class="card deposit-view__empty" role="alert">
           <strong>{{ t('deposit.loadFailed') }}</strong>
           <p>{{ t('deposit.loadFailedHint') }}</p>
-          <button type="button" class="btn btn-secondary" @click="load">{{ t('deposit.retry') }}</button>
+          <UButton color="neutral" variant="outline" @click="load">{{ t('deposit.retry') }}</UButton>
         </div>
         <div v-else-if="!info?.enabled" class="card deposit-view__empty">
           <Icon name="wallet" size="md" />
@@ -56,25 +56,27 @@
             <div class="deposit-view__section-head deposit-view__section-head--network">
               <span class="deposit-view__step">01</span>
               <h2>{{ t('deposit.chooseNetwork') }}</h2>
-              <button v-if="current" type="button" class="btn btn-secondary btn-sm deposit-view__network-refresh"
+              <UButton v-if="current" color="neutral" variant="outline" size="sm" class="deposit-view__network-refresh"
                 :disabled="networkStatusRequest !== null" @click="refreshNetworkStatuses">
                 {{ t('deposit.refreshNetworkStatus') }}
-              </button>
+              </UButton>
             </div>
             <div class="deposit-view__chains" :aria-label="t('deposit.chain')">
-              <button v-for="c in chainOptions" :key="c.chain" type="button" class="deposit-view__chain"
+              <UButton v-for="c in chainOptions" :key="c.chain" color="neutral" variant="ghost" class="deposit-view__chain"
                 :class="{ 'deposit-view__chain--active': selectedChain === c.chain }"
                 :aria-pressed="selectedChain === c.chain" @click="selectChain(c.chain)">
-                <span class="deposit-view__chain-head">
-                  <span class="deposit-view__network-dot" aria-hidden="true"></span>
-                  {{ c.label }}
-                  <UBadge class="deposit-view__network-status" size="xs" variant="subtle"
-                    :color="c.badge.color">
-                    {{ c.badge.text }}
-                  </UBadge>
+                <span class="flex flex-col items-start gap-[0.3rem] text-left">
+                  <span class="deposit-view__chain-head">
+                    <span class="deposit-view__network-dot" aria-hidden="true"></span>
+                    {{ c.label }}
+                    <UBadge class="deposit-view__network-status" size="xs" variant="subtle"
+                      :color="c.badge.color">
+                      {{ c.badge.text }}
+                    </UBadge>
+                  </span>
+                  <span v-if="c.eta" class="deposit-view__chain-eta">{{ c.eta }}</span>
                 </span>
-                <span v-if="c.eta" class="deposit-view__chain-eta">{{ c.eta }}</span>
-              </button>
+              </UButton>
             </div>
             <div v-if="current && etaNotice" class="deposit-view__eta-notice rounded-lg" role="status">
               <span class="deposit-view__eta-mark" aria-hidden="true">i</span>
@@ -84,14 +86,14 @@
               <span class="deposit-view__notice-mark" aria-hidden="true">!</span>
               <p>{{ t('deposit.networkStatusHint.' + selectedNetworkNotice, { network: chainLabel(current.chain) }) }}</p>
             </div>
-            <div v-if="currentAssets.length > 1" class="deposit-view__assets" role="radiogroup"
+            <div v-if="currentAssets.length > 1" class="deposit-view__assets" role="group"
               :aria-label="t('deposit.chooseAsset')">
-              <button v-for="asset in currentAssets" :key="asset.symbol" type="button" class="deposit-view__asset"
+              <UButton v-for="asset in currentAssets" :key="asset.symbol" color="neutral" variant="ghost" class="deposit-view__asset"
                 :class="{ 'deposit-view__asset--active': selectedSymbol === asset.symbol }"
-                :aria-checked="selectedSymbol === asset.symbol" role="radio"
+                :aria-pressed="selectedSymbol === asset.symbol"
                 @click="selectedAsset = asset.symbol">
                 {{ assetLabel(asset) }}
-              </button>
+              </UButton>
             </div>
             <template v-if="current && !networkTransferBlocked">
               <div class="deposit-view__section-head deposit-view__section-head--address">
@@ -110,9 +112,9 @@
                 <div class="deposit-view__address-info">
                   <span class="deposit-view__label">{{ t('deposit.yourAddress') }} · {{ chainLabel(current.chain) }}</span>
                   <code class="deposit-view__address rounded-md">{{ current.address }}</code>
-                  <button type="button" class="btn btn-primary deposit-view__copy" @click="copyAddress">
+                  <UButton class="deposit-view__copy justify-center" @click="copyAddress">
                     {{ copied ? t('deposit.copied') : t('deposit.copyAddress') }}
-                  </button>
+                  </UButton>
                   <p class="deposit-view__copy-status" role="status" aria-live="polite">{{ copyError ? t('deposit.copyFailed') : t('deposit.exclusiveNotice') }}</p>
                 </div>
               </div>
@@ -133,11 +135,30 @@
             <dl class="deposit-view__terms">
               <div v-if="selectedMarketPriced">
                 <dt>{{ t('deposit.settlementLabel') }}</dt>
-                <dd class="deposit-view__settlement">{{ t('deposit.settlementMarket') }}</dd>
+                <dd class="deposit-view__settlement">
+                  {{ t('deposit.settlementMarket') }}
+                  <span v-if="creditBonusPercent > 0" class="deposit-view__bonus-badge" data-testid="deposit-rate-bonus-badge">
+                    {{ t('deposit.settlementBonusBadge', { percent: formattedBonusPercent }) }}
+                  </span>
+                </dd>
               </div>
               <div v-else-if="selectedFixedRate !== null">
                 <dt>{{ t('deposit.rateLabel') }}</dt>
-                <dd>1 {{ rateUnit }} <span>= {{ selectedFixedRate }} {{ t('deposit.balanceUnits') }}</span></dd>
+                <dd>
+                  1 {{ rateUnit }} <span>= {{ formattedFixedRate }} {{ t('deposit.balanceUnits') }}</span>
+                  <span v-if="creditBonusPercent > 0" class="deposit-view__bonus-badge" data-testid="deposit-rate-bonus-badge">
+                    {{ t('deposit.rateBonusBadge', { percent: formattedBonusPercent }) }}
+                  </span>
+                </dd>
+              </div>
+              <div v-else-if="isOkxC2CRate" data-testid="deposit-rate-okx-pending">
+                <dt>{{ t('deposit.rateLabel') }}</dt>
+                <dd class="deposit-view__settlement">
+                  {{ t('deposit.settlementOkxPending') }}
+                  <span v-if="creditBonusPercent > 0" class="deposit-view__bonus-badge" data-testid="deposit-rate-bonus-badge">
+                    {{ t('deposit.settlementBonusBadge', { percent: formattedBonusPercent }) }}
+                  </span>
+                </dd>
               </div>
               <div>
                 <dt>{{ selectedMarketPriced ? t('deposit.minLabelUsd') : t('deposit.minLabel') }}</dt>
@@ -150,6 +171,9 @@
             </dl>
             <p v-if="selectedMarketPriced && referencePrice" class="deposit-view__reference">
               {{ t('deposit.referencePrice', { price: '$' + referencePrice }) }}
+            </p>
+            <p v-else-if="!selectedMarketPriced && isOkxC2CRate && selectedFixedRate !== null" class="deposit-view__reference" data-testid="deposit-rate-source-note">
+              {{ okxRateCaption }}
             </p>
             <p v-if="selectedInstantCredit" class="deposit-view__instant-rule rounded-lg" data-testid="deposit-instant-credit-rule">
               {{ t('deposit.instantCreditRule') }}
@@ -241,8 +265,8 @@
                   <a v-if="supportLink" :href="supportLink" target="_blank" rel="noopener noreferrer"
                     class="deposit-view__support-action" data-testid="deposit-support-link">{{ t('deposit.revokedSupportAction') }}</a>
                   <template v-else-if="contactInfo">
-                    <button type="button" class="deposit-view__support-action" data-testid="deposit-support-copy"
-                      @click="copySupportContact">{{ t('deposit.revokedSupportAction') }}</button>
+                    <UButton variant="link" size="xs" class="deposit-view__support-action p-0" data-testid="deposit-support-copy"
+                      @click="copySupportContact">{{ t('deposit.revokedSupportAction') }}</UButton>
                     <span class="deposit-view__support-contact">{{ contactInfo }}</span>
                     <span v-if="supportCopied" class="deposit-view__support-copied" role="status"
                       data-testid="deposit-support-copied">{{ t('deposit.supportCopied') }}</span>
@@ -313,6 +337,7 @@ import { useKeyRotationGate } from '@/composables/useKeyRotationGate'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { explorerTxURL } from '@/utils/cryptoExplorer'
+import { formatBonusPercent, formatCreditRate, normalizeCreditBonusPercent } from '@/utils/cryptoRate'
 import {
   depositTransferIdentity, findNewDepositKeys, isSameDepositHistory, uniqueDepositRowKeys,
 } from '@/utils/depositHistorySync'
@@ -509,12 +534,29 @@ const selectedFixedRate = computed<number | null>(() => {
   return typeof legacyRate === 'number' && Number.isFinite(legacyRate) ? legacyRate : null
 })
 
+const formattedFixedRate = computed(() => {
+  if (selectedFixedRate.value === null) return ''
+  return formatCreditRate(selectedFixedRate.value)
+})
+
+const creditBonusPercent = computed(() => normalizeCreditBonusPercent(info.value?.bonus_percent))
+
+const formattedBonusPercent = computed(() => formatBonusPercent(creditBonusPercent.value))
+
 // Display-only market quote ("about $3210.12"). Empty when the backend could
 // not reach the price feed: the page then shows no reference line at all.
 const referencePrice = computed(() => {
   if (!selectedMarketPriced.value) return ''
   const price = selectedOption.value?.reference_price_usd
   return typeof price === 'string' ? price.trim() : ''
+})
+
+const isOkxC2CRate = computed(() => info.value?.rate_source === 'okx_c2c')
+
+const okxRateCaption = computed(() => {
+  const updatedAt = info.value?.rate_updated_at?.trim()
+  if (updatedAt) return t('deposit.rateSourceOkxUpdated', { time: formatTime(updatedAt) })
+  return t('deposit.rateSourceOkx')
 })
 
 const limitUnit = computed(() => (selectedMarketPriced.value ? 'USD' : rateUnit.value))
@@ -965,19 +1007,56 @@ function resetNetworkStatuses() {
   applyNetworkStatuses([])
 }
 
+const OKX_RATE_REFRESH_MS = 10 * 60 * 1000
+let rateRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let rateRefreshInFlight = false
+
+function stopRateRefresh() {
+  if (rateRefreshTimer) clearTimeout(rateRefreshTimer)
+  rateRefreshTimer = null
+}
+
+function scheduleRateRefresh() {
+  stopRateRefresh()
+  if (disposed || depositBlocked.value || !isOkxC2CRate.value || document.visibilityState === 'hidden') return
+  rateRefreshTimer = setTimeout(() => void refreshDepositRate(), OKX_RATE_REFRESH_MS)
+}
+
+async function refreshDepositRate() {
+  if (disposed || depositBlocked.value || loading.value || !isOkxC2CRate.value || rateRefreshInFlight) return
+  stopRateRefresh()
+  rateRefreshInFlight = true
+  try {
+    const next = await getDepositInfo()
+    if (disposed || depositBlocked.value) return
+    info.value = next
+    if (!next.chains.some(c => c.chain === selectedChain.value)) {
+      selectedChain.value = next.chains[0]?.chain ?? ''
+    }
+  } catch (error) {
+    if (isKeyRotationRequiredError(error)) keyRotationDenied.value = true
+  } finally {
+    rateRefreshInFlight = false
+    scheduleRateRefresh()
+  }
+}
+
 function onVisibilityChange() {
   if (document.visibilityState === 'hidden') {
     stopPolling()
+    stopRateRefresh()
     return
   }
   // Browser timers can be throttled while the tab is hidden.
   applyNetworkStatuses(networkStatuses.value)
   void refreshNetworkStatuses()
+  if (isOkxC2CRate.value) void refreshDepositRate()
   if (canPollHistory.value) void refreshHistory()
 }
 
 async function load() {
   stopPolling()
+  stopRateRefresh()
   loading.value = true
   loadError.value = false
   void refreshNetworkStatuses()
@@ -993,6 +1072,7 @@ async function load() {
   } finally {
     loading.value = false
   }
+  scheduleRateRefresh()
   // Wait for deposit-info to reach the existing gate before reading history.
   // Closed funding and ordinary read errors still allow the history request.
   void refreshHistory()
@@ -1001,6 +1081,7 @@ async function load() {
 watch(depositBlocked, (blocked) => {
   if (blocked) {
     stopPolling()
+    stopRateRefresh()
     resetNetworkStatuses()
     clearFreshRecords()
     historyLoadedOnce.value = false
@@ -1008,6 +1089,7 @@ watch(depositBlocked, (blocked) => {
   } else {
     initialHistoryLoading.value = !historyLoadedOnce.value
     void refreshNetworkStatuses()
+    scheduleRateRefresh()
     void refreshHistory()
   }
 })
@@ -1035,6 +1117,7 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('focus', onWindowFocus)
   stopPolling()
+  stopRateRefresh()
   resetNetworkStatuses()
   clearFreshRecords()
   if (copyTimer) clearTimeout(copyTimer)
@@ -1073,7 +1156,7 @@ onUnmounted(() => {
 .deposit-view__token { padding: .15rem .5rem; border-radius: .375rem; border: 1px solid color-mix(in oklab, var(--app-amount-positive) 28%, transparent); background: color-mix(in oklab, var(--app-amount-positive) 12%, transparent); color: var(--app-amount-positive); font-size: .6875rem; font-weight: 600; }
 .deposit-view__address-block { display: grid; grid-template-columns: 12.5rem minmax(0, 1fr); gap: 1.25rem; align-items: start; }
 .deposit-view__qr-wrap { text-align: center; }
-.deposit-view__qr { width: 12.5rem; min-height: 12.5rem; display: grid; place-items: center; border: 1px solid #e5e5e5; border-radius: 8px; background: white; color: #334155; overflow: hidden; }
+.deposit-view__qr { width: 12.5rem; min-height: 12.5rem; display: grid; place-items: center; border: 1px solid var(--ui-border); border-radius: 8px; background: white; color: #334155; overflow: hidden; }
 .deposit-view__qr canvas { display: block; max-width: 100%; height: auto !important; }
 .deposit-view__qr-wrap p { margin-top: .625rem; font-size: .75rem; color: var(--signal-muted, var(--ui-text-muted)); }
 .deposit-view__label { display: block; margin: .2rem 0 .625rem; font-size: .75rem; color: var(--signal-muted, var(--ui-text-muted)); }
@@ -1090,6 +1173,7 @@ onUnmounted(() => {
 .deposit-view__terms dd { margin-top: .5rem; font-size: 1.1875rem; font-weight: 600; font-variant-numeric: tabular-nums; }
 .deposit-view__terms dd span { font-size: .8125rem; font-weight: 400; }
 .deposit-view__terms dd.deposit-view__settlement { font-size: .9375rem; line-height: 1.55; font-weight: 600; }
+.deposit-view__terms dd .deposit-view__bonus-badge { display: flex; align-items: center; width: fit-content; margin-top: .375rem; padding: .15rem .55rem; border-radius: 999px; border: 1px solid color-mix(in oklab, var(--app-amount-positive) 28%, transparent); background: color-mix(in oklab, var(--app-amount-positive) 12%, transparent); color: var(--app-amount-positive); font-size: .75rem; font-weight: 600; line-height: 1.4; }
 .deposit-view__reference { margin-top: .75rem; color: var(--signal-muted, var(--ui-text-muted)); font-size: .75rem; font-variant-numeric: tabular-nums; line-height: 1.6; }
 .deposit-view__confirmation { display: flex; align-items: flex-start; gap: .625rem; margin-top: .5rem; padding: 1rem; border-radius: .5rem; background: color-mix(in oklab, var(--app-amount-positive) 7%, transparent); }
 .deposit-view__confirmation-dot { width: .375rem; height: .375rem; flex-shrink: 0; margin-top: .4rem; background: var(--app-amount-positive); border-radius: 50%; }
@@ -1164,8 +1248,10 @@ a.deposit-view__hash { text-decoration: none; transition: color 140ms var(--ease
   .deposit-view__address-block { grid-template-columns: minmax(0, 1fr); }
   .deposit-view__qr-wrap { justify-self: center; }
   .deposit-view__terms { grid-template-columns: minmax(0, 1fr); gap: 0; }
-  .deposit-view__terms > div { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
-  .deposit-view__terms dd { margin-top: 0; font-size: 1rem; text-align: right; }
+  .deposit-view__terms > div { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .25rem 1rem; }
+  .deposit-view__terms dt { flex: 0 1 auto; min-width: 0; overflow-wrap: break-word; }
+  .deposit-view__terms dd { flex: 0 1 auto; min-width: 0; margin-top: 0; margin-left: auto; font-size: 1rem; text-align: right; }
+  .deposit-view__terms dd .deposit-view__bonus-badge { margin-left: auto; }
   .deposit-view__callout { max-width: none; }
   .deposit-view__hash-row { width: 100%; max-width: 100%; justify-content: space-between; }
   .deposit-view__progress { max-width: none; }

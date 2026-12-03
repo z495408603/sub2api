@@ -1,10 +1,12 @@
 import adminAccessKeys from './adminAccessKeys'
 import opsCenter from './opsCenter'
+import upstreamChannels from './upstreamChannels'
 import landing from './landing'
 import common from './common'
 import dashboard from './dashboard'
 import channelMonitorV2 from './channelMonitorV2'
 import channelMonitorV3 from './channelMonitorV3'
+import vendorStatus from './vendorStatus'
 import groupSignals from './groupSignals'
 import batchImage from './batchImage'
 import tickets from './tickets'
@@ -16,6 +18,8 @@ import connections from './connections'
 import requestTiming from './requestTiming'
 import traffic from './traffic'
 import subsiteAdmin from './subsiteAdmin'
+import subsiteApply from './subsiteApply'
+import teams from './teams'
 import ipAudit from '@/features/ip-audit/locale.en'
 import {en as moderationCategories} from '@/features/ip-risk/moderationCategories.locale'
 
@@ -29,7 +33,7 @@ import { serverlessMessages } from '@/components/admin/operations/serverlessMess
 export default {
  serverless: serverlessMessages.en.serverless,
   opsAutomation: opsAutomationMessages.en.opsAutomation,
-  accountOps, channelOps, opsCenter,
+  accountOps, channelOps, opsCenter, upstreamChannels,
   qualityOps: { refresh: 'Refresh', accounts: 'Accounts', loadMore: 'Load more' },
   adminAccessKeys,
   ...landing,
@@ -37,6 +41,7 @@ export default {
   ...dashboard,
   ...channelMonitorV2,
   ...channelMonitorV3,
+  ...vendorStatus,
   ...groupSignals,
   ...batchImage,
   ...tickets,
@@ -44,5 +49,5 @@ export default {
   ...misc,
   ...deposit,
   ...docs,
-  connections,requestTiming,traffic,subsiteAdmin,ipAudit,moderationCategories,
+  connections,requestTiming,traffic,subsiteAdmin,subsiteApply,teams,ipAudit,moderationCategories,
 }

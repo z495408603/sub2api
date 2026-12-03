@@ -374,7 +374,30 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		)
 	}
 
+	outboundServiceTier := extractOpenAIServiceTier(reqBody)
+	reasoningEffort := extractOpenAIReasoningEffort(reqBody, mappedModel, originalModel)
+	_ = resolvePayloadBytes()
+	// The request frame has already been written to the upstream WebSocket.
+	// Release local references to the decoded map and raw body immediately, and
+	// release payload once downstream output commits past all fallback paths.
+	reqBody = nil
+	rawBody = nil
 	usage := &OpenAIUsage{}
+	estimatedInputTokens := 0
+	hasEstimatedInputTokens := false
+	wsReleaseCtx, releaseWSBody := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+		if !hasEstimatedInputTokens && len(payload) > 0 &&
+			usage.InputTokens == 0 && usage.CacheReadInputTokens == 0 &&
+			usage.CacheCreationInputTokens == 0 && usage.ImageInputTokens == 0 {
+			estimatedInputTokens, _ = estimateIncompleteResponsesInput(payload)
+			hasEstimatedInputTokens = true
+		}
+		reqBody = nil
+		rawBody = nil
+		payload = nil
+	})
+	defer releaseWSBody()
+
 	imageCounter := newOpenAIImageOutputCounter()
 	// 内置检索按次计费（issue #491）：WebSocket Responses 通道同样是 Codex/GPT
 	// 家族主要出流路径，必须与 SSE 通道同一口径统计。
@@ -400,6 +423,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	firstEventType := ""
 	lastEventType := ""
 	upstreamTerminalEvent := ""
+	nonBillableUpstreamError := false
 	clientDisconnected := false
 	// What the upstream produced, kept in case the client leaves before the terminal
 	// event and the turn has to be billed from an estimate.
@@ -438,11 +462,13 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			UpstreamResponseModel:         responseModelObserver.Model(),
 			UpstreamResponseModelConflict: responseModelObserver.Conflict(),
 			UpstreamResponseServiceTier:   responseModelObserver.ServiceTier(),
-			ServiceTier:                   resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, extractOpenAIServiceTier(reqBody)),
-			ReasoningEffort:               extractOpenAIReasoningEffort(reqBody, mappedModel, originalModel),
+			UpstreamEndpoint:              openAIActualResponsesUpstreamEndpoint(c),
+			ServiceTier:                   resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, outboundServiceTier),
+			ReasoningEffort:               reasoningEffort,
 			Stream:                        reqStream,
 			OpenAIWSMode:                  true,
 			UpstreamTerminalEvent:         upstreamTerminalEvent,
+			NonBillableUpstreamError:      nonBillableUpstreamError,
 			ResponseHeaders:               lease.HandshakeHeaders(),
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
@@ -491,8 +517,21 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 		// Keep the upstream event intact for usage, account side effects and
 		// terminal classification; only the bytes written to the client change.
-		if eventType := gjson.GetBytes(message, "type").String(); eventType == "error" || eventType == "response.failed" {
-			message = clientprivacy.JSON(message)
+		if eventType := gjson.GetBytes(message, "type").String(); eventType == "error" || eventType == "response.failed" || openAIWSMessageIsFailedTerminal(eventType, message) {
+			if IsUpstreamFinancialError(0, message) {
+				redactType := eventType
+				if redactType != "error" {
+					redactType = "response.failed"
+				}
+				message = redactUpstreamFinancialEvent(message, redactType)
+			} else {
+				if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(message); changed {
+					message = stripped
+				}
+				if ContextShouldRedactUpstreamErrors(c) {
+					message = clientprivacy.JSON(message)
+				}
+			}
 		}
 		frame := make([]byte, 0, len(message)+8)
 		frame = append(frame, "data: "...)
@@ -500,7 +539,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		frame = append(frame, '\n', '\n')
 		_, wErr := c.Writer.Write(frame)
 		if wErr == nil {
-			wroteDownstream = true
+			if !wroteDownstream {
+				wroteDownstream = true
+				TriggerRequestBodyRelease(wsReleaseCtx, c, account)
+			}
 			pendingFlushEvents++
 			flushStreamWriter(forceFlush)
 			return
@@ -679,8 +721,12 @@ readLoop:
 			searchCounter += countNativeSearchCallsInSSEDataDedup(message, searchSeen, searchSkipFunctionTools)
 		}
 
-		if eventType == "error" || eventType == "response.failed" {
-			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
+		failedTerminal := openAIWSMessageIsFailedTerminal(eventType, message)
+		if eventType == "error" || eventType == "response.failed" || failedTerminal {
+			cyberHit := markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
+			nonBillableUpstreamError = !cyberHit
+		} else if eventType == "response.completed" || eventType == "response.done" {
+			nonBillableUpstreamError = false
 		}
 
 		if eventType == "error" {
@@ -752,10 +798,16 @@ readLoop:
 						clientErrType = "upstream_error"
 					}
 				}
+				outErrType := clientErrType
+				outErrMsg := errMsg
+				if ContextShouldRedactUpstreamErrors(c) {
+					outErrType = clientprivacy.ErrorType(statusCode, clientprivacy.Text(clientErrType))
+					outErrMsg = ClientUpstreamErrorMessage(clientprivacy.Text(errMsg))
+				}
 				c.JSON(statusCode, gin.H{
 					"error": gin.H{
-						"type":    clientprivacy.ErrorType(statusCode, clientprivacy.Text(clientErrType)),
-						"message": ClientUpstreamErrorMessage(clientprivacy.Text(errMsg)),
+						"type":    outErrType,
+						"message": outErrMsg,
 					},
 				})
 			}
@@ -802,12 +854,13 @@ readLoop:
 					status, errType, errMsg := balanceHoldAbortClientError(topUpErr)
 					writeResponsesError(c, status, errType, errMsg)
 				}
+				nonBillableUpstreamError = false
 				result := resultWithUsage()
 				if reqStream {
 					result.ImageCount = imageCounter.Count()
 					result.ImageOutputSizes = imageCounter.Sizes()
 				}
-				applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput, payload, incompleteOpenAIWSTurn{
+				applyIncompleteOpenAIWSTurnUsageWithEstimate(account, &result.Usage, turnOutput, payload, estimatedInputTokens, hasEstimatedInputTokens, incompleteOpenAIWSTurn{
 					mode:       "forward_v2",
 					model:      mappedModel,
 					responseID: responseID,
@@ -833,7 +886,8 @@ readLoop:
 		// The request reached the upstream and its answer was cut short by the client
 		// leaving: bill an estimate of what was produced.
 		result := resultWithUsage()
-		applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput, payload, incompleteOpenAIWSTurn{
+		result.NonBillableUpstreamError = false
+		applyIncompleteOpenAIWSTurnUsageWithEstimate(account, &result.Usage, turnOutput, payload, estimatedInputTokens, hasEstimatedInputTokens, incompleteOpenAIWSTurn{
 			mode:       "forward_v2",
 			model:      mappedModel,
 			responseID: responseID,
@@ -872,10 +926,22 @@ readLoop:
 		}
 
 		clientResponse := finalResponse
-		if gjson.GetBytes(finalResponse, "status").String() == "failed" || gjson.GetBytes(finalResponse, "error").Exists() && gjson.GetBytes(finalResponse, "error").Type != gjson.Null {
-			clientResponse = clientprivacy.JSON(finalResponse)
+		finalFailed := gjson.GetBytes(finalResponse, "status").String() == "failed" ||
+			openAIErrorValuePresent(gjson.GetBytes(finalResponse, "error"))
+		if finalFailed && IsUpstreamFinancialError(0, finalResponse) {
+			nonBillableUpstreamError = true
+			WriteUpstreamFinancialError(c, 0, finalResponse)
+		} else {
+			if finalFailed {
+				if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(clientResponse); changed {
+					clientResponse = stripped
+				}
+				if ContextShouldRedactUpstreamErrors(c) {
+					clientResponse = clientprivacy.JSON(clientResponse)
+				}
+			}
+			c.Data(http.StatusOK, "application/json", clientResponse)
 		}
-		c.Data(http.StatusOK, "application/json", clientResponse)
 	} else {
 		flushStreamWriter(true)
 	}

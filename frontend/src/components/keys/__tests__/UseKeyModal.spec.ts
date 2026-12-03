@@ -1244,11 +1244,199 @@ describe('UseKeyModal no-group warning', () => {
     expect(wrapper.find('[data-test="use-key-assign-group"]').exists()).toBe(false)
   })
 
-  it('uses neutral-400/500 tokens rather than slate-* in highlighted code blocks', () => {
+  it('uses semantic dual-theme tokens rather than slate-* in highlighted code blocks', () => {
     const wrapper = mountModal('gemini')
     const html = wrapper.find('pre code').html()
     expect(html).not.toContain('text-slate-')
-    expect(html).toContain('text-neutral-400')
-    expect(html).toContain('text-neutral-500')
+    expect(html).toContain('text-muted')
+    expect(html).toContain('text-dimmed')
+  })
+
+  it('wires ARIA ids, aria-controls, tabpanel, and aria-labelledby for client and shell tabs', async () => {
+    const wrapper = mount(UseKeyModal, {
+      props: {
+        show: true,
+        apiKey: 'test-key-openai-aria',
+        baseUrl: 'https://example.com/v1',
+        platform: 'openai',
+        allowMessagesDispatch: true
+      },
+      global: {
+        stubs: {
+          BaseDialog: {
+            template: '<div><slot /><slot name="footer" /></div>'
+          },
+          Icon: {
+            template: '<span />'
+          },
+          Select: SelectStub
+        }
+      }
+    })
+
+    const clientPanel = wrapper.get('#use-key-client-panel')
+    expect(clientPanel.attributes('role')).toBe('tabpanel')
+    expect(clientPanel.attributes('aria-labelledby')).toBe('use-key-client-tab-codex')
+
+    const clientTabs = wrapper.findAll('nav[aria-label="Client"] [role="tab"]')
+    expect(clientTabs.length).toBeGreaterThan(0)
+    for (const tab of clientTabs) {
+      expect(tab.attributes('id')).toMatch(/^use-key-client-tab-/)
+      expect(tab.attributes('aria-controls')).toBe('use-key-client-panel')
+    }
+
+    const shellPanel = wrapper.get('#use-key-shell-panel')
+    expect(shellPanel.attributes('role')).toBe('tabpanel')
+    expect(shellPanel.attributes('aria-labelledby')).toBe('use-key-shell-tab-unix')
+
+    const shellTabs = wrapper.findAll('nav[aria-label="Tabs"] [role="tab"]')
+    expect(shellTabs.length).toBe(2)
+    for (const tab of shellTabs) {
+      expect(tab.attributes('id')).toMatch(/^use-key-shell-tab-/)
+      expect(tab.attributes('aria-controls')).toBe('use-key-shell-panel')
+    }
+
+    await wrapper.get('#use-key-shell-tab-windows').trigger('click')
+    await nextTick()
+    expect(wrapper.get('#use-key-shell-panel').attributes('aria-labelledby')).toBe('use-key-shell-tab-windows')
+
+    await wrapper.get('#use-key-client-tab-opencode').trigger('click')
+    await nextTick()
+    expect(wrapper.get('#use-key-client-panel').attributes('aria-labelledby')).toBe('use-key-client-tab-opencode')
+    expect(wrapper.find('#use-key-shell-panel').exists()).toBe(false)
+  })
+
+  it('resets activeClientTab to defaultClientTab when clientTabs removes the active tab', async () => {
+    const wrapper = mount(UseKeyModal, {
+      props: {
+        show: true,
+        apiKey: 'test-key-openai-reset',
+        baseUrl: 'https://example.com/v1',
+        platform: 'openai',
+        allowMessagesDispatch: true
+      },
+      global: {
+        stubs: {
+          BaseDialog: {
+            template: '<div><slot /><slot name="footer" /></div>'
+          },
+          Icon: {
+            template: '<span />'
+          },
+          Select: SelectStub
+        }
+      }
+    })
+
+    const claudeTab = wrapper.get('#use-key-client-tab-claude')
+    await claudeTab.trigger('click')
+    await nextTick()
+    expect(claudeTab.attributes('aria-selected')).toBe('true')
+    expect(claudeTab.attributes('tabindex')).toBe('0')
+
+    await wrapper.setProps({ allowMessagesDispatch: false })
+    await nextTick()
+
+    expect(wrapper.find('#use-key-client-tab-claude').exists()).toBe(false)
+    const codexTab = wrapper.get('#use-key-client-tab-codex')
+    expect(codexTab.attributes('aria-selected')).toBe('true')
+    expect(codexTab.attributes('tabindex')).toBe('0')
+    expect(wrapper.get('#use-key-client-panel').attributes('aria-labelledby')).toBe('use-key-client-tab-codex')
+  })
+
+  it('replaces Sub2API brand/env/provider identifiers with dynamic subsite brand and blocks cross-host main URLs', async () => {
+    const windowAny = window as Window & { __APP_CONFIG__?: Record<string, unknown> }
+    windowAny.__APP_CONFIG__ = {
+      subsite_id: 101,
+      subsite_domain: 'partner.example.test',
+      site_name: 'Partner "Cloud"\nAI',
+    }
+    try {
+      const grokWrapper = mount(UseKeyModal, {
+        props: {
+          show: true,
+          apiKey: 'test-key-partner-001',
+          baseUrl: 'https://api.main-platform.test/v1',
+          platform: 'grok',
+          isSubsite: true,
+        },
+        global: {
+          stubs: {
+            BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+            Icon: { template: '<span />' },
+            Select: SelectStub,
+          },
+        },
+      })
+
+      const grokBuildCode = grokWrapper.findAll('pre code').map((code) => code.text()).join('\n')
+      expect(grokBuildCode).toContain('https://partner.example.test/v1')
+      expect(grokBuildCode).not.toContain('main-platform.test')
+      expect(grokBuildCode).not.toMatch(/sub2api/i)
+      expect(grokBuildCode).toContain('description = "Grok 4.5 via Partner \\"Cloud\\" AI (Responses)"')
+
+      // Grok Codex tab
+      const codexTab = grokWrapper.findAll('button').find((b) =>
+        b.text().includes('keys.useKeyModal.cliTabs.codexCli'),
+      )!
+      await codexTab.trigger('click')
+      await nextTick()
+      const grokCodexCode = grokWrapper.findAll('pre code').map((code) => code.text()).join('\n')
+      expect(grokCodexCode).toContain('model_provider = "partner_cloud_ai"')
+      expect(grokCodexCode).toContain('[model_providers.partner_cloud_ai]')
+      expect(grokCodexCode).toContain('env_key = "PARTNER_CLOUD_AI_API_KEY"')
+      expect(grokCodexCode).toContain('base_url = "https://partner.example.test/v1"')
+      expect(grokCodexCode).not.toMatch(/sub2api/i)
+
+      // OpenCode tab
+      const opencodeTab = grokWrapper.findAll('button').find((b) =>
+        b.text().includes('keys.useKeyModal.cliTabs.opencode'),
+      )!
+      await opencodeTab.trigger('click')
+      await nextTick()
+      const opencodeJson = JSON.parse(grokWrapper.find('pre code').text())
+      expect(opencodeJson.provider.grok.name).toContain('Grok via Partner')
+      expect(opencodeJson.provider.grok.name).not.toMatch(/sub2api/i)
+      expect(opencodeJson.provider.grok.options.baseURL).toBe('https://partner.example.test/v1')
+      grokWrapper.unmount()
+
+      // Routed Codex (deepseek) with blank/fallback "Sub2API" siteName on subsite falls back to subsite hostname
+      windowAny.__APP_CONFIG__ = {
+        subsite_id: 101,
+        subsite_domain: 'relay.partner.test',
+        site_name: 'Sub2API',
+      }
+      const deepseekWrapper = mount(UseKeyModal, {
+        props: {
+          show: true,
+          apiKey: 'test-key-partner-002',
+          baseUrl: '',
+          siteName: 'Sub2API',
+          platform: 'deepseek',
+          isSubsite: true,
+        },
+        global: {
+          stubs: {
+            BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+            Icon: { template: '<span />' },
+            Select: SelectStub,
+          },
+        },
+      })
+      const dsCodexTab = deepseekWrapper.findAll('button').find((b) =>
+        b.text().includes('keys.useKeyModal.cliTabs.codexCli'),
+      )!
+      await dsCodexTab.trigger('click')
+      await nextTick()
+      const dsCodexCode = deepseekWrapper.findAll('pre code').map((code) => code.text()).join('\n')
+      expect(dsCodexCode).toContain('model_provider = "relay_partner_test"')
+      expect(dsCodexCode).toContain('name = "relay.partner.test DeepSeek"')
+      expect(dsCodexCode).toContain('env_key = "RELAY_PARTNER_TEST_API_KEY"')
+      expect(dsCodexCode).toContain('base_url = "https://relay.partner.test/v1"')
+      expect(dsCodexCode).not.toMatch(/sub2api/i)
+      deepseekWrapper.unmount()
+    } finally {
+      delete windowAny.__APP_CONFIG__
+    }
   })
 })

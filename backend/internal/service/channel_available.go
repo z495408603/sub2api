@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"golang.org/x/sync/errgroup"
 )
 
 // AvailableGroupRef 渠道视图中关联分组的简要信息。
@@ -50,14 +52,32 @@ type AvailableChannel struct {
 // 前置条件：s.groupRepo 必须非 nil（由 wire DI 保证）。直接 nil-deref 用于 fail-fast，
 // 避免静默掩盖注入缺失。
 func (s *ChannelService) ListAvailable(ctx context.Context) ([]AvailableChannel, error) {
-	channels, err := s.repo.ListAll(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list channels: %w", err)
+	if s == nil || s.repo == nil || s.groupRepo == nil {
+		panic("ChannelService.ListAvailable: nil repository")
 	}
-
-	groups, err := s.groupRepo.ListActive(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list active groups: %w", err)
+	var (
+		channels []Channel
+		groups   []Group
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		res, err := s.repo.ListAll(gctx)
+		if err != nil {
+			return fmt.Errorf("list channels: %w", err)
+		}
+		channels = res
+		return nil
+	})
+	g.Go(func() error {
+		res, err := listActiveGroupsLite(gctx, s.groupRepo)
+		if err != nil {
+			return fmt.Errorf("list active groups: %w", err)
+		}
+		groups = res
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	groupByID := make(map[int64]AvailableGroupRef, len(groups))
 	for i := range groups {
@@ -131,20 +151,22 @@ func fillGlobalPricingFallback(pricingService *PricingService, models []Supporte
 }
 
 // pricingNeedsFallback 判定一个 ChannelModelPricing 是否需要走全局回落。
-// 价格全部缺失（无 flat 字段且无任何带价 interval）即视为未配置。
+// 价格全部缺失（无 flat 字段且无任何带价/带倍率 interval）即视为未配置；
+// 只要管理员配置了任一价格或倍率字段，绝不用全局定价覆盖。
 func pricingNeedsFallback(p *ChannelModelPricing) bool {
 	if p == nil {
 		return true
 	}
 	if p.InputPrice != nil || p.OutputPrice != nil ||
 		p.CacheWritePrice != nil || p.CacheWrite1hPrice != nil || p.CacheWrite12hPrice != nil || p.CacheReadPrice != nil ||
-		p.ImageOutputPrice != nil || p.PerRequestPrice != nil {
+		p.ImageInputPrice != nil || p.ImageOutputPrice != nil || p.PerRequestPrice != nil {
 		return false
 	}
 	for _, iv := range p.Intervals {
 		if iv.InputPrice != nil || iv.OutputPrice != nil ||
 			iv.CacheWritePrice != nil || iv.CacheWrite1hPrice != nil || iv.CacheWrite12hPrice != nil || iv.CacheReadPrice != nil ||
-			iv.PerRequestPrice != nil {
+			iv.PerRequestPrice != nil || iv.InputMultiplier != nil || iv.OutputMultiplier != nil ||
+			iv.CacheWriteMultiplier != nil || iv.CacheReadMultiplier != nil {
 			return false
 		}
 	}

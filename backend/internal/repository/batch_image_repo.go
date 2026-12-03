@@ -810,36 +810,39 @@ func createBatchImageJobWithSQL(ctx context.Context, sqlq batchImageSQLExecutor,
 	}
 	return scanBatchImageJob(sqlq.QueryRowContext(ctx, `
 INSERT INTO batch_image_jobs (
-    batch_id, user_id, api_key_id, account_id, provider, model, task_name, parent_batch_id, status,
+    batch_id, user_id, team_id, api_key_id, account_id, provider, model, task_name, parent_batch_id, status,
     provider_job_name, provider_input_ref, provider_output_ref, gcs_input_uri, gcs_output_uri,
     item_count, success_count, fail_count, cancelled_count,
     estimated_cost, hold_amount, actual_cost,
     base_unit_price, group_rate_multiplier, account_rate_multiplier,
     batch_discount_multiplier, hold_multiplier, billable_unit_price, hold_unit_price,
     subsite_floor_rate, subsite_spread_eligible,
+    group_id, subsite_id, subsite_self_operated, subsite_funding_mode, subsite_effective_rate,
     pricing_snapshot_version,
     currency, hold_id,
     idempotency_key, request_hash, manifest_hash, retry_count, session_id, output_expires_at
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9,
-    $10, $11, $12, $13, $14,
-    $15, $16, $17, $18,
-    $19, $20, $21,
-    $22, $23, $24,
-    $25, $26, $27, $28,
-    $29, $30,
-    $31,
-    $32, $33,
-    $34, $35, $36, $37, $38, $39
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+    $11, $12, $13, $14, $15,
+    $16, $17, $18, $19,
+    $20, $21, $22,
+    $23, $24, $25,
+    $26, $27, $28, $29,
+    $30, $31,
+    $32, $33, $34, $35, $36,
+    $37,
+    $38, $39,
+    $40, $41, $42, $43, $44, $45
 )
 RETURNING `+batchImageJobColumns,
-		params.BatchID, params.UserID, params.APIKeyID, params.AccountID, params.Provider, params.Model, params.TaskName, params.ParentBatchID, params.Status,
+		params.BatchID, params.UserID, params.TeamID, params.APIKeyID, params.AccountID, params.Provider, params.Model, params.TaskName, params.ParentBatchID, params.Status,
 		params.ProviderJobName, params.ProviderInputRef, params.ProviderOutputRef, params.GCSInputURI, params.GCSOutputURI,
 		params.ItemCount, params.SuccessCount, params.FailCount, params.CancelledCount,
 		params.EstimatedCost, params.HoldAmount, params.ActualCost,
 		params.BaseUnitPrice, params.GroupRateMultiplier, params.AccountRateMultiplier,
 		params.BatchDiscountMultiplier, params.HoldMultiplier, params.BillableUnitPrice, params.HoldUnitPrice,
 		params.SubsiteFloorRate, spreadEligible,
+		params.GroupID, params.SubsiteID, params.SubsiteSelfOperated, params.SubsiteFundingMode, params.SubsiteEffectiveRate,
 		params.PricingSnapshotVersion,
 		params.Currency, params.HoldID,
 		params.IdempotencyKey, params.RequestHash, params.ManifestHash, params.RetryCount, params.SessionID, params.OutputExpiresAt,
@@ -887,13 +890,14 @@ type rowScanner interface {
 }
 
 const batchImageJobColumns = `
-id, batch_id, user_id, api_key_id, account_id, provider, model, task_name, parent_batch_id, status,
+id, batch_id, user_id, team_id, api_key_id, account_id, provider, model, task_name, parent_batch_id, status,
 provider_job_name, provider_input_ref, provider_output_ref, gcs_input_uri, gcs_output_uri,
 item_count, success_count, fail_count, cancelled_count,
 estimated_cost, hold_amount, actual_cost,
 base_unit_price, group_rate_multiplier, account_rate_multiplier,
 batch_discount_multiplier, hold_multiplier, billable_unit_price, hold_unit_price,
 subsite_floor_rate, subsite_spread_eligible,
+group_id, subsite_id, subsite_self_operated, subsite_funding_mode, subsite_effective_rate,
 pricing_snapshot_version,
 currency, hold_id,
 idempotency_key, request_hash, manifest_hash,
@@ -905,11 +909,13 @@ const batchImageJobSelectSQL = `SELECT ` + batchImageJobColumns + ` FROM batch_i
 
 func scanBatchImageJob(row rowScanner) (*service.BatchImageJob, error) {
 	var job service.BatchImageJob
-	var apiKeyID, accountID sql.NullInt64
+	var teamID, apiKeyID, accountID, groupID, subsiteID sql.NullInt64
 	var providerJobName, providerInputRef, providerOutputRef, gcsInputURI, gcsOutputURI sql.NullString
 	var parentBatchID sql.NullString
-	var holdAmount, actualCost, subsiteFloorRate sql.NullFloat64
+	var holdAmount, actualCost, subsiteFloorRate, subsiteEffectiveRate sql.NullFloat64
 	var subsiteSpreadEligible sql.NullBool
+	var subsiteSelfOperated bool
+	var subsiteFundingMode sql.NullString
 	var holdID, idempotencyKey, requestHash, manifestHash sql.NullString
 	var sessionID sql.NullString
 	var outputExpiresAt, inputDeletedAt, outputDeletedAt, downloadedAt, userDeletedAt sql.NullTime
@@ -917,13 +923,14 @@ func scanBatchImageJob(row rowScanner) (*service.BatchImageJob, error) {
 	var submittedAt, startedAt, finishedAt, settledAt sql.NullTime
 
 	err := row.Scan(
-		&job.ID, &job.BatchID, &job.UserID, &apiKeyID, &accountID, &job.Provider, &job.Model, &job.TaskName, &parentBatchID, &job.Status,
+		&job.ID, &job.BatchID, &job.UserID, &teamID, &apiKeyID, &accountID, &job.Provider, &job.Model, &job.TaskName, &parentBatchID, &job.Status,
 		&providerJobName, &providerInputRef, &providerOutputRef, &gcsInputURI, &gcsOutputURI,
 		&job.ItemCount, &job.SuccessCount, &job.FailCount, &job.CancelledCount,
 		&job.EstimatedCost, &holdAmount, &actualCost,
 		&job.BaseUnitPrice, &job.GroupRateMultiplier, &job.AccountRateMultiplier,
 		&job.BatchDiscountMultiplier, &job.HoldMultiplier, &job.BillableUnitPrice, &job.HoldUnitPrice,
 		&subsiteFloorRate, &subsiteSpreadEligible,
+		&groupID, &subsiteID, &subsiteSelfOperated, &subsiteFundingMode, &subsiteEffectiveRate,
 		&job.PricingSnapshotVersion,
 		&job.Currency, &holdID,
 		&idempotencyKey, &requestHash, &manifestHash,
@@ -935,6 +942,7 @@ func scanBatchImageJob(row rowScanner) (*service.BatchImageJob, error) {
 		return nil, err
 	}
 
+	job.TeamID = batchImageNullInt64Ptr(teamID)
 	job.APIKeyID = batchImageNullInt64Ptr(apiKeyID)
 	job.AccountID = batchImageNullInt64Ptr(accountID)
 	job.ProviderJobName = batchImageNullStringPtr(providerJobName)
@@ -947,6 +955,11 @@ func scanBatchImageJob(row rowScanner) (*service.BatchImageJob, error) {
 	job.ActualCost = batchImageNullFloat64Ptr(actualCost)
 	job.SubsiteFloorRate = batchImageNullFloat64Ptr(subsiteFloorRate)
 	job.SubsiteSpreadEligible = batchImageNullBoolPtr(subsiteSpreadEligible)
+	job.GroupID = batchImageNullInt64Ptr(groupID)
+	job.SubsiteID = batchImageNullInt64Ptr(subsiteID)
+	job.SubsiteSelfOperated = subsiteSelfOperated
+	job.SubsiteFundingMode = batchImageNullStringPtr(subsiteFundingMode)
+	job.SubsiteEffectiveRate = batchImageNullFloat64Ptr(subsiteEffectiveRate)
 	job.HoldID = batchImageNullStringPtr(holdID)
 	job.IdempotencyKey = batchImageNullStringPtr(idempotencyKey)
 	job.RequestHash = batchImageNullStringPtr(requestHash)

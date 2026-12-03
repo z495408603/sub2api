@@ -788,10 +788,13 @@ type TokenRefreshConfig struct {
 // DefaultPricingFallbackFile 是模型定价回退文件的默认相对路径。
 const DefaultPricingFallbackFile = "./resources/model-pricing/model_prices_and_context_window.json"
 
+// DefaultPricingRemoteURL 是模型定价数据的默认远程地址（models.dev 公开 API）。
+const DefaultPricingRemoteURL = "https://models.dev/api.json"
+
 type PricingConfig struct {
-	// 价格数据远程URL（默认使用LiteLLM镜像）
+	// 价格数据远程URL（默认使用 models.dev API，亦兼容 LiteLLM 扁平 JSON）
 	RemoteURL string `mapstructure:"remote_url"`
-	// 哈希校验文件URL
+	// 哈希校验文件URL（可选；留空时自动使用 ETag/If-None-Match 条件刷新，旧 LiteLLM 源可配置 .sha256）
 	HashURL string `mapstructure:"hash_url"`
 	// 本地数据目录
 	DataDir string `mapstructure:"data_dir"`
@@ -1370,6 +1373,10 @@ type GatewayConfig struct {
 	// CodexImageGenerationBridgeEnabled: 是否为 Codex `/v1/responses` 自动注入 image_generation 工具和桥接指令。
 	// 默认关闭，避免纯文本 Codex 请求被意外改写；显式携带 image_generation 工具的请求仍按分组能力转发。
 	CodexImageGenerationBridgeEnabled bool `mapstructure:"codex_image_generation_bridge_enabled"`
+	// OpenAIImagesExtraModelPrefixes 扩展 `/v1/images/*` 允许的模型名。
+	// 内置白名单之外，中转站接入其他厂商的生图模型（如 gemini-nano-banana-2.1）时在此追加前缀，
+	// 按不区分大小写的前缀匹配。默认空，不改变既有行为。
+	OpenAIImagesExtraModelPrefixes []string `mapstructure:"openai_images_extra_model_prefixes"`
 	// ForcedCodexInstructionsTemplateFile: 服务端强制附加到 Codex 顶层 instructions 的模板文件路径。
 	// 模板渲染后会直接覆盖最终 instructions；若需要保留客户端 system 转换结果，请在模板中显式引用 {{ .ExistingInstructions }}。
 	ForcedCodexInstructionsTemplateFile string `mapstructure:"forced_codex_instructions_template_file"`
@@ -1531,6 +1538,9 @@ type GatewayRetryGuardConfig struct {
 	// 默认 30：填充调度要求候选账号都试过才把错误还给用户，上限要容得下这个预算。
 	// 想要等同于改动之前几乎不设限的行为，设成 1024。
 	MaxAttempts int `mapstructure:"max_attempts"`
+	// LargeBodyMaxAttempts 大请求体（>= 1 MiB）单次请求最多向上游发起的尝试次数（默认 4）。
+	// 大上下文/多图请求反复重传会显著拉长尾延迟并放大上游压力，生效值为 min(MaxAttempts, LargeBodyMaxAttempts)。
+	LargeBodyMaxAttempts int `mapstructure:"large_body_max_attempts"`
 	// MaxElapsedSeconds 单个请求从「第一次上游失败」起，超过该秒数后不再发起新的尝试（默认 120）。
 	// 计时不含排队等并发槽位的时间，也不含第一次尝试本身的耗时（慢请求不会还没重试就被判超时）。
 	MaxElapsedSeconds int `mapstructure:"max_elapsed_seconds"`
@@ -1839,6 +1849,9 @@ type GatewayOpenAISchedulerConfig struct {
 	StickyEscapeTTFTMs int `mapstructure:"sticky_escape_ttft_ms"`
 	// StickyEscapeErrorRate: 错误率 EWMA 超过该阈值时跳过 sticky
 	StickyEscapeErrorRate float64 `mapstructure:"sticky_escape_error_rate"`
+	// StickyEscapeOverloadWindowSeconds: 账号最近一次上游过载（503 /
+	// server_is_overloaded）后的 sticky 逃逸窗口（秒）；<=0 关闭。
+	StickyEscapeOverloadWindowSeconds int `mapstructure:"sticky_escape_overload_window_seconds"`
 }
 
 // GatewayUsageRecordConfig 使用量记录异步队列配置
@@ -2386,6 +2399,9 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	}
 	trustedProxiesEnv, trustedProxiesEnvConfigured := os.LookupEnv("SERVER_TRUSTED_PROXIES")
 	forwardedClientIPHeadersEnv, forwardedClientIPHeadersEnvConfigured := os.LookupEnv("SECURITY_FORWARDED_CLIENT_IP_HEADERS")
+	// viper 的 AutomaticEnv 无法把逗号分隔的字符串反序列化成 []string，列表型配置
+	// 需要像 trusted_proxies 一样显式读取环境变量。
+	imagesExtraPrefixesEnv, imagesExtraPrefixesEnvConfigured := os.LookupEnv("GATEWAY_OPENAI_IMAGES_EXTRA_MODEL_PREFIXES")
 	trustedProxiesConfigured := viper.InConfig("server.trusted_proxies") ||
 		viper.IsSet("server.trusted_proxies") || trustedProxiesEnvConfigured
 
@@ -2398,6 +2414,9 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	}
 	if forwardedClientIPHeadersEnvConfigured {
 		cfg.Security.ForwardedClientIPHeaders = normalizeStringSlice(strings.Split(forwardedClientIPHeadersEnv, ","))
+	}
+	if imagesExtraPrefixesEnvConfigured {
+		cfg.Gateway.OpenAIImagesExtraModelPrefixes = normalizeStringSlice(strings.Split(imagesExtraPrefixesEnv, ","))
 	}
 	if honeypotExemptEnv, ok := os.LookupEnv("SECURITY_HONEYPOT_EXEMPT_NETS"); ok {
 		cfg.Security.HoneypotExemptNets = normalizeStringSlice(strings.Split(honeypotExemptEnv, ","))
@@ -2641,6 +2660,7 @@ func setDefaults() {
 		"*.openai.azure.com",
 	})
 	viper.SetDefault("security.url_allowlist.pricing_hosts", []string{
+		"models.dev",
 		"raw.githubusercontent.com",
 	})
 	viper.SetDefault("security.url_allowlist.crs_hosts", []string{})
@@ -2941,9 +2961,10 @@ func setDefaults() {
 	viper.SetDefault("rate_limit.overload_cooldown_minutes", 10)
 	viper.SetDefault("rate_limit.oauth_401_cooldown_minutes", 10)
 
-	// Pricing - 从 model-price-repo main 分支同步模型定价和上下文窗口数据
-	viper.SetDefault("pricing.remote_url", "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json")
-	viper.SetDefault("pricing.hash_url", "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.sha256")
+	// Pricing - 默认从 models.dev 同步模型定价与上下文窗口数据（ETag 条件刷新），
+	// 显式配置旧 LiteLLM JSON + hash_url 时仍完整兼容。
+	viper.SetDefault("pricing.remote_url", DefaultPricingRemoteURL)
+	viper.SetDefault("pricing.hash_url", "")
 	viper.SetDefault("pricing.data_dir", "./data")
 	viper.SetDefault("pricing.fallback_file", DefaultPricingFallbackFile)
 	viper.SetDefault("pricing.override_file", "")
@@ -3049,6 +3070,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.account_circuit_breaker.valve_min_accounts", 3)
 	viper.SetDefault("gateway.account_circuit_breaker.fast_trip_min_requests", 100)
 	viper.SetDefault("gateway.retry_guard.max_attempts", 30)
+	viper.SetDefault("gateway.retry_guard.large_body_max_attempts", 4)
 	viper.SetDefault("gateway.retry_guard.max_elapsed_seconds", 120)
 	viper.SetDefault("gateway.retry_guard.backoff_base_ms", 100)
 	viper.SetDefault("gateway.retry_guard.backoff_max_ms", 1000)
@@ -3061,6 +3083,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.disable_codex_identity_enforcement", false)
 	viper.SetDefault("gateway.disable_codex_originator_normalization", false)
 	viper.SetDefault("gateway.codex_image_generation_bridge_enabled", false)
+	viper.SetDefault("gateway.openai_images_extra_model_prefixes", []string{})
 	viper.SetDefault("gateway.openai_passthrough_allow_timeout_headers", false)
 	viper.SetDefault("gateway.openai_compact_model", "gpt-5.4")
 	viper.SetDefault("gateway.openai_codex_ticket.enabled", false)
@@ -3297,6 +3320,10 @@ func setEnvReachableDefaults() {
 	viper.SetDefault("gateway.openai_scheduler.sticky_escape_enabled", true)
 	viper.SetDefault("gateway.openai_scheduler.sticky_escape_error_rate", 0.0)
 	viper.SetDefault("gateway.openai_scheduler.sticky_escape_ttft_ms", 0)
+	// The overload escape window also needs an effective (non-zero) default: 60s
+	// keeps a just-overloaded account out of its sticky sessions, while an
+	// explicit 0 in config or env still disables it.
+	viper.SetDefault("gateway.openai_scheduler.sticky_escape_overload_window_seconds", 60)
 	// DeepSeek response compat is opt-in; registering the default keeps
 	// GATEWAY_DEEPSEEK_RESPONSE_COMPAT_ENABLED reachable from the environment.
 	viper.SetDefault("gateway.deepseek_response_compat_enabled", false)
@@ -4394,6 +4421,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIScheduler.StickyEscapeErrorRate < 0 || c.Gateway.OpenAIScheduler.StickyEscapeErrorRate > 1 {
 		return fmt.Errorf("gateway.openai_scheduler.sticky_escape_error_rate must be between 0 and 1")
+	}
+	if c.Gateway.OpenAIScheduler.StickyEscapeOverloadWindowSeconds < 0 {
+		return fmt.Errorf("gateway.openai_scheduler.sticky_escape_overload_window_seconds must not be negative")
 	}
 	if c.Gateway.MaxLineSize < 0 {
 		return fmt.Errorf("gateway.max_line_size must be non-negative")

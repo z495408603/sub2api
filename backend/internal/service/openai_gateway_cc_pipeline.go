@@ -34,12 +34,25 @@ import (
 
 // newUpstreamSSEScanner bounds line growth while allowing media SSE events.
 func (s *OpenAIGatewayService) newUpstreamSSEScanner(r io.Reader) *bufio.Scanner {
+	return s.newUpstreamSSEScannerWithBuffer(r, nil)
+}
+
+// newUpstreamSSEScannerPooled attaches a pooled 64 KiB initial buffer for
+// synchronous SSE scan loops. Callers must invoke the returned release function
+// only after scanning has completely stopped.
+func (s *OpenAIGatewayService) newUpstreamSSEScannerPooled(r io.Reader) (*bufio.Scanner, func()) {
+	scanBuf := getSSEScannerBuf64K()
+	scanner := s.newUpstreamSSEScannerWithBuffer(r, scanBuf[:])
+	return scanner, func() { putSSEScannerBuf64K(scanBuf) }
+}
+
+func (s *OpenAIGatewayService) newUpstreamSSEScannerWithBuffer(r io.Reader, scratch []byte) *bufio.Scanner {
 	scanner := bufio.NewScanner(r)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
-	attachSSEScannerBuffer(scanner, nil, maxLineSize)
+	attachSSEScannerBuffer(scanner, scratch, maxLineSize)
 	observeOpenAIStreamSilence(scanner, r, nil)
 	return scanner
 }
@@ -218,6 +231,8 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		body = normalizeAndDropOrphanDeepSeekChatMessages(body)
 	}
 	body = ensureDeepSeekChatReasoningPlaceholders(account, body)
+	// AI Studio rejects replayed tool calls without a Gemini thought signature.
+	body = ensureGeminiChatThoughtSignatures(account, body)
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	releaseUpstreamCtx()
@@ -258,7 +273,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	}
 	// 账号级请求头覆写：放在所有内置默认头（含 Grok CLI 身份头）之后应用，
 	// 使配置值获得除共享传输层强制头之外的最高优先级。
-	account.ApplyHeaderOverrides(upstreamReq.Header)
+	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header)
 	applyOpenCodeSessionHeader(c, account, targetURL, upstreamReq.Header)
 
 	proxyURL := ""
@@ -318,7 +333,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 	sawSuccessfulFinish := false
 	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(context.Background(), c)
 
-	scanner := s.newUpstreamSSEScanner(resp.Body)
+	scanner, releaseScannerBuf := s.newUpstreamSSEScannerPooled(resp.Body)
+	defer releaseScannerBuf()
+	streamCacheFiveMinute, streamCacheOneHour, streamCacheBucketsOK := ParseMSHCacheWriteBuckets(resp.Header)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
@@ -355,7 +372,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			}
 			return true
 		})
-		if u := extractCCStreamUsageFromRoot(root, resp.Header); u != nil {
+		if u := extractCCStreamUsageFromRootWithBuckets(root, streamCacheFiveMinute, streamCacheOneHour, streamCacheBucketsOK); u != nil {
 			st.Usage = *u
 			if (sawSuccessfulFinish || chunkHasFinish) && u.OutputTokens > 0 {
 				st.SawFinalOutput = true
@@ -439,11 +456,16 @@ func openAIParsedErrorPresent(value any) bool {
 
 // writeCompatUpstreamStreamError emits one failure, never a synthetic success.
 func writeCompatUpstreamStreamError(c *gin.Context, protocol, model string, source []byte) error {
-	message := sanitizeUpstreamErrorMessage(extractOpenAISSEErrorMessage(source))
+	rawMessage := extractOpenAISSEErrorMessageRaw(source)
+	message := sanitizeClientUpstreamErrorMessageForContext(c, rawMessage)
+	if IsUpstreamFinancialError(0, source) || upstreamFinancialMessage(rawMessage) {
+		source = nil
+		message = UpstreamUnavailableMessage
+	}
 	if message == "" {
 		message = "Upstream response failed"
 	}
-	wire := buildOpenAIResponseFailedSSE("", model, source, message)
+	wire := buildOpenAIResponseFailedSSEForContext(c, "", model, source, message)
 	switch protocol {
 	case "messages":
 		wire = buildAnthropicStreamErrorSSE("api_error", message)
@@ -455,7 +477,7 @@ func writeCompatUpstreamStreamError(c *gin.Context, protocol, model string, sour
 		c.Writer.Flush()
 	}
 	MarkResponseCommitted(c)
-	return fmt.Errorf("upstream response failed: %s", message)
+	return fmt.Errorf("upstream response failed: %s", sanitizeUpstreamErrorMessage(rawMessage))
 }
 
 // logCCStreamMissingDoneSentinel 记录"上游未发 [DONE] 哨兵即结束"的 debug 日志。
@@ -505,8 +527,8 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	if openAIBufferedUpstreamError(root, "") || len(ccResp.Choices) == 0 &&
 		(strings.EqualFold(root.Get("error.code").String(), "cyber_policy") ||
 			strings.EqualFold(root.Get("response.error.code").String(), "cyber_policy")) {
-		message := extractOpenAISSEErrorMessage(respBody)
-		status, errType, _, clientMessage := WrapUpstreamErrorForClient(openAIStreamFailureStatus(respBody, message), respBody)
+		message := extractOpenAISSEErrorMessageRaw(respBody)
+		status, errType, _, clientMessage := WrapUpstreamErrorForClientWithContext(c, openAIStreamFailureStatus(respBody, message), respBody)
 		writeError(c, status, errType, clientMessage)
 		// The response is complete. Mark it committed and return the error in the
 		// form the handlers recognise as already communicated, or their fallback
@@ -523,7 +545,7 @@ func writeOpenAIResponsesFallbackError(c *gin.Context, statusCode int, errType, 
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    errType,
-			"message": ClientUpstreamErrorMessage(message),
+			"message": ClientUpstreamErrorMessageForContext(c, message),
 		},
 	})
 }

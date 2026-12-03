@@ -12,6 +12,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
 )
 
@@ -64,6 +65,8 @@ type BatchImageSettlementService struct {
 	APIKeyRepo         APIKeyRepository
 	AuthCache          APIKeyAuthCacheInvalidator
 	SubsiteService     *SubsiteService
+	TeamRepo           TeamRepository
+	TeamUsageRecorder  TeamUsageDailyRecorder
 	Config             *config.Config
 }
 
@@ -153,20 +156,74 @@ func (s *BatchImageSettlementService) Settle(ctx context.Context, batchID string
 		return nil, ErrBatchImageSettlementCostExceedsHold
 	}
 
-	captured, err := captureBatchImageBalanceHold(ctx, s.BillingRepo, job, actualCost, manifestHash)
-	if err != nil {
-		msg := truncateBatchImageMessage(err.Error(), batchImageMaxErrorMessageLength)
-		if failErr := s.recordSettlementFailure(ctx, job, "SETTLEMENT_BILLING_FAILED", msg); failErr != nil {
-			return nil, failErr
+	var settledKey *APIKey
+	if s.APIKeyRepo != nil && job.APIKeyID != nil && *job.APIKeyID > 0 {
+		if key, keyErr := s.APIKeyRepo.GetByID(ctx, *job.APIKeyID); keyErr == nil && key != nil {
+			settledKey = key
+			if job.TeamID == nil && key.TeamID != nil && *key.TeamID > 0 {
+				tid := *key.TeamID
+				job.TeamID = &tid
+			}
 		}
-		return nil, err
 	}
-	// Persist PG API key quota/rate-limit updates BEFORE invalidating auth cache
-	// so a concurrent auth lookup cannot refill the cache with stale pre-update counters.
-	if captured && actualCost > 0 && job.APIKeyID != nil && *job.APIKeyID > 0 {
-		s.recordSettledAPIKeyQuotaAndRateLimit(ctx, job.UserID, *job.APIKeyID, actualCost)
+
+	var captured bool
+	var bonusDeducted float64
+	isBonusOnly := isBatchImageJobBonusOnly(job)
+	if isBonusOnly {
+		if actualCost > 0 {
+			if job.SubsiteID == nil || *job.SubsiteID <= 0 || s.SubsiteService == nil || s.SubsiteService.BonusRepository() == nil {
+				msg := "subsite bonus repository is not configured"
+				if failErr := s.recordSettlementFailure(ctx, job, "SETTLEMENT_BILLING_FAILED", msg); failErr != nil {
+					return nil, failErr
+				}
+				return nil, ErrBatchImageSettlementBillingFailed.WithCause(errors.New(msg))
+			}
+			debitRes, debitErr := s.SubsiteService.BonusRepository().DebitForConsumptionAtomic(ctx, SubsiteBonusDebitInput{
+				SubsiteID:         *job.SubsiteID,
+				UserID:            job.UserID,
+				Amount:            decimal.NewFromFloat(QuantizeUsageBillingAmount(actualCost)).Truncate(8),
+				RequestID:         result.RequestID,
+				Action:            SubsiteBonusActionConsume,
+				GroupID:           job.GroupID,
+				Remark:            "batch image settlement",
+				AllowPartialClamp: true,
+			})
+			if debitErr != nil {
+				msg := truncateBatchImageMessage(debitErr.Error(), batchImageMaxErrorMessageLength)
+				if failErr := s.recordSettlementFailure(ctx, job, "SETTLEMENT_BILLING_FAILED", msg); failErr != nil {
+					return nil, failErr
+				}
+				return nil, ErrBatchImageSettlementBillingFailed.WithCause(debitErr)
+			}
+			if debitRes != nil {
+				captured = debitRes.Applied
+				bonusDeducted, _ = debitRes.Deducted.Float64()
+			}
+		} else {
+			captured = true
+		}
+		if captured && actualCost > 0 && job.APIKeyID != nil && *job.APIKeyID > 0 {
+			s.recordSettledAPIKeyQuotaAndRateLimit(ctx, job.UserID, *job.APIKeyID, actualCost)
+		}
+		releaseBatchImageBonusHold(ctx, resolveBatchImageBillingCache(s.BillingCache, s.AuthCache), nil, nil, job)
+		invalidateBatchImageBalanceAndAuthCache(ctx, nil, s.AuthCache, job.UserID, job.TeamID)
+	} else {
+		captured, err = captureBatchImageBalanceHold(ctx, s.BillingRepo, job, actualCost, manifestHash)
+		if err != nil {
+			msg := truncateBatchImageMessage(err.Error(), batchImageMaxErrorMessageLength)
+			if failErr := s.recordSettlementFailure(ctx, job, "SETTLEMENT_BILLING_FAILED", msg); failErr != nil {
+				return nil, failErr
+			}
+			return nil, err
+		}
+		// Persist PG API key quota/rate-limit updates BEFORE invalidating auth cache
+		// so a concurrent auth lookup cannot refill the cache with stale pre-update counters.
+		if captured && actualCost > 0 && job.APIKeyID != nil && *job.APIKeyID > 0 {
+			s.recordSettledAPIKeyQuotaAndRateLimit(ctx, job.UserID, *job.APIKeyID, actualCost)
+		}
+		invalidateBatchImageBalanceAndAuthCache(ctx, s.BillingCache, s.AuthCache, job.UserID, job.TeamID)
 	}
-	s.invalidateAuthCache(ctx, job.UserID)
 
 	now := time.Now()
 	outputExpiresAt := now.Add(s.outputRetentionAfterTerminal())
@@ -187,28 +244,59 @@ func (s *BatchImageSettlementService) Settle(ctx context.Context, batchID string
 	}); err != nil {
 		return nil, err
 	}
-	s.recordUsageLog(ctx, job, actualCost, result.RequestID, now)
-	if captured && s.SubsiteService != nil {
+	usageLog := s.recordUsageLog(ctx, job, actualCost, bonusDeducted, result.RequestID, now)
+	recordTeamUsageDailyBestEffort(ctx, s.TeamUsageRecorder, usageLog)
+	if captured && s.SubsiteService != nil && !isBonusOnly {
 		baseCost := actualCost
 		if effRate := job.GroupRateMultiplier * job.BatchDiscountMultiplier; effRate > 0 {
 			baseCost = actualCost / effRate
 		}
-		var groupID *int64
-		if s.APIKeyRepo != nil && job.APIKeyID != nil && *job.APIKeyID > 0 {
-			if key, keyErr := s.APIKeyRepo.GetByID(ctx, *job.APIKeyID); keyErr == nil && key != nil && key.GroupID != nil && *key.GroupID > 0 {
-				gid := *key.GroupID
-				groupID = &gid
+		groupID := cloneInt64Pointer(job.GroupID)
+		if groupID == nil && settledKey != nil && settledKey.GroupID != nil && *settledKey.GroupID > 0 {
+			gid := *settledKey.GroupID
+			groupID = &gid
+		}
+		var teamSubsiteID *int64
+		if job.TeamID != nil && *job.TeamID > 0 {
+			if sub := teamSubsiteIDFromAPIKey(settledKey); sub != nil {
+				teamSubsiteID = sub
+			} else if s.TeamRepo != nil {
+				if tm, tmErr := s.TeamRepo.GetTeamByID(ctx, *job.TeamID); tmErr == nil && tm != nil && tm.SubsiteID != nil && *tm.SubsiteID > 0 {
+					v := *tm.SubsiteID
+					teamSubsiteID = &v
+				}
+			}
+		}
+		var selfOperatedMode string
+		if job.SubsiteFundingMode != nil {
+			selfOperatedMode = *job.SubsiteFundingMode
+		}
+		var selfOpGroup *Group
+		if job.SubsiteSelfOperated && job.SubsiteID != nil && *job.SubsiteID > 0 {
+			var gidVal int64
+			if groupID != nil {
+				gidVal = *groupID
+			}
+			selfOpGroup = &Group{
+				ID:             gidVal,
+				SubsiteID:      cloneInt64Pointer(job.SubsiteID),
+				RateMultiplier: job.GroupRateMultiplier,
 			}
 		}
 		settleInput := SubsiteSpreadSettlementInput{
-			UserID:          job.UserID,
-			GroupID:         groupID,
-			SourceType:      SubsiteLedgerSourceBatchImage,
-			SourceRefID:     result.RequestID,
-			BaseCostUSD:     baseCost,
-			BilledAmountUSD: actualCost,
-			OccurredAt:      now,
-			IsSubscription:  false,
+			UserID:                  job.UserID,
+			IsTeamScope:             job.TeamID != nil && *job.TeamID > 0,
+			TeamSubsiteID:           teamSubsiteID,
+			Group:                   selfOpGroup,
+			GroupID:                 groupID,
+			SourceType:              SubsiteLedgerSourceBatchImage,
+			SourceRefID:             result.RequestID,
+			BaseCostUSD:             baseCost,
+			BilledAmountUSD:         actualCost,
+			OccurredAt:              now,
+			IsSubscription:          false,
+			SelfOperated:            job.SubsiteSelfOperated,
+			SelfOperatedFundingMode: selfOperatedMode,
 		}
 		if job.SubsiteSpreadEligible != nil {
 			settleInput.HasFrozenRates = true
@@ -257,13 +345,28 @@ func (s *BatchImageSettlementService) recordSettlementFailure(ctx context.Contex
 	return nil
 }
 
+func cloneBatchImageStringPointer(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
 func (s *BatchImageSettlementService) failExhaustedSettlement(ctx context.Context, job *BatchImageJob, message string) error {
 	if s == nil || s.Repo == nil {
 		return ErrBatchImageSettlementBillingFailed
 	}
+	if job != nil && job.TeamID == nil && s.APIKeyRepo != nil && job.APIKeyID != nil && *job.APIKeyID > 0 {
+		if key, keyErr := s.APIKeyRepo.GetByID(ctx, *job.APIKeyID); keyErr == nil && key != nil && key.TeamID != nil && *key.TeamID > 0 {
+			tid := *key.TeamID
+			job.TeamID = &tid
+		}
+	}
 	// 释放指纹必须与其余所有释放点（processor/Cancel/recovery）一致地使用 RequestHash：
 	// 它们共享同一 request id，payloadHash 不同会触发 ErrUsageBillingRequestConflict，
 	// 导致后续 Cancel/重试永远失败、terminal job 变成毒消息。
+	releaseBatchImageBonusHold(ctx, resolveBatchImageBillingCache(s.BillingCache, s.AuthCache), nil, nil, job)
 	if err := releaseBatchImageBalanceHold(ctx, s.BillingRepo, job, batchImageDerefString(job.RequestHash)); err != nil {
 		msg := truncateBatchImageMessage(err.Error(), batchImageMaxErrorMessageLength)
 		if _, recordErr := s.Repo.SetBatchImageJobSettlementFailed(ctx, job.BatchID, "SETTLEMENT_RELEASE_FAILED", msg); recordErr != nil {
@@ -274,7 +377,7 @@ func (s *BatchImageSettlementService) failExhaustedSettlement(ctx context.Contex
 		}
 		return ErrBatchImageSettlementBillingFailed.WithCause(err)
 	}
-	s.invalidateAuthCache(ctx, job.UserID)
+	invalidateBatchImageBalanceAndAuthCache(ctx, s.BillingCache, s.AuthCache, job.UserID, job.TeamID)
 	msg := strings.TrimSpace(message)
 	if msg == "" {
 		msg = "settlement billing retry limit reached"
@@ -293,9 +396,9 @@ func (s *BatchImageSettlementService) failExhaustedSettlement(ctx context.Contex
 	return ErrBatchImageSettlementBillingFailed
 }
 
-func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *BatchImageJob, actualCost float64, requestID string, createdAt time.Time) {
+func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *BatchImageJob, actualCost, bonusDeducted float64, requestID string, createdAt time.Time) *UsageLog {
 	if s == nil || s.UsageLogRepo == nil || job == nil || job.APIKeyID == nil || job.AccountID == nil {
-		return
+		return nil
 	}
 	billingMode := string(BillingModeImage)
 	accountRateMultiplier := job.AccountRateMultiplier
@@ -304,8 +407,13 @@ func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *B
 	imageSize := "1K"
 	usageLog := &UsageLog{
 		UserID:                job.UserID,
+		TeamID:                cloneInt64Pointer(job.TeamID),
 		APIKeyID:              *job.APIKeyID,
 		AccountID:             *job.AccountID,
+		GroupID:               cloneInt64Pointer(job.GroupID),
+		SubsiteID:             cloneInt64Pointer(job.SubsiteID),
+		SubsiteFundingMode:    cloneBatchImageStringPointer(job.SubsiteFundingMode),
+		SubsiteBonusDeducted:  bonusDeducted,
 		RequestID:             strings.TrimSpace(requestID),
 		Model:                 job.Model,
 		RequestedModel:        job.Model,
@@ -325,13 +433,7 @@ func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *B
 		CreatedAt:             createdAt,
 	}
 	writeUsageLogBestEffort(ctx, s.UsageLogRepo, usageLog, "service.batch_image_settlement")
-}
-
-func (s *BatchImageSettlementService) invalidateAuthCache(ctx context.Context, userID int64) {
-	if s == nil || userID <= 0 {
-		return
-	}
-	invalidateBatchImageUserBalanceAndAuthCache(ctx, s.BillingCache, s.AuthCache, userID)
+	return usageLog
 }
 
 const (

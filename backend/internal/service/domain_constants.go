@@ -18,6 +18,7 @@ const (
 	StatusUnused   = domain.StatusUnused
 	StatusUsed     = domain.StatusUsed
 	StatusExpired  = domain.StatusExpired
+	StatusRevoked  = domain.StatusRevoked
 )
 
 // Role constants
@@ -169,7 +170,14 @@ const (
 	RedeemTypeConcurrency      = domain.RedeemTypeConcurrency
 	RedeemTypeSubscription     = domain.RedeemTypeSubscription
 	RedeemTypeInvitation       = domain.RedeemTypeInvitation
+	RedeemTypeSubsiteBonus     = domain.RedeemTypeSubsiteBonus
 	RedeemTypeAffiliateBalance = "affiliate_balance"
+)
+
+// Subsite self-operated funding mode constants
+const (
+	SubsiteFundingModeBonusOnly   = domain.SubsiteFundingModeBonusOnly
+	SubsiteFundingModeBalanceOnly = domain.SubsiteFundingModeBalanceOnly
 )
 
 // PromoCode status constants
@@ -247,13 +255,15 @@ const (
 	SettingKeyLoginAgreementDocuments             = "login_agreement_documents"        // 条款文档列表（JSON，Markdown 内容）
 
 	// 邮件服务设置
-	SettingKeySMTPHost     = "smtp_host"      // SMTP服务器地址
-	SettingKeySMTPPort     = "smtp_port"      // SMTP端口
-	SettingKeySMTPUsername = "smtp_username"  // SMTP用户名
-	SettingKeySMTPPassword = "smtp_password"  // SMTP密码（加密存储）
-	SettingKeySMTPFrom     = "smtp_from"      // 发件人地址
-	SettingKeySMTPFromName = "smtp_from_name" // 发件人名称
-	SettingKeySMTPUseTLS   = "smtp_use_tls"   // 是否使用TLS
+	SettingKeySMTPHost             = "smtp_host"              // SMTP服务器地址
+	SettingKeySMTPPort             = "smtp_port"              // SMTP端口
+	SettingKeySMTPUsername         = "smtp_username"          // SMTP用户名
+	SettingKeySMTPPassword         = "smtp_password"          // SMTP密码（加密存储）
+	SettingKeySMTPFrom             = "smtp_from"              // 发件人地址
+	SettingKeySMTPFromName         = "smtp_from_name"         // 发件人名称
+	SettingKeySMTPUseTLS           = "smtp_use_tls"           // 是否使用TLS
+	SettingKeySMTPRelays           = "smtp_relays"            // 备用 SMTP 中继池配置（JSON 数组）
+	SettingKeySMTPDispatchStrategy = "smtp_dispatch_strategy" // 多 SMTP 调度策略：failover | weighted_round_robin
 
 	// Cloudflare Turnstile 设置
 	SettingKeyTurnstileEnabled   = "turnstile_enabled"    // 是否启用 Turnstile 验证
@@ -398,6 +408,7 @@ const (
 	SettingKeyCustomMenuItems             = "custom_menu_items"             // 自定义菜单项（JSON 数组）
 	SettingKeyCustomEndpoints             = "custom_endpoints"              // 自定义端点列表（JSON 数组）
 	SettingKeyTicketAdminEmail            = "ticket_admin_email"            // 工单通知管理员邮箱（为空时回退到首个管理员账号邮箱）
+	SettingKeyTicketMinBalance            = "ticket_min_balance"            // 发起工单最低余额门槛（元，默认 20；<=0 表示关闭）
 
 	// 默认配置
 	SettingKeyDefaultConcurrency   = "default_concurrency"    // 新用户默认并发量
@@ -780,3 +791,24 @@ const SettingKeyAllowUserViewErrorRequests = "allow_user_view_error_requests"
 // SettingKeySubsiteCnameTarget stores the platform-wide CNAME target domain for
 // custom subsite domains. Empty value falls back to cfg.Subsite.CnameTarget.
 const SettingKeySubsiteCnameTarget = "subsite_cname_target"
+
+// Subsite self-application configuration keys and defaults.
+const (
+	SettingKeySubsiteSelfApplyEnabled       = "subsite_self_apply_enabled"
+	SettingKeySubsiteApplyAutoApprove       = "subsite_apply_auto_approve"
+	SettingKeySubsiteApplyMinTotalRecharged = "subsite_apply_min_total_recharged"
+	SettingKeySubsiteApplyBalanceFee        = "subsite_apply_balance_fee"
+)
+
+const (
+	SubsiteDefaultSelfApplyEnabled       = true
+	SubsiteDefaultApplyAutoApprove       = true
+	SubsiteDefaultApplyMinTotalRecharged = 1000.0
+	SubsiteDefaultApplyBalanceFee        = 188.0
+)
+
+// Teams feature flag key and default.
+const (
+	SettingKeyTeamsEnabled = "teams_enabled"
+	TeamsEnabledDefault    = true
+)

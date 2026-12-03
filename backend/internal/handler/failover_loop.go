@@ -84,6 +84,27 @@ func NewFillFailoverState(maxSwitches int, hasBoundSession bool) *FailoverState 
 	return state
 }
 
+// NewFillFailoverStateForBodySize creates the production fill-scheduling
+// failover state with a body-size-aware attempt cap for >= 1 MiB payloads.
+func NewFillFailoverStateForBodySize(maxSwitches int, hasBoundSession bool, bodyLen int) *FailoverState {
+	state := NewFillFailoverState(maxSwitches, hasBoundSession)
+	state.budget = newFailoverBudgetForBodySize(bodyLen)
+	return state
+}
+
+// ResetForFallbackGroup resets per-group account selection and switch counters
+// when moving to a configured fallback group while preserving the request-scoped
+// failover budget (total attempts and elapsed deadline).
+func (s *FailoverState) ResetForFallbackGroup() {
+	s.SwitchCount = 0
+	s.FailedAccountIDs = make(map[int64]struct{})
+	s.SameAccountRetryCount = make(map[int64]int)
+	s.LastFailoverErr = nil
+	s.ForceCacheBilling = false
+	s.profitVetoedAccountIDs = make(map[int64]struct{})
+	s.profitVetoCount = 0
+}
+
 // profitVetoExhaustedMessage 是利润否决次数耗尽时返回给客户端的文案。
 // 语义上等同于「无可用账号」：候选账号都不满足分组的利润约束。
 const profitVetoExhaustedMessage = "No available accounts: all candidates rejected by group profit control"
@@ -288,6 +309,69 @@ func (s *FailoverState) hasMixedProfitVetoExclusions() bool {
 	return false
 }
 
+// stampFailoverErrRedaction snapshots the active group's upstream-error
+// redaction policy onto err so a subsequent key-route switch to a less strict
+// group cannot weaken redaction when rendering the retained error (CWE-209).
+func stampFailoverErrRedaction(c *gin.Context, err *service.UpstreamFailoverError) {
+	if err == nil || c == nil {
+		return
+	}
+	if service.ContextShouldRedactUpstreamErrors(c) {
+		err.RedactUpstreamErrors = true
+	}
+}
+
+// applyFailoverErrorRedaction enforces the stricter redaction policy between
+// the retained error's originating group and the currently bound request group.
+func applyFailoverErrorRedaction(c *gin.Context, failoverErr *service.UpstreamFailoverError) func() {
+	if c == nil || failoverErr == nil || !failoverErr.RedactUpstreamErrors {
+		return func() {}
+	}
+	prevForce, hadPrevForce := c.Get(service.ForceRedactUpstreamErrorsGinKey)
+	prevReq := c.Request
+	c.Set(service.ForceRedactUpstreamErrorsGinKey, true)
+	if prevReq != nil {
+		c.Request = prevReq.WithContext(service.WithForceRedactUpstreamErrors(prevReq.Context()))
+	}
+	return func() {
+		if prevReq != nil {
+			c.Request = prevReq
+		}
+		if hadPrevForce {
+			c.Set(service.ForceRedactUpstreamErrorsGinKey, prevForce)
+		} else {
+			// Never mutate c.Keys directly without gin.Context's unexported mu:
+			// usageInflightSweeper concurrently calls c.Get() while requests are
+			// active, so an unlocked delete(c.Keys, ...) crashes the process with
+			// "fatal error: concurrent map read and map write". Setting false
+			// restores fall-through behavior in ContextShouldRedactUpstreamErrors
+			// under gin.Context.mu.
+			c.Set(service.ForceRedactUpstreamErrorsGinKey, false)
+		}
+	}
+}
+
+// recordLastFailoverErrForContext snapshots the active group's redaction policy
+// onto next before recording it as the latest failover error.
+func recordLastFailoverErrForContext(c *gin.Context, current **service.UpstreamFailoverError, next *service.UpstreamFailoverError) {
+	stampFailoverErrRedaction(c, next)
+	recordLastFailoverErr(current, next)
+}
+
+// recordLastFailoverErr records the latest failover error while avoiding
+// clobbering an observed upstream HTTP failure with a pre-inference local skip
+// or local credential-acquisition error (StatusCode == 0).
+func recordLastFailoverErr(current **service.UpstreamFailoverError, next *service.UpstreamFailoverError) {
+	if current == nil || next == nil {
+		return
+	}
+	if *current != nil && !(*current).LocalSkipWithoutUpstream && (*current).StatusCode >= http.StatusBadRequest &&
+		(next.LocalSkipWithoutUpstream || (next.StatusCode == 0 && next.IsCredentialFailure())) {
+		return
+	}
+	*current = next
+}
+
 // HandleFailoverError 处理 UpstreamFailoverError，返回下一步动作。
 // 包含：缓存计费判断、同账号重试、临时封禁、切换计数、Antigravity 延时。
 func (s *FailoverState) HandleFailoverError(
@@ -303,7 +387,12 @@ func (s *FailoverState) HandleFailoverError(
 	if ctx != nil && ctx.Err() != nil {
 		return FailoverCanceled
 	}
-	s.LastFailoverErr = failoverErr
+	if failoverErr != nil {
+		if redact, bound := service.ContextGroupRedactUpstreamErrors(ctx); bound && redact {
+			failoverErr.RedactUpstreamErrors = true
+		}
+	}
+	recordLastFailoverErr(&s.LastFailoverErr, failoverErr)
 	if failoverErr == nil || !failoverErr.ShouldRetryNextAccount() {
 		return FailoverExhausted
 	}
@@ -320,7 +409,7 @@ func (s *FailoverState) HandleFailoverError(
 			zap.Duration("elapsed", s.budget.elapsed(s.budget.now())),
 			zap.Duration("max_elapsed", s.budget.settings.maxElapsed),
 		)
-		markFailoverBudgetExhausted(failoverErr)
+		markFailoverBudgetExhausted(s.LastFailoverErr)
 		return FailoverExhausted
 	}
 

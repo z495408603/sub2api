@@ -46,8 +46,9 @@ const (
 	routeBoundMinSuccessRate = 0.5
 
 	// Redis is consulted on the request path: never wait long, never fail a request
-	// because of it.
-	routeGroupBindingTimeout = 50 * time.Millisecond
+	// because of it. Allow enough headroom for cross-region replicas (~70ms RTT)
+	// while still failing open well under a second when Redis stalls.
+	routeGroupBindingTimeout = 250 * time.Millisecond
 )
 
 // RouteGroupBindingCache remembers which of a key's groups served a session. The
@@ -348,11 +349,17 @@ func routeGroupLookup(ctx context.Context, apiKey *APIKey, snapshot *SchedulerSn
 
 // routeGroupDeps wires planning to the Claude/Gemini gateway service.
 func (s *GatewayService) routeGroupDeps(ctx context.Context, apiKey *APIKey) routeGroupDeps {
+	rateFn := s.getUserGroupRateMultiplierSnapshotOnly
+	if apiKey != nil && apiKey.TeamID != nil && *apiKey.TeamID > 0 {
+		rateFn = func(userID, groupID int64, groupDefault float64) float64 {
+			return s.resolveAPIKeyRateMultiplierSnapshotOnly(apiKey, userID, groupID, groupDefault)
+		}
+	}
 	deps := routeGroupDeps{
 		quality: s.groupRouteQualityCache().Current(ctx),
 		ttl:     stickySessionTTL,
 		group:   routeGroupLookup(ctx, apiKey, s.schedulerSnapshot),
-		rate:    s.getUserGroupRateMultiplierSnapshotOnly,
+		rate:    rateFn,
 	}
 	if bindings, ok := s.cache.(RouteGroupBindingCache); ok {
 		deps.bindings = bindings
@@ -367,11 +374,17 @@ func (s *OpenAIGatewayService) routeGroupDeps(ctx context.Context, apiKey *APIKe
 	if s.cfg != nil && s.cfg.Gateway.OpenAIWS.StickySessionTTLSeconds > 0 {
 		ttl = time.Duration(s.cfg.Gateway.OpenAIWS.StickySessionTTLSeconds) * time.Second
 	}
+	rateFn := s.resolveUserGroupRateMultiplierSnapshotOnly
+	if apiKey != nil && apiKey.TeamID != nil && *apiKey.TeamID > 0 {
+		rateFn = func(userID, groupID int64, groupDefault float64) float64 {
+			return s.resolveAPIKeyRateMultiplierSnapshotOnly(apiKey, userID, groupID, groupDefault)
+		}
+	}
 	deps := routeGroupDeps{
 		quality: DefaultGroupRouteQualityCache().Current(ctx),
 		ttl:     ttl,
 		group:   routeGroupLookup(ctx, apiKey, s.schedulerSnapshot),
-		rate:    s.resolveUserGroupRateMultiplierSnapshotOnly,
+		rate:    rateFn,
 	}
 	if bindings, ok := s.cache.(RouteGroupBindingCache); ok {
 		deps.bindings = bindings

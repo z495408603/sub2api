@@ -30,6 +30,18 @@ type InflightBalanceReservationRenewer interface {
 	RenewInflightBalance(ctx context.Context, userID int64, requestID string, ttl time.Duration) (bool, error)
 }
 
+// InflightBalanceActivityChecker 可选：检查用户是否存在尚未过期的在途余额预留。
+type InflightBalanceActivityChecker interface {
+	HasActiveInflightBalance(ctx context.Context, userID int64) (bool, error)
+}
+
+// InflightBalanceFence 可选：原子校验用户无活跃在途预留并挂起短期互斥栅栏，
+// 在钱包扣款事务提交且余额缓存失效前阻断新的 ReserveInflightBalance 准入。
+type InflightBalanceFence interface {
+	AcquireInflightBalanceFence(ctx context.Context, userID int64, token string, ttl time.Duration) (bool, error)
+	ReleaseInflightBalanceFence(ctx context.Context, userID int64, token string) error
+}
+
 const (
 	defaultInflightReservationTTL      = 15 * time.Minute
 	defaultInflightDefaultMaxTokens    = 8192
@@ -60,7 +72,9 @@ const (
 // 所有方法对 nil 接收者安全。
 type InflightReservation struct {
 	cache     InflightBalanceReservationCache
+	teamCache TeamInflightBalanceReservationCache
 	userID    int64
+	teamID    int64
 	requestID string
 	amount    float64
 	ttl       time.Duration
@@ -226,6 +240,13 @@ func (r *InflightReservation) Release() {
 			relCtx, relCancel := context.WithTimeout(context.Background(), inflightReservationReleaseTimeout)
 			if err := r.cache.ReleaseInflightBalance(relCtx, r.userID, r.requestID); err != nil {
 				logger.LegacyPrintf("service.billing_cache", "Warning: inflight reservation release failed for user %d (expires by ttl): %v", r.userID, err)
+			}
+			relCancel()
+		}
+		if r.teamCache != nil && r.teamID > 0 {
+			relCtx, relCancel := context.WithTimeout(context.Background(), inflightReservationReleaseTimeout)
+			if err := r.teamCache.ReleaseTeamInflightBalance(relCtx, r.teamID, r.requestID); err != nil {
+				logger.LegacyPrintf("service.billing_cache", "Warning: team inflight reservation release failed for team %d (expires by ttl): %v", r.teamID, err)
 			}
 			relCancel()
 		}
@@ -450,6 +471,7 @@ type inflightEstimateDeps struct {
 	resolver       *ModelPricingResolver
 	resolveMapping func(ctx context.Context, groupID int64, model string) ChannelMappingResult
 	userGroupRate  func(ctx context.Context, userID, groupID int64, groupDefault float64) float64
+	apiKeyRate     func(ctx context.Context, apiKey *APIKey, groupID int64, groupDefault float64) float64
 	// accountMappedModels 返回调度器可选账号对 model 的账号级映射结果（去重，不含 model 本身）。
 	// 准入时账号尚未选定，计费侧 billableModelWithFallback 会回退到实际转发模型（UpstreamModel，
 	// 即账号映射后的模型），因此这里取所有候选映射模型的最高估算。
@@ -553,7 +575,11 @@ func (d inflightEstimateDeps) baseRate(ctx context.Context, apiKey *APIKey) floa
 	}
 	if apiKey != nil && apiKey.GroupID != nil && apiKey.Group != nil {
 		rate = apiKey.Group.RateMultiplier
-		if d.userGroupRate != nil && apiKey.User != nil {
+		if d.apiKeyRate != nil {
+			rate = d.apiKeyRate(ctx, apiKey, *apiKey.GroupID, rate)
+		} else if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
+			return rate
+		} else if d.userGroupRate != nil && apiKey.User != nil {
 			rate = d.userGroupRate(ctx, apiKey.User.ID, *apiKey.GroupID, rate)
 		}
 	}
@@ -851,6 +877,7 @@ func (s *GatewayService) inflightEstimateDeps() inflightEstimateDeps {
 		d.resolveMapping = s.channelService.ResolveChannelMapping
 	}
 	d.userGroupRate = s.getUserGroupRateMultiplier
+	d.apiKeyRate = s.resolveAPIKeyRateMultiplier
 	if s.schedulerSnapshot != nil {
 		snap := s.schedulerSnapshot
 		d.accountMappedModels = inflightAccountMappedModelsFromSnapshot(
@@ -882,6 +909,7 @@ func (s *OpenAIGatewayService) inflightEstimateDeps() inflightEstimateDeps {
 		d.resolveMapping = s.channelService.ResolveChannelMapping
 	}
 	d.userGroupRate = s.ResolveUserGroupRateMultiplier
+	d.apiKeyRate = s.resolveAPIKeyRateMultiplier
 	if s.schedulerSnapshot != nil {
 		snap := s.schedulerSnapshot
 		d.accountMappedModels = inflightAccountMappedModelsFromSnapshot(

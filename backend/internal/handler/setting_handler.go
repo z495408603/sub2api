@@ -137,29 +137,39 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 
 		AllowUserViewErrorRequests: settings.AllowUserViewErrorRequests,
 
+		TeamsEnabled: settings.TeamsEnabled,
+
 		ThemePrimary:     settings.SiteTheme.Primary,
 		ThemeNeutral:     settings.SiteTheme.Neutral,
 		ThemeRadius:      settings.SiteTheme.Radius,
 		ThemeFont:        settings.SiteTheme.Font,
 		ThemeDefaultMode: settings.SiteTheme.DefaultMode,
 
-		SubsiteID:         settings.SubsiteID,
-		SubsiteDomain:     settings.SubsiteDomain,
-		OAuthBrokerOrigin: settings.OAuthBrokerOrigin,
-		SubsiteFooterText: settings.SubsiteFooterText,
-		SubsiteContactURL: settings.SubsiteContactURL,
+		SubsiteID:               settings.SubsiteID,
+		SubsiteDomain:           settings.SubsiteDomain,
+		OAuthBrokerOrigin:       settings.OAuthBrokerOrigin,
+		OAuthCustomProviders:    settings.OAuthCustomProviders,
+		SubsiteFooterText:       settings.SubsiteFooterText,
+		SubsiteContactURL:       settings.SubsiteContactURL,
+		SubsiteSelfApplyEnabled: settings.SubsiteSelfApplyEnabled,
 	})
 }
 
 // GetCustomEndpoints returns admin-configured extra API endpoints only to users
 // whose cumulative successful recharge has reached the configured threshold.
+// Subsite domains and subsite-attributed users never receive main-site custom endpoints.
 // GET /api/v1/user/custom-endpoints
 func (h *SettingHandler) GetCustomEndpoints(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
+	middleware2.AppendVaryHeader(c, "Host")
 
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok || subject.UserID <= 0 {
 		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+	if tenant, ok := service.SubsiteTenantFromContext(c.Request.Context()); ok && tenant != nil && tenant.IsActive() {
+		response.Success(c, []dto.CustomEndpoint{})
 		return
 	}
 	if h.userService == nil {
@@ -170,6 +180,10 @@ func (h *SettingHandler) GetCustomEndpoints(c *gin.Context) {
 	user, err := h.userService.GetByID(c.Request.Context(), subject.UserID)
 	if err != nil {
 		response.ErrorFrom(c, err)
+		return
+	}
+	if user != nil && user.SubsiteID != nil && *user.SubsiteID > 0 {
+		response.Success(c, []dto.CustomEndpoint{})
 		return
 	}
 	raw, err := h.settingService.GetConfiguredCustomEndpoints(c.Request.Context())

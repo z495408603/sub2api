@@ -6,17 +6,25 @@
       :title="description || undefined"
     >
       <!-- Row 1: platform badge (name bold) -->
-      <GroupBadge
-        :name="name"
-        :platform="platform"
-        :subscription-type="subscriptionType"
-        :show-rate="false"
-        class="groupOptionItemBadge"
-      />
+      <div class="flex flex-wrap items-center gap-1.5">
+        <GroupBadge
+          :name="name"
+          :platform="platform"
+          :subscription-type="subscriptionType"
+          :show-rate="false"
+          class="groupOptionItemBadge"
+        />
+        <span
+          v-if="selfOperatedFundingMode === 'bonus_only'"
+          class="inline-flex items-center rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
+        >
+          {{ t('keys.fundingModeBonusOnly') }}
+        </span>
+      </div>
       <!-- Row 2: description with top spacing -->
       <span
         v-if="description"
-        class="mt-1.5 w-full whitespace-pre-line wrap-anywhere text-left text-xs leading-relaxed text-gray-500 dark:text-gray-400 line-clamp-3"
+        class="mt-1.5 w-full whitespace-pre-line wrap-anywhere text-left text-xs leading-relaxed text-muted line-clamp-3"
       >
         {{ description }}
       </span>
@@ -44,7 +52,7 @@
           -->
           <span
             v-if="statusClass"
-            class="size-1.5 shrink-0 rounded-full ring-2 ring-white/70 dark:ring-dark-900/70"
+            class="size-1.5 shrink-0 rounded-full ring-2 ring-(--ui-bg)/80"
             :class="statusClass"
             :title="statusTitle || undefined"
             :aria-label="statusTitle || undefined"
@@ -110,6 +118,8 @@ interface Props {
   statusClass?: string | null
   /** Tooltip for the health dot, e.g. the same text the bar shows. */
   statusTitle?: string | null
+  isSelfOperated?: boolean
+  selfOperatedFundingMode?: 'bonus_only' | 'balance_only' | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -121,7 +131,9 @@ const props = withDefaults(defineProps<Props>(), {
   signals: null,
   showRateChange: true,
   statusClass: null,
-  statusTitle: null
+  statusTitle: null,
+  isSelfOperated: false,
+  selfOperatedFundingMode: null
 })
 
 // Whether user has a custom rate different from default

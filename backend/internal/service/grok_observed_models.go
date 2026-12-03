@@ -104,7 +104,7 @@ func (s *GrokQuotaService) syncGrokObservedModels(ctx context.Context, account *
 			}
 		}
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	proxyURL := ""
 	if s.proxyRepo != nil && account.ProxyID != nil {
@@ -115,6 +115,7 @@ func (s *GrokQuotaService) syncGrokObservedModels(ctx context.Context, account *
 	if s.httpUpstream == nil {
 		return nil
 	}
+	req = applySelfOperatedAccountOutboundGuard(req, account)
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		return err

@@ -172,7 +172,14 @@ func (s *CNProviderQuotaService) queryUsageForAccount(ctx context.Context, accou
 	targetURL = validatedURL
 
 	proxyURL := s.resolveProxyURL(ctx, account)
-	callCtx, cancel := context.WithTimeout(ctx, cnQuotaUpstreamTimeout)
+	if account.SubsiteID != nil && strings.TrimSpace(proxyURL) != "" {
+		return nil, infraerrors.New(http.StatusForbidden, "CN_QUOTA_URL_REJECTED", "proxied quota probes are not allowed for subsite accounts")
+	}
+	probeCtx := WithHTTPUpstreamRedirectsDisabled(ctx)
+	if !cnProbeAllowsPrivateHosts(s.cfg, account) {
+		probeCtx = WithHTTPUpstreamPublicHostsOnly(probeCtx)
+	}
+	callCtx, cancel := context.WithTimeout(probeCtx, cnQuotaUpstreamTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(callCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -191,7 +198,7 @@ func (s *CNProviderQuotaService) queryUsageForAccount(ctx context.Context, accou
 		}
 	}
 	// 探测与真实转发保持同一套账号级请求头覆写，避免探测通过但转发失败。
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, maxInt(account.Concurrency, 1))
 	if err != nil {

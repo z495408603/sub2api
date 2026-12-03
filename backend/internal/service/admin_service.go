@@ -243,6 +243,18 @@ type AdminBoundAuthIdentityChannel struct {
 	UpdatedAt            time.Time      `json:"updated_at"`
 }
 
+type GroupListFilters struct {
+	Platform             string
+	Status               string
+	Search               string
+	IsExclusive          *bool
+	RedactUpstreamErrors *bool
+	BindableOnly         bool
+	SubsiteID            *int64
+	MainSiteOnly         bool
+	SelfOperatedOnly     bool
+}
+
 type CreateGroupInput struct {
 	Name                      string
 	Description               string
@@ -309,6 +321,7 @@ type CreateGroupInput struct {
 	CrossProtocolConversionEnabled bool
 	ReturnRequestedModel           bool
 	SaveResponseMsgID              bool
+	RedactUpstreamErrors           *bool
 	AllowLive                      bool
 	ForceOpenAIFast                bool
 	FreeOpenAIFast                 bool
@@ -414,6 +427,7 @@ type UpdateGroupInput struct {
 	CrossProtocolConversionEnabled *bool
 	ReturnRequestedModel           *bool
 	SaveResponseMsgID              *bool
+	RedactUpstreamErrors           *bool
 	AllowLive                      *bool
 	ForceOpenAIFast                *bool
 	FreeOpenAIFast                 *bool
@@ -644,6 +658,8 @@ type ProxyQualityCheckResult struct {
 	ExitIP         string                  `json:"exit_ip,omitempty"`
 	Country        string                  `json:"country,omitempty"`
 	CountryCode    string                  `json:"country_code,omitempty"`
+	Region         string                  `json:"region,omitempty"`
+	City           string                  `json:"city,omitempty"`
 	BaseLatencyMs  int64                   `json:"base_latency_ms,omitempty"`
 	PassedCount    int                     `json:"passed_count"`
 	WarnCount      int                     `json:"warn_count"`
@@ -766,6 +782,8 @@ type adminServiceImpl struct {
 	channelCacheInvalidator ChannelCacheInvalidator
 	// 分组改价后异步通知订阅该分组的用户；可为 nil
 	groupPriceChangeNotifier GroupPriceChangeNotifier
+	// 专属分组权限/属性变更后联动分站授权回收与缓存失效；可为 nil
+	subsiteService *SubsiteService
 }
 
 // SetGroupPriceChangeNotifier wires optional group price-change watch notifications.
@@ -774,6 +792,15 @@ func (s *adminServiceImpl) SetGroupPriceChangeNotifier(n GroupPriceChangeNotifie
 		return
 	}
 	s.groupPriceChangeNotifier = n
+}
+
+// SetSubsiteService wires optional subsite permission synchronization when platform
+// admins mutate user allowed_groups or group exclusivity.
+func (s *adminServiceImpl) SetSubsiteService(svc *SubsiteService) {
+	if s == nil {
+		return
+	}
+	s.subsiteService = svc
 }
 
 // ChannelCacheInvalidator 失效渠道缓存。

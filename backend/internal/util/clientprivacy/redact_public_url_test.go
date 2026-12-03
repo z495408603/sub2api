@@ -24,11 +24,16 @@ const (
 // auditedPublicVendorHosts 与实现里的白名单各写一份：改白名单必须同时改这里，
 // 逼着改动经过审查。
 var auditedPublicVendorHosts = []string{
-	"console.anthropic.com", "docs.anthropic.com", "support.anthropic.com", "status.anthropic.com",
+	"console.anthropic.com", "docs.anthropic.com", "platform.claude.com", "docs.claude.com",
+	"support.anthropic.com", "status.anthropic.com", "status.claude.com",
 	"www.anthropic.com", "anthropic.com",
 	"platform.openai.com", "help.openai.com", "status.openai.com", "community.openai.com",
 	"www.openai.com", "openai.com",
-	"ai.google.dev", "cloud.google.com", "console.cloud.google.com", "support.google.com",
+	"ai.google.dev", "aistudio.google.com", "cloud.google.com", "console.cloud.google.com",
+	"status.cloud.google.com", "support.google.com",
+	"status.x.ai", "status.mistral.ai", "status.cohere.com", "status.perplexity.com",
+	"status.deepseek.com", "status.moonshot.cn", "bigmodel.cn",
+	"status.aliyun.com", "cloud.baidu.com",
 }
 
 func TestPublicVendorHostListIsExact(t *testing.T) {
@@ -48,6 +53,8 @@ func TestTextKeepsPublicVendorURLs(t *testing.T) {
 		{"trailing slash", "https://www.anthropic.com/"},
 		{"uppercase host", "https://CONSOLE.Anthropic.COM/appeal"},
 		{"path charset", "https://docs.anthropic.com/en/docs/a%20b/~c+d_e-f.g"},
+		{"anthropic platform claude docs", "Read https://platform.claude.com/docs/en/build-with-claude/extended-thinking for details."},
+		{"anthropic docs claude", "Read https://docs.claude.com/en/docs/build-with-claude/extended-thinking for details."},
 		{"openai docs sentence", "For more information on this error, read the docs: " + docsURL + "."},
 		{"google docs", "See https://ai.google.dev/gemini-api/docs/troubleshooting for details"},
 		{"cloud console", "enable it at https://console.cloud.google.com/apis/library/cloudaicompanion.googleapis.com"},
@@ -127,11 +134,14 @@ func TestURLKeeperKeepsWholeMatchAndBoundsCount(t *testing.T) {
 // 以下都必须和旧行为逐字一致：整条链接换成 [redacted]。
 func TestTextStillRedactsNonPublicURLs(t *testing.T) {
 	for _, link := range []string{
-		// 上游 / 中转地址
+		// 上游 / 中转 / 聚合路由 / 过宽域名（严禁放行）
 		"https://relay.example.test/v1/messages",
 		"https://api.anthropic.com/v1/messages",
 		"https://api.openai.com/v1/responses",
 		"https://generativelanguage.googleapis.com/v1beta/models",
+		"https://status.openrouter.ai",
+		"https://status.openrouter.ai/incidents/abc",
+		"https://www.google.com/appsstatus/dashboard/",
 		// 近似域名
 		"https://console.anthropic.com.evil.test/appeal",
 		"https://anthropic.com.evil.test/",

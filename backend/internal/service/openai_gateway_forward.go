@@ -50,17 +50,20 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	inForwardHTTPStream := false
 	estimatedInputTokens := 0
 	hasEstimatedInputTokens := false
-	ctx, releaseForwardSvc := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
-		if inForwardHTTPStream && !hasEstimatedInputTokens && len(body) > 0 {
-			estimatedInputTokens, _ = estimateIncompleteResponsesInput(body)
-			hasEstimatedInputTokens = true
-		}
+	clearForwardOwnedBodies := func() {
 		body = nil
 		canonicalImageIntentBody = nil
 		originalBody = nil
 		requestView = openAIRequestView{}
 		reqBody = nil
 		lineageEntryBody = nil
+	}
+	ctx, releaseForwardSvc := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+		if inForwardHTTPStream && !hasEstimatedInputTokens && len(body) > 0 {
+			estimatedInputTokens, _ = estimateIncompleteResponsesInput(body)
+			hasEstimatedInputTokens = true
+		}
+		clearForwardOwnedBodies()
 	})
 	defer releaseForwardSvc()
 
@@ -86,10 +89,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		copilotTop := RequestBodyTop(c, body)
 		model := strings.TrimSpace(copilotTop.Get("model").String())
 		stream := copilotTop.Get("stream").Bool()
-		result, err := s.forwardOpenAIPassthrough(ctx, c, account, body, body, model, false, nil, stream, startTime)
+		delegateBody := body
+		clearForwardOwnedBodies()
+		result, err := s.forwardOpenAIPassthrough(ctx, c, account, delegateBody, delegateBody, model, false, nil, stream, startTime)
 		if result != nil {
-			SetActualOpenAIUpstreamEndpoint(c, "/v1/responses")
-			result.UpstreamEndpoint = "/v1/responses"
+			responsesEndpoint := openAIActualResponsesUpstreamEndpoint(c)
+			SetActualOpenAIUpstreamEndpoint(c, responsesEndpoint)
+			result.UpstreamEndpoint = responsesEndpoint
 		}
 		return result, err
 	}
@@ -225,7 +231,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	originalModel := reqModel
 
 	if account.Platform == PlatformGrok {
-		return s.forwardGrokResponses(ctx, c, account, body, originalModel, reqStream, startTime)
+		delegateBody := body
+		clearForwardOwnedBodies()
+		return s.forwardGrokResponses(ctx, c, account, delegateBody, originalModel, reqStream, startTime)
 	}
 
 	// CN 供应商 anthropic 协议账号：/v1/responses 入站是交叉协议组合
@@ -239,7 +247,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			writeResponsesError(c, http.StatusBadRequest, crossProtocolDisabledCode, crossProtocolDisabledMessage)
 			return nil, CrossProtocolConversionError{}
 		}
-		return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, reqModel)
+		delegateBody := body
+		clearForwardOwnedBodies()
+		return s.forwardResponsesViaNativeAnthropic(ctx, c, account, delegateBody, reqModel)
 	}
 	if account.IsCommandCode() {
 		switch commandCodeResponsesProtocol(reqModel) {
@@ -248,9 +258,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				writeResponsesError(c, http.StatusBadRequest, crossProtocolDisabledCode, crossProtocolDisabledMessage)
 				return nil, CrossProtocolConversionError{}
 			}
-			return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, reqModel)
+			delegateBody := body
+			clearForwardOwnedBodies()
+			return s.forwardResponsesViaNativeAnthropic(ctx, c, account, delegateBody, reqModel)
 		case APIProtocolChatCompletions:
-			return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body)
+			delegateBody := body
+			clearForwardOwnedBodies()
+			return s.forwardResponsesViaRawChatCompletions(ctx, c, account, delegateBody)
 		}
 	}
 	if account.IsOpenAIApiKey() {
@@ -272,7 +286,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 
 	if shouldPreemptivelyConvertInboundResponsesToChat(account) {
-		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body)
+		delegateBody := body
+		clearForwardOwnedBodies()
+		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, delegateBody)
 	}
 	if account.IsOpenAI() && (account.IsOpenAIApiKey() || account.IsOpenAIOAuthLike()) {
 		normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayCtx(c, body)
@@ -355,12 +371,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		reasoningEffort := extractOpenAIReasoningEffortFromBody(c, body, mappedModel)
 		// 国产模型默认 effort 补充：也要用 mappedModel 判定是否是 passback-required 上游。
 		reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, mappedModel)
+		delegateBody := originalBody
+		delegateCanonicalBody := canonicalImageIntentBody
+		clearForwardOwnedBodies()
 		return s.forwardOpenAIPassthrough(
 			ctx,
 			c,
 			account,
-			originalBody,
-			canonicalImageIntentBody,
+			delegateBody,
+			delegateCanonicalBody,
 			reqModel,
 			attemptImageIntentInvalidated,
 			reasoningEffort,
@@ -893,6 +912,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if err != nil {
 			return nil, err
 		}
+		originalBody = nil
+		EvictStaleBodyTopSlots(c, body)
+		var forwardBody []byte
+		wsCtx, releaseWSForward := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+			wsReqBody = nil
+			forwardBody = nil
+		})
+		defer releaseWSForward()
 		_, hasPreviousResponseID := wsReqBody["previous_response_id"]
 		logOpenAIWSModeDebug(
 			"forward_start account_id=%d account_type=%s model=%s stream=%v has_previous_response_id=%v",
@@ -952,10 +979,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			// 触发上游拒绝与重连。摘要取自进场形态的 body（密文项只可能来自
 			// 客户端进场请求，重复摘要幂等）。
 			invalidDigests := collectOpenAIEncryptedContentDigestsRaw(lineageEntryBody)
-			removedReasoningItems := trimOpenAIEncryptedReasoningItems(wsReqBody)
-			if !removedReasoningItems {
+			strippedEncryptedContent := stripOpenAIUnhydratableEncryptedContent(wsReqBody)
+			if !strippedEncryptedContent {
 				logOpenAIWSModeInfo(
-					"reconnect_invalid_encrypted_content_recovery_skip account_id=%d attempt=%d reason=missing_encrypted_reasoning_items",
+					"reconnect_invalid_encrypted_content_recovery_skip account_id=%d attempt=%d reason=missing_encrypted_content_items",
 					account.ID,
 					attempt,
 				)
@@ -988,10 +1015,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		retryBudget := s.openAIWSRetryTotalBudget()
 		retryStartedAt := time.Now()
+		responsesEndpoint := openAIActualResponsesUpstreamEndpoint(c)
+		SetActualOpenAIUpstreamEndpoint(c, responsesEndpoint)
 	wsRetryLoop:
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			wsAttempts = attempt
-			forwardBody := body
+			forwardBody = body
 			if wsRetryBodyDirty {
 				// Recovery callbacks update wsReqBody in place. Re-encode only retry
 				// attempts so the first, overwhelmingly common request keeps the raw
@@ -1003,7 +1032,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 			}
 			wsResult, wsErr = s.forwardOpenAIWSV2(
-				ctx,
+				wsCtx,
 				c,
 				account,
 				wsReqBody,
@@ -1125,6 +1154,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				wsAttempts,
 			)
 			wsResult.UpstreamModel = upstreamModel
+			if strings.TrimSpace(wsResult.UpstreamEndpoint) == "" {
+				wsResult.UpstreamEndpoint = responsesEndpoint
+			}
 			if wsResult.BillingModel == "" {
 				wsResult.BillingModel = billingModel
 			}
@@ -1142,6 +1174,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			// The client left or balance withholding aborted mid-turn: hand what was
 			// observed/estimated to billing together with the error, the way the SSE path does.
 			wsResult.UpstreamModel = upstreamModel
+			if strings.TrimSpace(wsResult.UpstreamEndpoint) == "" {
+				wsResult.UpstreamEndpoint = responsesEndpoint
+			}
 			if wsResult.BillingModel == "" {
 				wsResult.BillingModel = billingModel
 			}
@@ -1149,6 +1184,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		return nil, wsErr
 	}
+
+	// Non-passthrough HTTP path no longer needs the pre-transform originalBody
+	// or the decoded map before waiting for upstream TTFB (the rare
+	// invalid_encrypted_content retry re-decodes lazily via ensureReqBody).
+	originalBody = nil
+	reqBody = nil
 
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(c, body, upstreamModel, billingModel, originalModel)
 	// 国产模型默认 effort 补充：此处 reqModel 已被 mapping 重写为 billingModel。
@@ -1205,6 +1246,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return nil, err
 		}
+		responsesEndpoint := openAIActualResponsesUpstreamEndpoint(c)
+		SetActualOpenAIUpstreamEndpoint(c, responsesEndpoint)
 
 		// Get proxy URL
 		proxyURL := ""
@@ -1213,6 +1256,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 
 		// Send request
+		reqBody = nil
+		EvictStaleBodyTopSlots(c, body)
 		upstreamStart := time.Now()
 		resp, err := s.doOpenAIUpstreamWithHeaderCancel(clientCtx, upstreamReq, proxyURL, account)
 		releaseUpstreamRequestPayload(upstreamReq, resp)
@@ -1309,18 +1354,21 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				(upstreamCode == "thinking_signature_invalid" &&
 					strings.Contains(upstreamMsg, "The encrypted content") &&
 					strings.Contains(upstreamMsg, "could not be verified") &&
-					strings.Contains(upstreamMsg, "could not be decrypted or parsed"))
+					strings.Contains(upstreamMsg, "could not be decrypted or parsed")) ||
+				openAIEncryptedContentHydrationFailedMessage(upstreamMsg)
 			if !nativeDeepSeekResponses && !httpInvalidEncryptedContentRetryTried && resp.StatusCode == http.StatusBadRequest && invalidEncryptedContentError {
 				decoded, decodeErr := ensureReqBody()
 				if decodeErr != nil {
 					return nil, decodeErr
 				}
 				invalidDigests := collectOpenAIEncryptedContentDigestsRaw(lineageEntryBody)
-				if trimOpenAIEncryptedReasoningItems(decoded) {
+				if stripOpenAIUnhydratableEncryptedContent(decoded) {
 					body, err = marshalOpenAIUpstreamJSON(decoded)
 					if err != nil {
 						return nil, fmt.Errorf("serialize invalid_encrypted_content retry body: %w", err)
 					}
+					requestView = newOpenAIRequestView(body)
+					reqBody = nil
 					if len(invalidDigests) > 0 {
 						if lineageSessionHash == "" {
 							lineageSessionHash = s.GenerateSessionHash(c, lineageEntryBody)
@@ -1332,7 +1380,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying non-WSv2 request once after invalid_encrypted_content (account: %s)", account.Name)
 					continue
 				}
-				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Skip non-WSv2 invalid_encrypted_content retry because encrypted reasoning items are missing (account: %s)", account.Name)
+				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Skip non-WSv2 invalid_encrypted_content retry because no encrypted content items are present (account: %s)", account.Name)
 			}
 			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBodyForAccount(account, resp.StatusCode, body, respBody); retryErr != nil {
 				return nil, fmt.Errorf("normalize rejected Responses field retry body: %w", retryErr)
@@ -1368,7 +1416,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					account.Name, resp.StatusCode,
 				)
 				SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
-				return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body)
+				delegateBody := body
+				clearForwardOwnedBodies()
+				return s.forwardResponsesViaRawChatCompletions(ctx, c, account, delegateBody)
 			}
 			if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
 				upstreamDetail := ""
@@ -1445,6 +1495,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				UpstreamResponseModel:         observedUpstreamResponseModel(c),
 				UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
 				UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
+				UpstreamEndpoint:              responsesEndpoint,
 				ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
 				ReasoningEffort:               reasoningEffort,
 				Stream:                        reqStream,
@@ -1626,6 +1677,19 @@ func openaiResponsesSupportMode(account *Account) string {
 	}
 	mode, _ := account.Extra[openai_compat.ExtraKeyResponsesMode].(string)
 	return mode
+}
+
+// openAIActualResponsesUpstreamEndpoint returns the canonical upstream path for
+// OpenAI Responses requests, preserving subresource suffixes like /compact.
+func openAIActualResponsesUpstreamEndpoint(c *gin.Context) string {
+	return "/v1/responses" + openAIResponsesRequestPathSuffix(c)
+}
+
+// ShouldPreemptivelyConvertInboundResponsesToChat reports whether an inbound
+// /v1/responses request preemptively downgrades to /v1/chat/completions on this
+// account without trying /v1/responses first.
+func ShouldPreemptivelyConvertInboundResponsesToChat(account *Account) bool {
+	return shouldPreemptivelyConvertInboundResponsesToChat(account)
 }
 
 // shouldPreemptivelyConvertInboundResponsesToChat 只用于入站 /v1/responses。
@@ -1883,7 +1947,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	}
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	if !account.UsesOpenAICodexProtocol() {
 		EnsureNonScriptUserAgent(req.Header, account)
 	}

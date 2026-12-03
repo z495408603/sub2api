@@ -299,11 +299,13 @@ type PlatformDashboardStats struct {
 
 // UsageLogFilters represents filters for usage log queries
 type UsageLogFilters struct {
-	UserID    int64
-	APIKeyID  int64
-	AccountID int64
-	GroupID   int64
-	RequestID string
+	UserID       int64
+	TeamID       *int64
+	PersonalOnly bool
+	APIKeyID     int64
+	AccountID    int64
+	GroupID      int64
+	RequestID    string
 	// ExcludeUpstreamRequestIDSearch restricts RequestID filtering to user-visible
 	// identifiers (request_id, response_request_id, client_request_id, response_msg_id)
 	// and skips admin-only upstream_request_id.
@@ -321,6 +323,10 @@ type UsageLogFilters struct {
 	EndTime               *time.Time
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
+	// CursorMode enables keyset cursor pagination (skipping COUNT(*) and OFFSET) for drift-free exports.
+	CursorMode bool
+	// Cursor positions a CursorMode query strictly after the previous page's last row.
+	Cursor *UsageLogCursor
 	// OmitAccountCost leaves the account-cost expressions out of aggregate queries. User-facing endpoints never
 	// show account cost, and without those columns the user/group/time aggregates can be answered from the
 	// covering index idx_usage_logs_user_created_dims instead of visiting the table row by row.
